@@ -13,7 +13,7 @@ from threading import RLock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "history.sqlite3"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def local_timestamp() -> str:
@@ -53,6 +53,7 @@ class HistoryMessage:
     translated_text: str | None
     warning: bool
     error_text: str | None
+    translation_state: str = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +279,7 @@ class HistoryDatabase:
         migrations = {
             2: self._migrate_to_version_2,
             3: self._migrate_to_version_3,
+            4: self._migrate_to_version_4,
         }
         while current_version < SCHEMA_VERSION:
             next_version = current_version + 1
@@ -370,6 +372,38 @@ class HistoryDatabase:
                 CREATE UNIQUE INDEX IF NOT EXISTS session_persons_label_index
                 ON session_persons(session_id, session_label)
                 """
+            )
+
+    def _migrate_to_version_4(self) -> None:
+        """Track unfinished translations independently of saved original text."""
+        with self._connection:
+            columns = {
+                row["name"] for row in self._connection.execute("PRAGMA table_info(messages)")
+            }
+            if "live_chunk_key" not in columns:
+                self._connection.execute("ALTER TABLE messages ADD COLUMN live_chunk_key TEXT")
+            if "translation_state" not in columns:
+                self._connection.execute(
+                    """ALTER TABLE messages ADD COLUMN translation_state TEXT NOT NULL
+                       DEFAULT 'none' CHECK (translation_state IN
+                       ('none', 'pending', 'complete', 'failed', 'skipped'))"""
+                )
+                self._connection.execute(
+                    """UPDATE messages SET translation_state = CASE
+                           WHEN translated_text IS NOT NULL THEN 'complete'
+                           WHEN (source_language = 'fr' AND target_language = 'en'
+                              OR source_language = 'en' AND target_language = 'fr')
+                              AND TRIM(original_text) <> ''
+                              AND original_text NOT GLOB '[[]*' THEN 'pending'
+                           ELSE 'none' END"""
+                )
+            self._connection.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS messages_live_chunk_index
+                   ON messages(session_id, live_chunk_key) WHERE live_chunk_key IS NOT NULL"""
+            )
+            self._connection.execute(
+                """CREATE INDEX IF NOT EXISTS messages_pending_translation_index
+                   ON messages(session_id, id) WHERE translation_state IN ('pending', 'failed')"""
             )
 
     def _create_pre_migration_backup(self, target_version: int) -> Path:
@@ -514,6 +548,8 @@ class HistoryDatabase:
         warning: bool = False,
         error_text: str | None = None,
         created_at: str | None = None,
+        live_chunk_key: str | None = None,
+        translation_state: str | None = None,
     ) -> int:
         with self._lock, self._connection:
             cursor = self._connection.execute(
@@ -522,8 +558,8 @@ class HistoryDatabase:
                     session_id, session_person_id, speaker_label, start_offset_seconds,
                     end_offset_seconds, created_at, source_language,
                     language_confidence, original_text, target_language,
-                    translated_text, warning, error_text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    translated_text, warning, error_text, live_chunk_key, translation_state
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -539,9 +575,67 @@ class HistoryDatabase:
                     translated_text,
                     int(warning),
                     error_text,
+                    live_chunk_key,
+                    translation_state or ("complete" if translated_text else "none"),
                 ),
             )
             return int(cursor.lastrowid)
+
+    def live_caption_id(self, session_id: int, chunk_key: str) -> int | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT id FROM messages WHERE session_id = ? AND live_chunk_key = ?",
+                (session_id, chunk_key),
+            ).fetchone()
+        return int(row["id"]) if row else None
+
+    def pending_translations(
+        self, session_id: int, *, after_id: int = 0, limit: int = 32
+    ) -> list[HistoryMessage]:
+        with self._lock:
+            rows = self._connection.execute(
+                """SELECT * FROM messages WHERE session_id = ? AND id > ?
+                   AND translation_state IN ('pending', 'failed') ORDER BY id LIMIT ?""",
+                (session_id, after_id, limit),
+            ).fetchall()
+        return [self._message_from_row(row) for row in rows]
+
+    def has_pending_translations(self, session_id: int) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                """SELECT 1 FROM messages WHERE session_id = ?
+                   AND translation_state IN ('pending', 'failed') LIMIT 1""",
+                (session_id,),
+            ).fetchone() is not None
+
+    def update_caption_translation(
+        self,
+        session_id: int,
+        message_id: int,
+        *,
+        state: str,
+        translated_text: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """UPDATE messages SET translated_text = ?, translation_state = ?,
+                          warning = ?, error_text = ?
+                   WHERE session_id = ? AND id = ?
+                         AND translation_state IN ('pending', 'failed')""",
+                (translated_text, state, int(error is not None), error, session_id, message_id),
+            )
+            return cursor.rowcount == 1
+
+    def update_caption_speaker(
+        self, session_id: int, message_id: int, speaker_label: str, session_person_id: int | None
+    ) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """UPDATE messages SET speaker_label = ?, session_person_id = ?
+                   WHERE session_id = ? AND id = ?""",
+                (speaker_label, session_person_id, session_id, message_id),
+            )
 
     def list_sessions(self, search_text: str = "") -> list[HistorySession]:
         search_text = search_text.strip()
@@ -694,25 +788,27 @@ class HistoryDatabase:
                 """,
                 (session_id,),
             ).fetchall()
-        return [
-            HistoryMessage(
-                id=int(row["id"]),
-                session_id=int(row["session_id"]),
-                session_person_id=row["session_person_id"],
-                created_at=str(row["created_at"]),
-                speaker_label=str(row["speaker_label"]),
-                start_offset_seconds=float(row["start_offset_seconds"]),
-                end_offset_seconds=float(row["end_offset_seconds"]),
-                source_language=row["source_language"],
-                language_confidence=row["language_confidence"],
-                original_text=str(row["original_text"]),
-                target_language=row["target_language"],
-                translated_text=row["translated_text"],
-                warning=bool(row["warning"]),
-                error_text=row["error_text"],
-            )
-            for row in rows
-        ]
+        return [self._message_from_row(row) for row in rows]
+
+    @staticmethod
+    def _message_from_row(row: sqlite3.Row) -> HistoryMessage:
+        return HistoryMessage(
+            id=int(row["id"]),
+            session_id=int(row["session_id"]),
+            session_person_id=row["session_person_id"],
+            created_at=str(row["created_at"]),
+            speaker_label=str(row["speaker_label"]),
+            start_offset_seconds=float(row["start_offset_seconds"]),
+            end_offset_seconds=float(row["end_offset_seconds"]),
+            source_language=row["source_language"],
+            language_confidence=row["language_confidence"],
+            original_text=str(row["original_text"]),
+            target_language=row["target_language"],
+            translated_text=row["translated_text"],
+            warning=bool(row["warning"]),
+            error_text=row["error_text"],
+            translation_state=str(row["translation_state"]),
+        )
 
     def upsert_session_person(
         self,

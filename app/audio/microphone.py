@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 import logging
 from threading import Event, Lock
 from time import monotonic
@@ -59,6 +60,18 @@ class CaptureStartCancelled(MicrophoneCaptureError):
     """Preparation ended after a cancellation request."""
 
 
+@dataclass(frozen=True, slots=True)
+class OriginalCaption:
+    recognition: RecognitionResult
+    speaker: SpeakerIdentification | None
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionSpeakerUpdate:
+    chunk_key: str
+    speaker: SpeakerIdentification
+
+
 def check_capture_cancelled(cancel_event: Event) -> None:
     if cancel_event.is_set():
         raise CaptureStartCancelled("Audio preparation was cancelled.")
@@ -111,6 +124,8 @@ class MicrophoneLevelMonitor:
         self._reported_failures: set[WorkerStage] = set()
         self._speech_segment_callback = speech_segment_callback
         self._caption_callback = caption_callback
+        self.original_caption_callback: Callable[[OriginalCaption], None] | None = None
+        self.caption_speaker_callback: Callable[[CaptionSpeakerUpdate], None] | None = None
         self._caption_count_lock = Lock()
         self._pending_caption_count = 0
         self._last_level_update = 0.0
@@ -167,6 +182,7 @@ class MicrophoneLevelMonitor:
         self._pending_speaker_results: dict[
             tuple[int, int], SpeakerIdentification
         ] = {}
+        self._awaiting_speaker: set[tuple[int, int]] = set()
         self.voice_activity_worker = (
             VoiceActivityWorker(
                 source_queue=self.processed_audio_buffer,
@@ -386,13 +402,17 @@ class MicrophoneLevelMonitor:
     def cancel_pending_captions(self) -> int:
         """Discard queued recognition and translation jobs."""
         cancelled = 0
+        if self.translation_worker is not None:
+            cancelled += self.translation_worker.cancel_pending()
         if self.recognition_worker is not None:
             cancelled += self.recognition_worker.cancel_pending()
         if self.speaker_worker is not None:
             self.speaker_worker.cancel_pending()
-        if self.translation_worker is not None:
-            cancelled += self.translation_worker.cancel_pending()
         return cancelled
+
+    def defer_pending_translations(self) -> None:
+        if self.translation_worker is not None:
+            self.translation_worker.cancel_pending(defer=True)
 
     def _handle_audio(self, input_data, _frames, _time_info, status) -> None:
         if not self._audio_enabled.is_set():
@@ -518,6 +538,16 @@ class MicrophoneLevelMonitor:
     def _handle_recognition_result(self, result: RecognitionResult) -> None:
         if self.translation_worker is None:
             return
+        if self.original_caption_callback is not None:
+            key = (result.start_sample, result.end_sample)
+            result = replace(result, live_chunk_key=f"{key[0]}:{key[1]}")
+            with self._speaker_join_lock:
+                speaker = self._pending_speaker_results.pop(key, None)
+                self.original_caption_callback(OriginalCaption(result, speaker))
+                if self.speaker_worker is not None and speaker is None:
+                    self._awaiting_speaker.add(key)
+            self.translation_worker.submit(result)
+            return
         if self.speaker_worker is None:
             self.translation_worker.submit(result)
             return
@@ -529,8 +559,14 @@ class MicrophoneLevelMonitor:
     def _handle_speaker_result(self, result: SpeakerIdentification) -> None:
         key = (result.start_sample, result.end_sample)
         with self._speaker_join_lock:
-            self._pending_speaker_results[key] = result
-            self._submit_aligned_captions()
+            if key not in self._awaiting_speaker:
+                self._pending_speaker_results[key] = result
+                if self.original_caption_callback is None:
+                    self._submit_aligned_captions()
+                return
+            self._awaiting_speaker.remove(key)
+        if self.caption_speaker_callback is not None:
+            self.caption_speaker_callback(CaptionSpeakerUpdate(f"{key[0]}:{key[1]}", result))
 
     def _submit_aligned_captions(self) -> None:
         """Called with the join lock held; preserve recognition/audio order."""
@@ -603,12 +639,13 @@ class MicrophoneLevelMonitor:
         if translation_stats is not None:
             logger.info(
                 "Translation summary: queued=%d, active=%d, completed=%d, "
-                "unsupported=%d, failed=%d, processing time=%.3fs",
+                "unsupported=%d, failed=%d, deferred=%d, processing time=%.3fs",
                 translation_stats.queued_captions,
                 translation_stats.active_captions,
                 translation_stats.completed_captions,
                 translation_stats.unsupported_captions,
                 translation_stats.failed_captions,
+                translation_stats.deferred_captions,
                 translation_stats.processing_seconds,
             )
         speaker_stats = self.speaker_identification_stats

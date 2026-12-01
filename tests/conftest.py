@@ -35,12 +35,13 @@ def clean_up_qt_objects_after_tests():
         and (
             getattr(widget, "_capture_start", None) is not None
             or getattr(widget, "_capture_stop", None) is not None
+            or getattr(widget, "_saved_translation", None) is not None
         )
         for widget in widgets
     ):
         application.processEvents()
         if monotonic() >= deadline:
-            pytest.fail("A test left an audio preparation or stop worker running")
+            pytest.fail("A test left a background worker running")
         sleep(0.01)
     for widget in widgets:
         if isValid(widget):

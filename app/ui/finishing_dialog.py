@@ -21,12 +21,14 @@ class FinishingCaptionsDialog(QDialog):
     """Explain shutdown progress without blocking the Qt event loop."""
 
     finish_now_requested = Signal()
+    defer_translation_requested = Signal()
 
     def __init__(
         self,
         parent: QWidget | None = None,
         *,
         closing_application: bool = False,
+        can_defer_translation: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("finishingCaptionsDialog")
@@ -53,6 +55,8 @@ class FinishingCaptionsDialog(QDialog):
         self.hide_progress_button.setDefault(True)
         self.finish_now_button = QPushButton()
         self.finish_now_button.setObjectName("finishNowButton")
+        self.translate_later_button = QPushButton("Translate later")
+        self.translate_later_button.setObjectName("translateLaterButton")
         buttons.addButton(
             self.hide_progress_button,
             QDialogButtonBox.ButtonRole.AcceptRole,
@@ -61,9 +65,17 @@ class FinishingCaptionsDialog(QDialog):
             self.finish_now_button,
             QDialogButtonBox.ButtonRole.DestructiveRole,
         )
+        buttons.addButton(
+            self.translate_later_button, QDialogButtonBox.ButtonRole.ActionRole
+        )
+        self.translate_later_button.setVisible(can_defer_translation)
 
         self.hide_progress_button.clicked.connect(self._hide_progress)
         self.finish_now_button.clicked.connect(self.finish_now_requested.emit)
+        self.translate_later_button.clicked.connect(
+            self.defer_translation_requested.emit
+        )
+        self.translations_deferred = False
 
         layout = QVBoxLayout()
         layout.setContentsMargins(20, 18, 20, 18)
@@ -126,6 +138,16 @@ class FinishingCaptionsDialog(QDialog):
             "progress…"
         )
         self.finish_now_button.setEnabled(False)
+        self.translate_later_button.setEnabled(False)
+
+    def show_translations_deferred(self) -> None:
+        self.translations_deferred = True
+        self.message.setText(
+            "Finishing accepted speech. Pending translations will be saved "
+            "with this conversation so you can finish them later."
+        )
+        self.finish_now_button.setEnabled(False)
+        self.translate_later_button.setEnabled(False)
 
     def _hide_progress(self) -> None:
         """Hide this modal view while the owning window keeps processing."""

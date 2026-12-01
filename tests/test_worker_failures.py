@@ -1,5 +1,6 @@
 """Exercise capture preparation and worker failures through the live window."""
 
+from contextlib import closing
 import sqlite3
 from threading import Event
 from time import monotonic, sleep
@@ -15,6 +16,7 @@ from app.core.state import RuntimeState, WorkerStage
 from app.history.database import HistoryDatabase
 from app.main import create_application
 from app.speech.vad import SpeechSegment
+from app.ui import main_window
 from app.ui.main_window import MainWindow
 from app.ui.overlay_settings import MemorySettings
 
@@ -56,7 +58,10 @@ def worker_session(monkeypatch):
     release_model_load = Event()
     monitors = []
 
-    def open_session(stage=None, *, use_loopback=False, wait_for_live=True, configure=None):
+    def open_session(
+        stage=None, *, use_loopback=False, wait_for_live=True, configure=None,
+        history_path=":memory:",
+    ):
         def make_monitor(device, *args, **kwargs):
             monitor_type = (
                 loopback.LoopbackCaptureMonitor
@@ -90,7 +95,7 @@ def worker_session(monkeypatch):
                 configure(monitor, history)
             return monitor
 
-        history = HistoryDatabase(":memory:")
+        history = HistoryDatabase(history_path)
         window = MainWindow(
             device_provider=lambda: [AudioDevice(1, "Test mic", "Test API", 1, 16_000)],
             output_device_provider=lambda: [loopback.OutputAudioDevice("1", "Test output")],
@@ -150,7 +155,14 @@ def test_optional_worker_failure_preserves_captions(worker_session, stage):
     session_id = history.list_sessions()[0].id
     samples = np.ones(16_000, dtype=np.float32)
     monitor._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
-    wait_until(lambda: bool(history.get_messages(session_id)))
+    expected_state = "failed" if stage is WorkerStage.TRANSLATION else "complete"
+    wait_until(
+        lambda: any(
+            caption.translation_state == expected_state
+            and (stage is WorkerStage.TRANSLATION or caption.speaker_label == "Unknown")
+            for caption in history.get_messages(session_id)
+        )
+    )
     assert window.runtime_state is RuntimeState.LIVE
     assert window.device_status.text().startswith(f"{stage.value} failed")
     [caption] = history.get_messages(session_id)
@@ -164,6 +176,170 @@ def test_optional_worker_failure_preserves_captions(worker_session, stage):
     window.stop_button.click()
     wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
     assert history.list_sessions()[0].status == "completed"
+
+
+def test_originals_appear_first_and_deferred_translations_survive_restart(
+    worker_session, monkeypatch, tmp_path
+):
+    history_path = tmp_path / "history.sqlite3"
+    translating = Event()
+    release_translation = Event()
+    last_caption_recognizing = Event()
+    release_recognition = Event()
+    originals = iter(["First caption", "Second caption", "Third caption"])
+
+    def translate(_text):
+        translating.set()
+        assert release_translation.wait(timeout=5.0)
+        return "Premier sous-titre"
+
+    def transcribe(*_args, **_kwargs):
+        original = next(originals)
+        if original == "Third caption":
+            last_caption_recognizing.set()
+            assert release_recognition.wait(timeout=5.0)
+        return [SimpleNamespace(text=original)], SimpleNamespace(language="en")
+
+    def configure(monitor, _history):
+        monitor.recognition_worker._model_factory = lambda: SimpleNamespace(
+            transcribe=transcribe
+        )
+        monitor.translation_worker._model_factory = lambda *_: SimpleNamespace(
+            translate=translate
+        )
+
+    window, monitor, history, _ = worker_session(
+        configure=configure, history_path=history_path
+    )
+    session_id = history.list_sessions()[0].id
+    samples = np.ones(16_000, dtype=np.float32)
+    try:
+        for index in range(3):
+            monitor._handle_speech_segment(
+                SpeechSegment(samples, index * samples.size, (index + 1) * samples.size)
+            )
+        wait_until(
+            lambda: translating.is_set()
+            and last_caption_recognizing.is_set()
+            and len(window.caption_chat.messages) == 2
+        )
+        first, second = window.caption_chat.messages
+        [first_saved, second_saved] = history.get_messages(session_id)
+        assert first.message_label.text() == "EN: First caption\nTranslation pending"
+        assert second.message_label.text() == "EN: Second caption\nTranslation pending"
+        assert first_saved.translation_state == second_saved.translation_state == "pending"
+
+        window.stop_button.click()
+        wait_until(lambda: window._finishing_dialog is not None)
+        window._finishing_dialog.translate_later_button.click()
+        release_recognition.set()
+        wait_until(lambda: len(window.caption_chat.messages) == 3)
+        release_translation.set()
+        wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+        assert window.caption_chat.messages[:2] == (first, second)
+        assert first.message_label.text() == "EN: First caption\nFR: Premier sous-titre"
+        assert "Third caption" in window.caption_overlay.caption_label.text()
+        saved = history.get_messages(session_id)
+        assert [caption.translation_state for caption in saved] == [
+            "complete", "pending", "pending"
+        ]
+        assert monitor.translation_stats.deferred_captions == 2
+        assert monitor.translation_stats.failed_captions == 0
+        assert [caption.id for caption in saved][:2] == [first_saved.id, second_saved.id]
+    finally:
+        release_recognition.set()
+        release_translation.set()
+    assert window.close()
+    history.close()
+
+    calls = []
+
+    def translate_saved(text, source, target):
+        calls.append((text, source, target))
+        if text == "Third caption" and len(calls) == 2:
+            raise RuntimeError("Simulated translation error")
+        return {
+            "Second caption": "Deuxieme sous-titre",
+            "Third caption": "Troisieme sous-titre",
+        }[text]
+
+    monkeypatch.setattr(
+        main_window, "LocalTranslator", lambda: SimpleNamespace(translate=translate_saved)
+    )
+    with closing(HistoryDatabase(history_path)) as reopened:
+        replay = MainWindow(
+            device_provider=lambda: [],
+            output_device_provider=lambda: [],
+            history_database=reopened,
+            interface_settings=MemorySettings(),
+        )
+        try:
+            button = replay.finish_pending_translations_button
+            assert button.text() == "Finish pending translate captions"
+            assert button.isEnabled()
+            before = replay.caption_chat.messages
+            button.click()
+            wait_until(lambda: replay._saved_translation is None)
+            assert before[-1].translation_state == "failed"
+            assert "Translation failed" in before[-1].message_label.text()
+            assert button.isEnabled()
+            button.click()
+            wait_until(lambda: replay._saved_translation is None)
+            assert replay.caption_chat.messages == before
+            assert [bubble.translated_text for bubble in before] == [
+                "Premier sous-titre", "Deuxieme sous-titre", "Troisieme sous-titre"
+            ]
+            assert calls == [
+                ("Second caption", "en", "fr"),
+                ("Third caption", "en", "fr"),
+                ("Third caption", "en", "fr"),
+            ]
+            assert [caption.id for caption in reopened.get_messages(session_id)] == [
+                caption.id for caption in saved
+            ]
+            assert [item.id for item in reopened.list_sessions("Troisieme")] == [session_id]
+            assert not button.isEnabled()
+        finally:
+            replay.close()
+            wait_until(lambda: replay._saved_translation is None)
+
+
+def test_slow_speaker_detection_updates_the_original_bubble(worker_session):
+    speaker_started = Event()
+    release_speaker = Event()
+
+    def compute(_samples):
+        speaker_started.set()
+        assert release_speaker.wait(timeout=5.0)
+        return np.array([1.0, 0.0], dtype=np.float32)
+
+    def configure(monitor, _history):
+        monitor.speaker_worker._model_factory = lambda: SimpleNamespace(
+            dimension=2, compute=compute
+        )
+
+    window, monitor, history, _ = worker_session(WorkerStage.SPEAKER, configure=configure)
+    session_id = history.list_sessions()[0].id
+    samples = np.ones(16_000, dtype=np.float32)
+    try:
+        monitor._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
+        wait_until(
+            lambda: speaker_started.is_set()
+            and bool(window.caption_chat.messages)
+            and window.caption_chat.messages[0].translated_text == "Bonjour"
+        )
+        [bubble] = window.caption_chat.messages
+        assert bubble.session_person_id is None
+        release_speaker.set()
+        wait_until(lambda: bubble.session_person_id is not None)
+        assert window.caption_chat.messages == (bubble,)
+        [row] = history.get_messages(session_id)
+        assert row.session_person_id == bubble.session_person_id
+        assert row.speaker_label == bubble.speaker_label.text() == "Person A"
+    finally:
+        release_speaker.set()
+    window.stop_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
 
 
 def test_failure_during_stop_marks_history_incomplete_before_queued_gui_event(

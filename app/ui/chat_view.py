@@ -25,6 +25,7 @@ def format_caption_text(
     translated_text: str | None,
     target_language: str | None,
     mode: str,
+    translation_state: str = "none",
 ) -> str:
     """Format one caption consistently for the chat and compact overlay."""
     if mode not in {"both", "original", "translation"}:
@@ -35,17 +36,19 @@ def format_caption_text(
     translated_line = (
         f"{target}: {translated_text}"
         if translated_text
-        else "Translation unavailable"
+        else {
+            "pending": "Translation pending",
+            "failed": "Translation failed",
+            "skipped": "Translation skipped",
+        }.get(translation_state, "Translation unavailable")
     )
     if mode == "original":
         return original_line
     if mode == "translation":
         return translated_line if target_language is not None else original_line
-    if translated_text:
-        return f"{original_line}\n{translated_line}"
-    if target_language is None:
+    if target_language is None and not translated_text:
         return original_line
-    return f"{original_line}\nTranslation unavailable"
+    return f"{original_line}\n{translated_line}"
 
 
 class CaptionMessageBubble(QFrame):
@@ -64,6 +67,7 @@ class CaptionMessageBubble(QFrame):
         timestamp: str,
         warning: bool = False,
         session_person_id: int | None = None,
+        translation_state: str = "none",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -71,24 +75,15 @@ class CaptionMessageBubble(QFrame):
         self.source_language = source_language
         self.translated_text = translated_text
         self.target_language = target_language
-        self.warning = warning
+        self.translation_state = translation_state
         self.session_person_id = session_person_id
 
         self.setObjectName("captionMessageBubble")
         self.setMaximumWidth(720)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        background = "#fff3cd" if warning else "#ffffff"
-        border = "#e0b84f" if warning else "#d8d8d8"
-        self.setStyleSheet(
-            "QFrame#captionMessageBubble {"
-            f"background-color: {background};"
-            f"border: 1px solid {border};"
-            "border-radius: 10px;"
-            "}"
-        )
-        if session_person_id is not None:
-            self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            self.customContextMenuRequested.connect(self._open_context_menu)
+        self.set_warning(warning)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._open_context_menu)
 
         self.speaker_label = QLabel(speaker)
         self.speaker_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -121,6 +116,18 @@ class CaptionMessageBubble(QFrame):
         layout.addWidget(self.message_label)
         self.set_display_mode("both")
 
+    def set_warning(self, warning: bool) -> None:
+        self.warning = warning
+        background = "#fff3cd" if warning else "#ffffff"
+        border = "#e0b84f" if warning else "#d8d8d8"
+        self.setStyleSheet(
+            "QFrame#captionMessageBubble {"
+            f"background-color: {background};"
+            f"border: 1px solid {border};"
+            "border-radius: 10px;"
+            "}"
+        )
+
     def set_display_mode(self, mode: str) -> None:
         self.message_label.setText(
             format_caption_text(
@@ -129,6 +136,7 @@ class CaptionMessageBubble(QFrame):
                 translated_text=self.translated_text,
                 target_language=self.target_language,
                 mode=mode,
+                translation_state=self.translation_state,
             )
         )
 
@@ -168,6 +176,7 @@ class CaptionChatView(QScrollArea):
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._apply_pending_scroll)
         self._bubbles: list[CaptionMessageBubble] = []
+        self._bubbles_by_id: dict[int, CaptionMessageBubble] = {}
         self._rows: list[QWidget] = []
         self._content = QWidget()
         self._content.setObjectName("captionChatContent")
@@ -201,6 +210,8 @@ class CaptionChatView(QScrollArea):
         timestamp: str | None = None,
         warning: bool = False,
         session_person_id: int | None = None,
+        message_id: int | None = None,
+        translation_state: str = "none",
     ) -> CaptionMessageBubble:
         scrollbar = self.verticalScrollBar()
         was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
@@ -215,6 +226,7 @@ class CaptionChatView(QScrollArea):
             timestamp=timestamp or datetime.now().strftime("%H:%M"),
             warning=warning,
             session_person_id=session_person_id,
+            translation_state=translation_state,
         )
         bubble.set_display_mode(self._display_mode)
         bubble.remember_requested.connect(self.remember_requested.emit)
@@ -227,10 +239,36 @@ class CaptionChatView(QScrollArea):
         self._layout.addWidget(row)
         self._rows.append(row)
         self._bubbles.append(bubble)
+        if message_id is not None:
+            self._bubbles_by_id[message_id] = bubble
 
         if was_at_bottom and not self._loading:
             self._schedule_scroll_to_bottom()
         return bubble
+
+    def update_translation(
+        self, message_id: int, text: str | None, state: str, warning: bool
+    ) -> None:
+        bubble = self._bubbles_by_id.get(message_id)
+        if bubble is None:
+            return
+        scrollbar = self.verticalScrollBar()
+        was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
+        bubble.translated_text = text
+        bubble.translation_state = state
+        if bubble.warning != warning:
+            bubble.set_warning(warning)
+        bubble.set_display_mode(self._display_mode)
+        if was_at_bottom and not self._loading and not self._reload_pending:
+            self._schedule_scroll_to_bottom()
+
+    def update_speaker(
+        self, message_id: int, speaker: str, session_person_id: int | None
+    ) -> None:
+        bubble = self._bubbles_by_id.get(message_id)
+        if bubble is not None:
+            bubble.speaker_label.setText(speaker)
+            bubble.session_person_id = session_person_id
 
     def add_event(self, text: str, timestamp: str = "") -> QLabel:
         """Add a centered saved-session event such as Pause or Resume."""
@@ -293,6 +331,7 @@ class CaptionChatView(QScrollArea):
             row.deleteLater()
         self._rows.clear()
         self._bubbles.clear()
+        self._bubbles_by_id.clear()
         self._placeholder.show()
 
     def scroll_to_bottom(self) -> None:

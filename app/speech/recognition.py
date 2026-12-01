@@ -42,6 +42,7 @@ class RecognitionResult:
     processing_seconds: float
     error: str | None = None
     skipped: bool = False
+    live_chunk_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

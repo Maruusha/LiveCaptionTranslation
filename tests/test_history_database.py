@@ -310,6 +310,17 @@ def test_version_one_database_is_backed_up_and_migrated(tmp_path) -> None:
         target_language="fr",
         translated_text="Migration consultable",
     )
+    pending_id = database.add_message(
+        session_id=session_id,
+        speaker_label="Speaker",
+        start_offset_seconds=1.0,
+        end_offset_seconds=2.0,
+        source_language="en",
+        language_confidence=0.9,
+        original_text="Still needs a translation",
+        target_language="fr",
+        translated_text=None,
+    )
     database.close()
 
     connection = sqlite3.connect(database_path)
@@ -320,6 +331,10 @@ def test_version_one_database_is_backed_up_and_migrated(tmp_path) -> None:
         DROP TRIGGER messages_fts_after_delete;
         DROP TRIGGER messages_fts_after_update;
         DROP TABLE messages_fts;
+        DROP INDEX messages_live_chunk_index;
+        DROP INDEX messages_pending_translation_index;
+        ALTER TABLE messages DROP COLUMN live_chunk_key;
+        ALTER TABLE messages DROP COLUMN translation_state;
         """
     )
     connection.close()
@@ -328,8 +343,12 @@ def test_version_one_database_is_backed_up_and_migrated(tmp_path) -> None:
     version = migrated._connection.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()[0]
-    assert version == "3"
+    assert version == "4"
     assert migrated.list_sessions("searchable")[0].id == session_id
+    assert [row.translation_state for row in migrated.get_messages(session_id)] == [
+        "complete", "pending"
+    ]
+    assert [row.id for row in migrated.pending_translations(session_id)] == [pending_id]
     assert list(tmp_path.glob("history.sqlite3.pre-v2.backup*"))
     migrated.close()
 
