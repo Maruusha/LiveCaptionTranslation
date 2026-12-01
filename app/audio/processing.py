@@ -10,6 +10,7 @@ import numpy as np
 import soxr
 
 from app.core.queues import AudioFrame, BoundedAudioFrameQueue
+from app.core.state import WorkerFailure, WorkerStage
 
 
 class AudioProcessingError(RuntimeError):
@@ -33,6 +34,8 @@ class AudioProcessingWorker:
         output_queue: BoundedAudioFrameQueue,
         warning_callback: Callable[[str], None],
         output_sample_rate: int = 16_000,
+        *,
+        failure_callback: Callable[[WorkerFailure], None] | None = None,
     ) -> None:
         if output_sample_rate <= 0:
             raise ValueError("output_sample_rate must be greater than zero.")
@@ -40,7 +43,9 @@ class AudioProcessingWorker:
         self.source_queue = source_queue
         self.output_queue = output_queue
         self.output_sample_rate = output_sample_rate
-        self._warning_callback = warning_callback
+        self._failure_callback = failure_callback or (
+            lambda failure: warning_callback(failure.description)
+        )
         self._stop_event = Event()
         self._thread: Thread | None = None
         self._stats_lock = Lock()
@@ -60,12 +65,13 @@ class AudioProcessingWorker:
 
         self._stop_event.clear()
         self._error = None
-        self._thread = Thread(
+        thread = Thread(
             target=self._run,
             name="audio-processing-worker",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
 
     def stop(self, timeout: float | None = 3.0) -> None:
         """Drain already accepted input, flush resampling, and stop."""
@@ -136,7 +142,7 @@ class AudioProcessingWorker:
                 )
         except Exception as error:
             self._error = error
-            self._warning_callback(f"Audio processing stopped: {error}")
+            self._failure_callback(WorkerFailure(WorkerStage.AUDIO_PROCESSING, str(error)))
 
     def _create_resampler(
         self,

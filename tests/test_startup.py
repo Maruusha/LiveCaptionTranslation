@@ -22,12 +22,12 @@ from app.audio.devices import AudioDevice
 from app.audio.loopback import OutputAudioDevice
 from app.audio.microphone import MicrophoneCaptureError
 from app.core.performance import PerformanceReport
-from app.core.state import RuntimeState
+from app.core.state import RuntimeState, WorkerFailure, WorkerStage
 from app.history.database import HistoryDatabase
 from app.main import create_application
 from app.speech.recognition import RecognitionResult, RecognitionStats
 from app.speakers.identification import SpeakerIdentification
-from app.speech.vad import VoiceActivityStats
+from app.speech.vad import SpeechEvent, VoiceActivityStats
 from app.translation.translator import TranslationResult, TranslationStats
 from app.ui.history_sidebar import LIVE_ITEM_KEY
 from app.ui.main_window import MainWindow
@@ -136,6 +136,11 @@ def microphone_fixture() -> list[AudioDevice]:
             is_default=True,
         )
     ]
+
+
+def start_capture(window: MainWindow) -> None:
+    window.start_stop_button.click()
+    wait_until(lambda: window.runtime_state in {RuntimeState.LIVE, RuntimeState.ERROR})
 
 
 def output_fixture() -> list[OutputAudioDevice]:
@@ -413,7 +418,7 @@ def test_microphone_controls_start_update_and_stop() -> None:
         "Maximum speech chunk: 45 seconds"
     )
 
-    window.start_stop_button.click()
+    start_capture(window)
     assert monitors[0].device_index == (12,)
     assert monitors[0].recognition_language is None
     assert monitors[0].max_segment_seconds == 45.0
@@ -470,7 +475,7 @@ def test_microphone_controls_start_update_and_stop() -> None:
     assert saved_messages[0].translated_text == "Hello world"
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     assert window.runtime_state is RuntimeState.IDLE
     assert window.start_stop_button.text() == "Start microphone"
     assert window.microphone_selector.isEnabled()
@@ -502,6 +507,13 @@ def test_saved_computer_audio_starts_ready_even_without_a_microphone() -> None:
     assert window.computer_audio_source_button.isChecked()
     assert window.start_stop_button.isEnabled()
     assert window.start_stop_button.text() == "Start computer audio"
+
+    window.microphone_source_button.click()
+    assert not window.start_stop_button.isEnabled()
+    assert window.statusBar().currentMessage() == "No microphones found"
+    window.computer_audio_source_button.click()
+    assert window.start_stop_button.isEnabled()
+    assert window.statusBar().currentMessage() == "Ready"
     window.close()
 
 
@@ -539,20 +551,21 @@ def test_caption_completed_during_stop_is_shown_and_saved() -> None:
         device_provider=microphone_fixture,
         monitor_factory=monitor_factory,
     )
-    window.start_stop_button.click()
+    start_capture(window)
     session_id = window._active_history_session_id
     assert session_id is not None
 
     window.stop_button.click()
     assert caption_emitted.wait(timeout=1.0)
-    stop_thread = window._stop_thread
+    assert window._capture_stop is not None
+    stop_thread = window._capture_stop.thread
     assert isinstance(stop_thread, Thread)
     stop_thread.join(timeout=1.0)
 
     # Finish immediately, before Qt has to deliver the worker's wake-up signal.
     window._poll_microphone_stop()
 
-    assert window._stop_thread is None
+    assert window._capture_stop is None
     assert len(window.caption_chat.messages) == 1
     assert "Queued caption" in window.caption_chat.messages[0].message_label.text()
     saved_messages = window._history.get_messages(session_id)
@@ -578,9 +591,9 @@ def test_stop_returns_to_visible_idle_window_without_requesting_exit() -> None:
     exit_requests = []
     window.application_exit_requested.connect(lambda: exit_requests.append(True))
     window.show()
-    window.start_stop_button.click()
+    start_capture(window)
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
 
     assert window.runtime_state is RuntimeState.IDLE
     assert window.isVisible()
@@ -605,7 +618,7 @@ def test_detected_session_speaker_can_be_remembered_with_user_approval() -> None
         monitor_factory=monitor_factory,
         history_database=history,
     )
-    window.start_stop_button.click()
+    start_capture(window)
     embedding = np.array([1.0, 0.0], dtype=np.float32)
     window.caption_received.emit(
         TranslationResult(
@@ -646,7 +659,7 @@ def test_detected_session_speaker_can_be_remembered_with_user_approval() -> None
     assert window._remembered_speaker_profiles()[0].name == "Alice"
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     window.close()
 
 
@@ -667,7 +680,7 @@ def test_speaker_detection_setting_reaches_capture_pipeline() -> None:
     )
     window.speaker_identification_checkbox.setChecked(True)
     window.speaker_match_slider.setValue(7)
-    window.start_stop_button.click()
+    start_capture(window)
 
     assert captured_options["speaker_profiles"] == ()
     assert captured_options["session_speaker_profiles"] == ()
@@ -675,7 +688,7 @@ def test_speaker_detection_setting_reaches_capture_pipeline() -> None:
     assert not window.speaker_match_slider.isEnabled()
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     assert window.speaker_match_slider.isEnabled()
     window.close()
 
@@ -695,7 +708,7 @@ def test_pause_resume_reuses_session_and_preserves_audio_offsets() -> None:
         monitor_factory=monitor_factory,
         history_database=history,
     )
-    window.start_stop_button.click()
+    start_capture(window)
     session_id = window._active_history_session_id
     assert session_id is not None
 
@@ -714,6 +727,7 @@ def test_pause_resume_reuses_session_and_preserves_audio_offsets() -> None:
             processing_seconds=0.1,
         )
     )
+    monitors[0].has_pending_captions = True
     window.pause_resume_button.click()
     wait_until(lambda: window.runtime_state is RuntimeState.PAUSED)
 
@@ -723,11 +737,19 @@ def test_pause_resume_reuses_session_and_preserves_audio_offsets() -> None:
     assert history.get_session(session_id).status == "paused"
     assert window._active_history_session_id == session_id
     assert window.pause_resume_button.text() == "Resume"
+    assert window.pause_resume_button.isEnabled()
     assert window.stop_button.isEnabled()
+    assert not window.remembered_people_button.isEnabled()
     assert window.caption_overlay.header_label.text() == "Paused"
     assert "Paused" in window.conversation_sidebar.list_widget.item(0).text()
 
+    window.speech_event_received.emit(SpeechEvent("speech_end", 16_000))
+    window.microphone_level_received.emit(72.0)
+    assert window.speech_status.text() == "Speech detection: paused"
+    assert window.input_level.value() == 0
+
     window.pause_resume_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.LIVE)
 
     assert len(monitors) == 1
     assert monitors[0].started
@@ -736,6 +758,7 @@ def test_pause_resume_reuses_session_and_preserves_audio_offsets() -> None:
     assert history.get_session(session_id).status == "live"
     assert window._active_history_session_id == session_id
     assert window.pause_resume_button.text() == "Pause"
+    assert monitors[0].has_pending_captions
 
     window.caption_received.emit(
         TranslationResult(
@@ -760,6 +783,9 @@ def test_pause_resume_reuses_session_and_preserves_audio_offsets() -> None:
 
     window.pause_resume_button.click()
     wait_until(lambda: window.runtime_state is RuntimeState.PAUSED)
+    monitors[0].has_pending_captions = False
+    window._update_performance_stats()
+    assert window.remembered_people_button.isEnabled()
     window.stop_button.click()
     wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
     assert monitors[0].stopped
@@ -791,10 +817,10 @@ def test_capture_start_failure_enters_error_state() -> None:
         monitor_factory=lambda *arguments: FailingMonitor(*arguments),
     )
 
-    window.start_stop_button.click()
+    start_capture(window)
 
     assert window.runtime_state is RuntimeState.ERROR
-    assert window._microphone_monitor is None
+    assert window._capture is None
     assert window.statusBar().currentMessage() == "Audio capture could not start"
     assert window.device_status.text() == "Test capture could not start."
     window.close()
@@ -812,12 +838,12 @@ def test_failed_pause_history_write_drains_workers_before_releasing_session() ->
 
     window = MainWindow(device_provider=microphone_fixture, monitor_factory=factory,
                         history_database=history)
-    window.start_stop_button.click()
+    start_capture(window)
     session_id = window._active_history_session_id
     with patch.object(history, "pause_session", side_effect=sqlite3.OperationalError("disk full")):
         window.pause_resume_button.click()
         wait_until(lambda: window.runtime_state is RuntimeState.ERROR
-                   and window._stop_thread is None)
+                   and window._capture_stop is None)
     assert monitors[0].stopped
     assert history.get_session(session_id).status == "incomplete"
     window.close()
@@ -827,7 +853,7 @@ def test_live_caption_does_not_rescan_the_saved_history_list() -> None:
     create_application(["live-caption-translation-test"])
     window = MainWindow(device_provider=microphone_fixture,
                         monitor_factory=lambda *args: FakeMicrophoneMonitor(*args))
-    window.start_stop_button.click()
+    start_capture(window)
     with patch.object(window._history, "list_sessions", wraps=window._history.list_sessions) as query:
         window.caption_received.emit(TranslationResult(
             RecognitionResult(0, 16_000, "Hello", "en", 0.99, 0.2),
@@ -836,7 +862,7 @@ def test_live_caption_does_not_rescan_the_saved_history_list() -> None:
         assert query.call_count == 0
     assert len(window.caption_chat.messages) == 1
     window.stop_button.click()
-    wait_until(lambda: window._stop_thread is None)
+    wait_until(lambda: window._capture_stop is None)
     window.close()
 
 
@@ -876,7 +902,7 @@ def test_saved_conversation_can_stay_open_while_live_caption_is_saved() -> None:
     )
     assert "Earlier message" in window.caption_chat.messages[0].message_label.text()
 
-    window.start_stop_button.click()
+    start_capture(window)
     live_session_id = window._active_history_session_id
     assert live_session_id is not None
     window.conversation_sidebar.select_session(old_session_id)
@@ -904,7 +930,7 @@ def test_saved_conversation_can_stay_open_while_live_caption_is_saved() -> None:
     assert "Earlier message" in window.caption_chat.messages[0].message_label.text()
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     window.close()
 
 
@@ -951,7 +977,7 @@ def test_computer_audio_source_uses_the_loopback_pipeline() -> None:
     assert "Test Headphones" in window.output_selector.currentText()
     assert window.start_stop_button.text() == "Start computer audio"
 
-    window.start_stop_button.click()
+    start_capture(window)
     assert monitors[0].device_index.id == "speaker-1"
     assert monitors[0].started
     assert window.start_stop_button.isHidden()
@@ -959,7 +985,7 @@ def test_computer_audio_source_uses_the_loopback_pipeline() -> None:
     assert not window.computer_audio_source_button.isEnabled()
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     assert window.start_stop_button.text() == "Start computer audio"
     assert window.computer_audio_source_button.isEnabled()
     window.close()
@@ -980,7 +1006,7 @@ def test_computer_audio_pipeline_warning_is_visible_and_logged(caplog) -> None:
         loopback_monitor_factory=loopback_monitor_factory,
     )
     window.computer_audio_source_button.click()
-    window.start_stop_button.click()
+    start_capture(window)
 
     with caplog.at_level("WARNING"):
         monitors[0].warning_callback("recognition queue is full")
@@ -994,7 +1020,7 @@ def test_computer_audio_pipeline_warning_is_visible_and_logged(caplog) -> None:
     )
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     window.close()
 
 
@@ -1049,17 +1075,18 @@ def test_active_computer_output_disconnect_stops_capture_and_refreshes() -> None
         loopback_monitor_factory=loopback_monitor_factory,
     )
     window.computer_audio_source_button.click()
-    window.start_stop_button.click()
+    start_capture(window)
     assert monitors[0].started
 
     outputs.clear()
     window._handle_connected_outputs_changed()
 
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     assert window.start_stop_button.text() == "Start computer audio"
     assert not window.start_stop_button.isEnabled()
     assert window.statusBar().currentMessage() == "Computer audio disconnected"
     assert "was disconnected" in window.device_status.text()
+    assert window._history.list_sessions()[0].status == "incomplete"
     window.close()
 
 
@@ -1176,17 +1203,18 @@ def test_active_microphone_disconnect_stops_capture_and_refreshes() -> None:
         monitor_factory=monitor_factory,
         connected_name_provider=lambda: connected_names,
     )
-    window.start_stop_button.click()
+    start_capture(window)
     assert monitors[0].started
 
     connected_names.clear()
     window._handle_connected_microphones_changed()
 
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     assert window.start_stop_button.text() == "Start microphone"
     assert not window.start_stop_button.isEnabled()
     assert window.statusBar().currentMessage() == "Microphone disconnected"
     assert "was disconnected" in window.device_status.text()
+    assert window._history.list_sessions()[0].status == "incomplete"
 
     window.close()
 
@@ -1227,7 +1255,7 @@ def test_slow_stop_shows_caption_progress_without_blocking_the_window() -> None:
         device_provider=microphone_fixture,
         monitor_factory=monitor_factory,
     )
-    window.start_stop_button.click()
+    start_capture(window)
     window.stop_button.click()
 
     assert window.stop_button.text() == "Stopping…"
@@ -1243,7 +1271,7 @@ def test_slow_stop_shows_caption_progress_without_blocking_the_window() -> None:
     assert "already in progress" in dialog.detail.text()
 
     release_stop.set()
-    wait_until(lambda: monitors[0].stopped and window._stop_thread is None)
+    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
     assert window.start_stop_button.isEnabled()
     assert window.stop_button.isHidden()
     window.close()
@@ -1277,12 +1305,12 @@ def test_window_close_waits_in_background_and_closes_automatically() -> None:
         monitor_factory=monitor_factory,
     )
     window.show()
-    window.start_stop_button.click()
+    start_capture(window)
 
     started = monotonic()
     window.close()
     assert monotonic() - started < 0.5
-    assert window._stop_thread is not None
+    assert window._capture_stop is not None
     wait_until(lambda: window._finishing_dialog is not None)
     dialog = window._finishing_dialog
     assert dialog is not None
@@ -1290,8 +1318,86 @@ def test_window_close_waits_in_background_and_closes_automatically() -> None:
     assert dialog.finish_now_button.text() == "Skip queued captions"
 
     release_stop.set()
-    wait_until(lambda: window._stop_thread is None)
+    wait_until(lambda: window._capture_stop is None)
     assert not window.isVisible()
+
+
+def test_close_during_pause_keeps_one_capture_owner_until_cleanup() -> None:
+    create_application(["live-caption-translation-test"])
+    release_pause = Event()
+    entered_pause = Event()
+    monitors = []
+
+    class SlowPauseMonitor(FakeMicrophoneMonitor):
+        stop_calls = 0
+
+        def pause(self):
+            super().pause()
+            entered_pause.set()
+            assert release_pause.wait(timeout=5.0)
+
+        def stop(self):
+            self.stop_calls += 1
+            super().stop()
+
+    def factory(*args):
+        monitor = SlowPauseMonitor(*args)
+        monitors.append(monitor)
+        return monitor
+
+    window = MainWindow(device_provider=microphone_fixture, monitor_factory=factory)
+    window.show()
+    exits = []
+    window.application_exit_requested.connect(lambda: exits.append(True))
+    try:
+        start_capture(window)
+        window.pause_resume_button.click()
+        assert entered_pause.wait(timeout=1.0)
+        assert window.runtime_state is RuntimeState.PAUSING
+        pending_pause = window._capture_stop
+        window._toggle_pause_resume()
+        window.toggle_microphone()
+        window.close()
+        window.close()
+        assert window._capture_stop is pending_pause
+        assert len(monitors) == 1
+        assert monitors[0].pause_calls == 1
+        assert not window.start_stop_button.isEnabled()
+        assert not exits
+
+        release_pause.set()
+        wait_until(lambda: bool(exits))
+        assert window._capture is None
+        assert window._capture_stop is None
+        assert monitors[0].stop_calls == 1
+        assert exits == [True]
+        assert window._history.list_sessions()[0].status == "completed"
+    finally:
+        release_pause.set()
+
+
+def test_retired_worker_failure_cannot_stop_a_new_session() -> None:
+    create_application(["live-caption-translation-test"])
+    monitors = []
+
+    def factory(*args):
+        monitor = FakeMicrophoneMonitor(*args)
+        monitors.append(monitor)
+        return monitor
+
+    window = MainWindow(device_provider=microphone_fixture, monitor_factory=factory)
+    start_capture(window)
+    window.stop_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+    start_capture(window)
+    window.worker_failure_received.emit(
+        monitors[0], WorkerFailure(WorkerStage.CAPTURE, "Late failure")
+    )
+    QApplication.processEvents()
+    assert window.runtime_state is RuntimeState.LIVE
+    assert window._capture.monitor is monitors[1]
+    assert window.statusBar().currentMessage() == "Microphone active"
+    window.close()
 
 
 def test_idle_device_change_refreshes_automatically() -> None:

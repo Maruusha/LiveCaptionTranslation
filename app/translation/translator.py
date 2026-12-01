@@ -11,6 +11,7 @@ from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Protocol
 
+from app.core.state import WorkerFailure, WorkerStage
 from app.speech.recognition import RecognitionResult
 from app.speakers.identification import SpeakerIdentification
 
@@ -131,11 +132,16 @@ class TranslationWorker:
             [str, str], TextTranslationModel
         ] = create_translation_model,
         max_queued_captions: int = 8,
+        *,
+        failure_callback: Callable[[WorkerFailure], None] | None = None,
     ) -> None:
         if max_queued_captions <= 0:
             raise ValueError("max_queued_captions must be greater than zero.")
         self._result_callback = result_callback
         self._warning_callback = warning_callback
+        self._failure_callback = failure_callback or (
+            lambda failure: warning_callback(failure.description)
+        )
         self._model_factory = model_factory
         self._queue: Queue[
             tuple[int, RecognitionResult, SpeakerIdentification | None]
@@ -179,12 +185,13 @@ class TranslationWorker:
         if self.is_running:
             return
         self._stop_event.clear()
-        self._thread = Thread(
+        thread = Thread(
             target=self._run,
             name="caption-translation-worker",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
 
     def submit(
         self,
@@ -319,8 +326,12 @@ class TranslationWorker:
                     self._processing_seconds += processing_seconds
             except Exception as error:
                 processing_seconds = perf_counter() - started
-                message = f"Translation failed: {error}"
-                self._warning_callback(message)
+                self._failure_callback(
+                    WorkerFailure(
+                        WorkerStage.TRANSLATION,
+                        f"{source_language.upper()} → {target_language.upper()}. {error}",
+                    )
+                )
                 result = TranslationResult(
                     recognition,
                     None,

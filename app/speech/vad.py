@@ -12,6 +12,7 @@ from typing import Literal, Protocol
 import numpy as np
 
 from app.core.queues import BoundedAudioFrameQueue
+from app.core.state import WorkerFailure, WorkerStage
 
 
 VAD_SAMPLE_RATE = 16_000
@@ -114,6 +115,8 @@ class VoiceActivityWorker:
         max_segment_seconds: float = DEFAULT_MAX_SEGMENT_SECONDS,
         min_segment_seconds: float = DEFAULT_MIN_SEGMENT_SECONDS,
         speech_threshold: float = 0.5,
+        *,
+        failure_callback: Callable[[WorkerFailure], None] | None = None,
     ) -> None:
         if max_segment_seconds <= 0.0:
             raise ValueError("max_segment_seconds must be greater than zero.")
@@ -124,6 +127,9 @@ class VoiceActivityWorker:
         self.source_queue = source_queue
         self._event_callback = event_callback
         self._warning_callback = warning_callback
+        self._failure_callback = failure_callback or (
+            lambda failure: warning_callback(failure.description)
+        )
         self._segment_callback = segment_callback
         self.speech_threshold = float(speech_threshold)
         self._detector_factory = detector_factory or (
@@ -135,6 +141,7 @@ class VoiceActivityWorker:
         )
         self._min_segment_samples = int(round(min_segment_seconds * VAD_SAMPLE_RATE))
         self._stop_event = Event()
+        self._model_ready = Event()
         self._thread: Thread | None = None
         self._stats_lock = Lock()
         self._model_load_seconds = 0.0
@@ -150,6 +157,10 @@ class VoiceActivityWorker:
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_ready(self) -> bool:
+        return self._model_ready.is_set()
 
     @property
     def max_segment_seconds(self) -> float:
@@ -176,13 +187,15 @@ class VoiceActivityWorker:
         if self.is_running:
             return
         self._stop_event.clear()
+        self._model_ready.clear()
         self._error = None
-        self._thread = Thread(
+        thread = Thread(
             target=self._run,
             name="voice-activity-worker",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
 
     def stop(self, timeout: float | None = 3.0) -> None:
         thread = self._thread
@@ -193,6 +206,7 @@ class VoiceActivityWorker:
         if thread.is_alive():
             raise VoiceActivityError("Voice activity detection did not stop.")
         self._thread = None
+        self._model_ready.clear()
         if self._error is not None:
             raise VoiceActivityError("Voice activity detection failed.") from self._error
 
@@ -204,6 +218,7 @@ class VoiceActivityWorker:
             detector = self._detector_factory()
             with self._stats_lock:
                 self._model_load_seconds += perf_counter() - model_load_started
+            self._model_ready.set()
             pending = np.empty(0, dtype=np.float32)
             total_samples = run_start_sample
             speech_active = False
@@ -309,7 +324,7 @@ class VoiceActivityWorker:
                 )
         except Exception as error:
             self._error = error
-            self._warning_callback(f"Voice activity detection stopped: {error}")
+            self._failure_callback(WorkerFailure(WorkerStage.VAD, str(error)))
 
     @staticmethod
     def _history_from(

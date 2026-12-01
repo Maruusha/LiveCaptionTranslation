@@ -11,6 +11,7 @@ from typing import Protocol
 
 import numpy as np
 
+from app.core.state import WorkerFailure, WorkerStage
 from app.speakers.diarization import (
     DEFAULT_EMBEDDING_MODEL,
     SPEAKER_SAMPLE_RATE,
@@ -132,6 +133,8 @@ class SpeakerIdentificationWorker:
         minimum_match_margin: float = 0.05,
         minimum_speech_seconds: float = 0.8,
         max_signatures_per_speaker: int = 5,
+        *,
+        failure_callback: Callable[[WorkerFailure], None] | None = None,
     ) -> None:
         if max_queued_segments <= 0:
             raise ValueError("max_queued_segments must be greater than zero.")
@@ -145,6 +148,9 @@ class SpeakerIdentificationWorker:
             raise ValueError("max_signatures_per_speaker must be greater than zero.")
         self._result_callback = result_callback
         self._warning_callback = warning_callback
+        self._failure_callback = failure_callback or (
+            lambda failure: warning_callback(failure.description)
+        )
         self._profiles = remembered_profiles
         self._initial_session_profiles = session_profiles
         self._model_factory = model_factory
@@ -218,27 +224,30 @@ class SpeakerIdentificationWorker:
             self._model_load_seconds = 0.0
             self._processing_seconds = 0.0
             self._active_started_at = None
-        self._thread = Thread(
+        thread = Thread(
             target=self._run,
             name="speaker-identification-worker",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
 
     def submit(self, segment: SpeechSegment) -> bool:
         with self._state_lock:
             model_error = self._model_error
+            if model_error is None:
+                try:
+                    self._queue.put_nowait(segment)
+                    return True
+                except Full:
+                    pass
         if model_error is not None:
             self._emit_unknown(segment, model_error)
-            return False
-        try:
-            self._queue.put_nowait(segment)
-            return True
-        except Full:
+        else:
             message = "Speaker detection is behind; one speaker label was skipped."
             self._warning_callback(message)
             self._emit_unknown(segment, message)
-            return False
+        return False
 
     def stop(self, timeout: float | None = 30.0) -> None:
         thread = self._thread
@@ -253,6 +262,11 @@ class SpeakerIdentificationWorker:
         self._thread = None
 
     def cancel_pending(self) -> int:
+        return self._finish_queued_segments(
+            "Speaker detection was cancelled while the application was closing."
+        )
+
+    def _finish_queued_segments(self, error: str) -> int:
         cancelled = 0
         while True:
             try:
@@ -260,10 +274,7 @@ class SpeakerIdentificationWorker:
             except Empty:
                 return cancelled
             cancelled += 1
-            self._emit_unknown(
-                segment,
-                "Speaker detection was cancelled while the application was closing.",
-            )
+            self._emit_unknown(segment, error)
 
     def _run(self) -> None:
         try:
@@ -277,8 +288,8 @@ class SpeakerIdentificationWorker:
             message = f"Speaker-identification model could not load: {error}"
             with self._state_lock:
                 self._model_error = message
-            self._warning_callback(message)
-            self.cancel_pending()
+            self._failure_callback(WorkerFailure(WorkerStage.SPEAKER, message))
+            self._finish_queued_segments(message)
             return
 
         while True:
@@ -311,8 +322,7 @@ class SpeakerIdentificationWorker:
                 with self._state_lock:
                     self._completed_segments += 1
             except Exception as error:
-                message = f"Speaker identification failed: {error}"
-                self._warning_callback(message)
+                self._failure_callback(WorkerFailure(WorkerStage.SPEAKER, str(error)))
                 self._emit_unknown(segment, str(error))
             finally:
                 with self._state_lock:

@@ -10,6 +10,7 @@ from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Protocol
 
+from app.core.state import WorkerFailure, WorkerStage
 from app.speech.vad import SpeechSegment
 
 
@@ -82,6 +83,8 @@ class RecognitionWorker:
         model_factory: Callable[[], WhisperLikeModel] | None = None,
         max_queued_segments: int = 8,
         language: str | None = None,
+        *,
+        failure_callback: Callable[[WorkerFailure], None] | None = None,
     ) -> None:
         if max_queued_segments <= 0:
             raise ValueError("max_queued_segments must be greater than zero.")
@@ -89,12 +92,16 @@ class RecognitionWorker:
             raise ValueError("language must be None, 'en', or 'fr'.")
         self._result_callback = result_callback
         self._warning_callback = warning_callback
+        self._failure_callback = failure_callback or (
+            lambda failure: warning_callback(failure.description)
+        )
         self._model_factory = model_factory or create_faster_whisper_model
         self._language = language
         self._queue: Queue[tuple[int, SpeechSegment]] = Queue(
             maxsize=max_queued_segments
         )
         self._stop_event = Event()
+        self._model_ready = Event()
         self._thread: Thread | None = None
         self._stats_lock = Lock()
         self._result_lock = Lock()
@@ -112,6 +119,10 @@ class RecognitionWorker:
     def is_running(self) -> bool:
         thread = self._thread
         return thread is not None and thread.is_alive()
+
+    @property
+    def is_ready(self) -> bool:
+        return self._model_ready.is_set()
 
     @property
     def stats(self) -> RecognitionStats:
@@ -134,15 +145,17 @@ class RecognitionWorker:
         if self.is_running:
             return
         self._stop_event.clear()
+        self._model_ready.clear()
         with self._stats_lock:
             self._model_error = None
             self._cancel_requested = False
-        self._thread = Thread(
+        thread = Thread(
             target=self._run,
             name="speech-recognition-worker",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
 
     def submit(self, segment: SpeechSegment) -> bool:
         """Queue one final chunk, or report a visible overload result."""
@@ -198,6 +211,7 @@ class RecognitionWorker:
         if thread.is_alive():
             raise RecognitionError("Speech recognition did not stop in time.")
         self._thread = None
+        self._model_ready.clear()
 
     def cancel_pending(self) -> int:
         """Discard queued chunks while leaving an active transcription untouched."""
@@ -234,10 +248,16 @@ class RecognitionWorker:
         except Exception as error:
             with self._stats_lock:
                 self._model_error = "The local speech-recognition model could not load."
-            self._warning_callback(f"Speech-recognition model could not load: {error}")
+            self._failure_callback(
+                WorkerFailure(
+                    WorkerStage.RECOGNITION,
+                    f"{self._model_error} {error}",
+                )
+            )
             self._fail_waiting_segments(self._model_error)
             return
 
+        self._model_ready.set()
         while True:
             try:
                 sequence, segment = self._queue.get(timeout=0.05)

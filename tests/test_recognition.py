@@ -127,3 +127,27 @@ def test_model_load_failure_also_rejects_later_chunks_without_stranding_them() -
     assert worker.stats.failed_segments == 2
 
 
+def test_one_failed_caption_does_not_report_recognition_worker_failure() -> None:
+    results = []
+    failures = []
+
+    class Model:
+        def transcribe(self, audio, **_options):
+            if audio[0] == 0:
+                raise RuntimeError("Could not transcribe this chunk")
+            return [SimpleNamespace(text="Hello")], SimpleNamespace(language="en")
+
+    worker = RecognitionWorker(
+        results.append, lambda _warning: None, model_factory=Model,
+        failure_callback=failures.append,
+    )
+    worker.submit(SpeechSegment(np.zeros(512, dtype=np.float32), 0, 512))
+    worker.submit(SpeechSegment(np.ones(512, dtype=np.float32), 512, 1024))
+    worker.start()
+    worker.stop()
+
+    assert results[0].error == "Could not transcribe this chunk"
+    assert results[1].text == "Hello"
+    assert failures == []
+
+

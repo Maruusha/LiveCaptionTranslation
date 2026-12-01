@@ -31,12 +31,16 @@ def clean_up_qt_objects_after_tests():
         widget.close()
     deadline = monotonic() + 3.0
     while any(
-        isValid(widget) and getattr(widget, "_stop_thread", None) is not None
+        isValid(widget)
+        and (
+            getattr(widget, "_capture_start", None) is not None
+            or getattr(widget, "_capture_stop", None) is not None
+        )
         for widget in widgets
     ):
         application.processEvents()
         if monotonic() >= deadline:
-            pytest.fail("A test left an audio-stop worker running")
+            pytest.fail("A test left an audio preparation or stop worker running")
         sleep(0.01)
     for widget in widgets:
         if isValid(widget):

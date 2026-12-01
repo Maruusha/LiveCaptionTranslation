@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import logging
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 
 import numpy as np
@@ -18,6 +18,7 @@ from app.core.performance import (
     take_process_snapshot,
 )
 from app.core.queues import BoundedAudioFrameQueue
+from app.core.state import WorkerFailure, WorkerStage
 from app.speech.recognition import (
     RecognitionError,
     RecognitionResult,
@@ -52,6 +53,15 @@ logger = logging.getLogger(__name__)
 
 class MicrophoneCaptureError(RuntimeError):
     """Raised when a microphone stream cannot start or stop safely."""
+
+
+class CaptureStartCancelled(MicrophoneCaptureError):
+    """Preparation ended after a cancellation request."""
+
+
+def check_capture_cancelled(cancel_event: Event) -> None:
+    if cancel_event.is_set():
+        raise CaptureStartCancelled("Audio preparation was cancelled.")
 
 
 def calculate_input_level(samples: np.ndarray) -> int:
@@ -93,6 +103,12 @@ class MicrophoneLevelMonitor:
         self.active_device_index: int | None = None
         self._level_callback = level_callback
         self._warning_callback = warning_callback
+        self.failure_callback: Callable[
+            [MicrophoneLevelMonitor, WorkerFailure], None
+        ] | None = None
+        self._failure_lock = Lock()
+        self._fatal_failure: WorkerFailure | None = None
+        self._reported_failures: set[WorkerStage] = set()
         self._speech_segment_callback = speech_segment_callback
         self._caption_callback = caption_callback
         self._caption_count_lock = Lock()
@@ -111,12 +127,14 @@ class MicrophoneLevelMonitor:
             output_queue=self.processed_audio_buffer,
             warning_callback=self._warning_callback,
             output_sample_rate=16_000,
+            failure_callback=self._report_worker_failure,
         )
         self.recognition_worker = (
             RecognitionWorker(
                 result_callback=self._handle_recognition_result,
                 warning_callback=self._warning_callback,
                 language=recognition_language,
+                failure_callback=self._report_worker_failure,
             )
             if caption_callback is not None
             else None
@@ -125,6 +143,7 @@ class MicrophoneLevelMonitor:
             TranslationWorker(
                 result_callback=self._handle_caption_result,
                 warning_callback=self._warning_callback,
+                failure_callback=self._report_worker_failure,
             )
             if caption_callback is not None
             else None
@@ -136,6 +155,7 @@ class MicrophoneLevelMonitor:
                 remembered_profiles=speaker_profiles,
                 session_profiles=session_speaker_profiles,
                 match_threshold=speaker_match_threshold,
+                failure_callback=self._report_worker_failure,
             )
             if caption_callback is not None and speaker_profiles is not None
             else None
@@ -155,11 +175,13 @@ class MicrophoneLevelMonitor:
                 segment_callback=self._handle_speech_segment,
                 max_segment_seconds=max_segment_seconds,
                 speech_threshold=speech_threshold,
+                failure_callback=self._report_worker_failure,
             )
             if speech_event_callback is not None
             else None
         )
         self._stream: sd.InputStream | None = None
+        self._audio_enabled = Event()
         self._active_sample_rate: int | None = None
         self._performance_start = None
         self.last_performance_report: PerformanceReport | None = None
@@ -167,6 +189,55 @@ class MicrophoneLevelMonitor:
     @property
     def is_running(self) -> bool:
         return self._stream is not None
+
+    @property
+    def fatal_failure(self) -> WorkerFailure | None:
+        with self._failure_lock:
+            return self._fatal_failure
+
+    def _report_worker_failure(self, failure: WorkerFailure) -> None:
+        with self._failure_lock:
+            if failure.stage in self._reported_failures:
+                return
+            self._reported_failures.add(failure.stage)
+            if failure.requires_stop and self._fatal_failure is None:
+                self._fatal_failure = failure
+
+        if self.failure_callback is None:
+            self._warning_callback(failure.description)
+        else:
+            self.failure_callback(self, failure)
+
+    def check_worker_health(self, *, capture_active: bool) -> None:
+        """Check required workers while the session expects them to be running."""
+        if self.fatal_failure is not None:
+            return
+        if capture_active:
+            try:
+                stream = self._stream
+                active = stream.active if stream is not None else self.is_running
+            except Exception as error:
+                self._report_worker_failure(WorkerFailure(WorkerStage.CAPTURE, str(error)))
+                return
+            if not active:
+                self._report_worker_failure(
+                    WorkerFailure(WorkerStage.CAPTURE, "The device stopped unexpectedly.")
+                )
+                return
+            for stage, worker in (
+                (WorkerStage.AUDIO_PROCESSING, self.processing_worker),
+                (WorkerStage.VAD, self.voice_activity_worker),
+            ):
+                if worker is not None and not worker.is_running:
+                    self._report_worker_failure(
+                        WorkerFailure(stage, "The worker exited unexpectedly.")
+                    )
+                    return
+
+        if self.recognition_worker is not None and not self.recognition_worker.is_running:
+            self._report_worker_failure(
+                WorkerFailure(WorkerStage.RECOGNITION, "The worker exited unexpectedly.")
+            )
 
     @property
     def performance_report(self) -> PerformanceReport | None:
@@ -201,13 +272,31 @@ class MicrophoneLevelMonitor:
         with self._caption_count_lock:
             return self._pending_caption_count > 0
 
-    def start(self) -> None:
-        """Open the selected microphone and begin level callbacks."""
+    def start(
+        self, *, cancel_event: Event | None = None, defer_audio: bool = False
+    ) -> None:
+        """Prepare the models and microphone before accepting live audio."""
         if self.is_running:
             return
 
+        cancelled = cancel_event if cancel_event is not None else Event()
+        try:
+            self._prepare_pipeline(cancelled)
+            self._open_input_stream(cancelled)
+        except Exception:
+            if not defer_audio:
+                try:
+                    self.stop()
+                except MicrophoneCaptureError:
+                    logger.exception("Could not release a partially prepared microphone")
+            raise
+        if not defer_audio:
+            self.enable_audio()
+
+    def _open_input_stream(self, cancel_event: Event) -> None:
         last_error: Exception | None = None
         for device_index in self.device_indices:
+            check_capture_cancelled(cancel_event)
             stream: sd.InputStream | None = None
             try:
                 stream = sd.InputStream(
@@ -218,7 +307,8 @@ class MicrophoneLevelMonitor:
                     callback=self._handle_audio,
                 )
                 self._active_sample_rate = int(round(float(stream.samplerate)))
-                stream.start()
+                if not cancel_event.is_set():
+                    stream.start()
             except Exception as error:
                 last_error = error
                 self._active_sample_rate = None
@@ -231,12 +321,12 @@ class MicrophoneLevelMonitor:
 
             self._stream = stream
             self.active_device_index = device_index
+            check_capture_cancelled(cancel_event)
             logger.info(
                 "Microphone capture started: backend index=%d, sample rate=%d Hz",
                 device_index,
                 self._active_sample_rate,
             )
-            self._start_pipeline()
             return
 
         raise MicrophoneCaptureError(
@@ -244,6 +334,10 @@ class MicrophoneLevelMonitor:
             "Windows audio backend. Check its connection, Windows microphone "
             "privacy settings, and whether another application is using it."
         ) from last_error
+
+    def enable_audio(self) -> None:
+        """Begin accepting audio after the owner has committed the session."""
+        self._audio_enabled.set()
 
     def stop(self) -> None:
         """Stop and release the microphone stream."""
@@ -270,6 +364,7 @@ class MicrophoneLevelMonitor:
         logger.info("Microphone capture paused; caption workers remain active")
 
     def _close_input_stream(self) -> Exception | None:
+        self._audio_enabled.clear()
         stream = self._stream
         self._stream = None
         self.active_device_index = None
@@ -300,15 +395,22 @@ class MicrophoneLevelMonitor:
         return cancelled
 
     def _handle_audio(self, input_data, _frames, _time_info, status) -> None:
+        if not self._audio_enabled.is_set():
+            return
         if status:
             self._warning_callback(str(status))
 
         sample_rate = self._active_sample_rate
         if sample_rate is not None:
-            self._accept_audio(input_data, sample_rate)
+            try:
+                self._accept_audio(input_data, sample_rate)
+            except Exception as error:
+                self._report_worker_failure(WorkerFailure(WorkerStage.CAPTURE, str(error)))
 
     def _accept_audio(self, input_data: object, sample_rate: int) -> None:
         """Downmix one capture block and submit it to the shared pipeline."""
+        if self.fatal_failure is not None:
+            return
         samples = np.asarray(input_data, dtype=np.float32)
         if samples.size == 0:
             return
@@ -321,9 +423,12 @@ class MicrophoneLevelMonitor:
         if now - self._last_level_update >= 0.05:
             self._last_level_update = now
             self._level_callback(float(calculate_input_level(mono_samples)))
-        self.audio_buffer.put(mono_samples, sample_rate=sample_rate)
+        with self._failure_lock:
+            if self._fatal_failure is None:
+                self.audio_buffer.put(mono_samples, sample_rate=sample_rate)
 
-    def _start_pipeline(self) -> None:
+    def _prepare_pipeline(self, cancel_event: Event) -> None:
+        check_capture_cancelled(cancel_event)
         if self._performance_start is None:
             self._performance_start = take_process_snapshot()
             self.last_performance_report = None
@@ -336,6 +441,23 @@ class MicrophoneLevelMonitor:
         if self.voice_activity_worker is not None:
             self.voice_activity_worker.start()
         self.processing_worker.start()
+
+        for stage, worker in (
+            (WorkerStage.RECOGNITION, self.recognition_worker),
+            (WorkerStage.VAD, self.voice_activity_worker),
+        ):
+            if worker is None:
+                continue
+            while not worker.is_ready:
+                check_capture_cancelled(cancel_event)
+                failure = self.fatal_failure
+                if failure is not None:
+                    raise MicrophoneCaptureError(failure.description)
+                if not worker.is_running:
+                    raise MicrophoneCaptureError(f"{stage.value} exited during preparation.")
+                cancel_event.wait(0.05)
+
+        check_capture_cancelled(cancel_event)
 
     def _pause_pipeline(self) -> Exception | None:
         """Flush accepted audio but leave caption-model workers running."""
