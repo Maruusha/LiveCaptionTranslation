@@ -335,6 +335,11 @@ def test_version_one_database_is_backed_up_and_migrated(tmp_path) -> None:
         DROP INDEX messages_pending_translation_index;
         ALTER TABLE messages DROP COLUMN live_chunk_key;
         ALTER TABLE messages DROP COLUMN translation_state;
+        ALTER TABLE messages DROP COLUMN capture_started_at;
+        ALTER TABLE messages DROP COLUMN capture_ended_at;
+        ALTER TABLE session_events DROP COLUMN ended_at;
+        ALTER TABLE session_events DROP COLUMN start_offset_seconds;
+        ALTER TABLE session_events DROP COLUMN end_offset_seconds;
         """
     )
     connection.close()
@@ -343,7 +348,7 @@ def test_version_one_database_is_backed_up_and_migrated(tmp_path) -> None:
     version = migrated._connection.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()[0]
-    assert version == "4"
+    assert version == "5"
     assert migrated.list_sessions("searchable")[0].id == session_id
     assert [row.translation_state for row in migrated.get_messages(session_id)] == [
         "complete", "pending"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -43,6 +44,7 @@ class RecognitionResult:
     error: str | None = None
     skipped: bool = False
     live_chunk_key: str | None = None
+    capture_origin: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +184,7 @@ class RecognitionWorker:
                     segment.start_sample, segment.end_sample,
                     "[caption unavailable]", self._language, None, 0.0,
                     error=model_error,
+                    capture_origin=segment.capture_origin,
                 ),
             )
         else:
@@ -198,6 +201,7 @@ class RecognitionWorker:
                     language_probability=None,
                     processing_seconds=0.0,
                     skipped=True,
+                    capture_origin=segment.capture_origin,
                 ),
             )
         return False
@@ -241,6 +245,7 @@ class RecognitionWorker:
             "[caption skipped: queued processing cancelled]", None, None, 0.0,
             error="Queued caption processing was cancelled by the user.",
             skipped=True,
+            capture_origin=segment.capture_origin,
         )
 
     def _run(self) -> None:
@@ -291,6 +296,7 @@ class RecognitionWorker:
                     language=self._language or getattr(info, "language", None),
                     language_probability=getattr(info, "language_probability", None),
                     processing_seconds=processing_seconds,
+                    capture_origin=segment.capture_origin,
                 )
                 with self._stats_lock:
                     self._completed_segments += 1
@@ -306,6 +312,7 @@ class RecognitionWorker:
                     language_probability=None,
                     processing_seconds=processing_seconds,
                     error=str(error),
+                    capture_origin=segment.capture_origin,
                 )
                 with self._stats_lock:
                     self._failed_segments += 1
@@ -333,6 +340,7 @@ class RecognitionWorker:
                     language_probability=None,
                     processing_seconds=0.0,
                     error=message,
+                    capture_origin=segment.capture_origin,
                 ),
             )
 

@@ -1,0 +1,841 @@
+"""Coordinate caption sessions and their history on the caller's thread."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+import logging
+from queue import Empty, SimpleQueue
+import sqlite3
+from threading import Event, Thread
+
+import numpy as np
+
+from app.audio.devices import AudioDevice
+from app.audio.loopback import OutputAudioDevice
+from app.audio.pipeline import (
+    CaptionPipeline,
+    CaptionSpeakerUpdate,
+    CaptureSource,
+    CaptureStartCancelled,
+    MicrophoneCaptureError,
+    OriginalCaption,
+)
+from app.core.state import (
+    CaptureControls,
+    RuntimeState,
+    RuntimeStateMachine,
+    WorkerFailure,
+    WorkerStage,
+)
+from app.history.database import HistoryDatabase, HistoryEvent, local_timestamp
+from app.speakers.diarization import person_label
+from app.speakers.identification import (
+    SPEAKER_MODEL_NAME,
+    SPEAKER_MODEL_VERSION,
+    SpeakerIdentification,
+)
+from app.speech.vad import AudioGap, VAD_SAMPLE_RATE
+from app.translation.translator import LocalTranslator, TranslationResult, translation_target
+
+
+logger = logging.getLogger(__name__)
+CaptionResult = TranslationResult | OriginalCaption | CaptionSpeakerUpdate | AudioGap
+
+
+def _capture_time(origin: datetime | None, offset_seconds: float) -> str | None:
+    if origin is None:
+        return None
+    return (origin + timedelta(seconds=offset_seconds)).isoformat(timespec="microseconds")
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveCapture:
+    device: AudioDevice | OutputAudioDevice
+    monitor: CaptureSource
+
+    @property
+    def pipeline(self) -> CaptionPipeline:
+        # Injected monitors can provide the processing API directly.
+        return getattr(self.monitor, "pipeline", self.monitor)
+
+    @property
+    def source(self) -> str:
+        return "computer_audio" if isinstance(self.device, OutputAudioDevice) else "microphone"
+
+    @property
+    def label(self) -> str:
+        return "Computer audio" if isinstance(self.device, OutputAudioDevice) else "Microphone"
+
+
+@dataclass(slots=True)
+class StopRequest:
+    close_window: bool = False
+    after_stop: Callable[[], None] | None = None
+    error: MicrophoneCaptureError | None = None
+
+    def merge(self, request: StopRequest) -> None:
+        self.close_window = self.close_window or request.close_window
+        self.after_stop = request.after_stop or self.after_stop
+        self.error = self.error or request.error
+
+
+@dataclass(slots=True)
+class CaptureStart:
+    preferred_language: str | None
+    cancelled: Event = field(default_factory=Event)
+    error: MicrophoneCaptureError | None = None
+    optional_failures: list[WorkerFailure] = field(default_factory=list)
+    stop_request: StopRequest = field(default_factory=StopRequest)
+
+
+@dataclass(slots=True)
+class CaptureStop:
+    origin: RuntimeState
+    request: StopRequest
+    thread: Thread = field(init=False)
+    error: MicrophoneCaptureError | None = None
+
+
+@dataclass(slots=True)
+class SavedTranslationRun:
+    session_id: int
+    cancelled: Event = field(default_factory=Event)
+    thread: Thread = field(init=False)
+
+
+SavedTranslationUpdate = Callable[[int, int, str | None, str, bool], None]
+SavedTranslationFinished = Callable[[SavedTranslationRun, int, int, bool], None]
+
+
+@dataclass(frozen=True, slots=True)
+class CapturePreparing:
+    capture: ActiveCapture
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureStarted:
+    capture: ActiveCapture
+    resumed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureStopping:
+    capture: ActiveCapture
+    operation: CaptureStop
+    pausing: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureEnded:
+    capture: ActiveCapture
+    operation: CaptureStop
+    paused: bool
+    session_id: int | None
+    error: MicrophoneCaptureError | None
+    worker_failure: WorkerFailure | None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionNotice:
+    status: str | None = None
+    device: str | None = None
+    controls_changed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionAdded:
+    original_text: str
+    source_language: str | None
+    translated_text: str | None
+    target_language: str | None
+    speaker: str
+    created_at: str
+    capture_started_at: str | None
+    warning: bool
+    message_id: int | None
+    translation_state: str
+    session_person_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionTranslated:
+    session_id: int
+    message_id: int
+    text: str | None
+    state: str
+    warning: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionSpeakerChanged:
+    session_id: int
+    message_id: int
+    label: str
+    session_person_id: int | None
+
+
+SessionEvent = (
+    CapturePreparing | CaptureStarted | CaptureStopping | CaptureEnded
+    | SessionNotice | CaptionAdded | CaptionTranslated | CaptionSpeakerChanged | HistoryEvent
+)
+
+
+class SessionService:
+    """Own capture state, worker lifetime, and writes for the active conversation.
+
+    Commands and event delivery use one caller thread. Worker callbacks only
+    queue results or request a handoff through the supplied notifications.
+    """
+
+    def __init__(
+        self,
+        history: HistoryDatabase,
+        on_event: Callable[[SessionEvent], None],
+        notify_start_finished: Callable[[CaptureStart], None],
+        notify_worker_failure: Callable[[CaptureSource, WorkerFailure], None],
+        notify_captions_ready: Callable[[], None],
+    ) -> None:
+        self._history = history
+        self._on_event = on_event
+        self._notify_start_finished = notify_start_finished
+        self._notify_worker_failure = notify_worker_failure
+        self._notify_captions_ready = notify_captions_ready
+        self._runtime = RuntimeStateMachine()
+        self.capture: ActiveCapture | None = None
+        self.start_operation: CaptureStart | None = None
+        self.stop_operation: CaptureStop | None = None
+        self.history_session_id: int | None = None
+        self.saved_translation: SavedTranslationRun | None = None
+        self._pending_captions: SimpleQueue[CaptionResult] = SimpleQueue()
+
+    @property
+    def state(self) -> RuntimeState:
+        return self._runtime.state
+
+    def controls(self, *, device_available: bool) -> CaptureControls:
+        return CaptureControls(
+            state=self.state,
+            owns_capture=self.capture is not None,
+            device_available=device_available and self.saved_translation is None,
+            cancelling=(
+                self.start_operation is not None and self.start_operation.cancelled.is_set()
+            ),
+            captions_pending=self.state is RuntimeState.PAUSED and self._caption_work_pending(),
+        )
+
+    def start(self, capture: ActiveCapture, preferred_language: str | None) -> None:
+        if not self.controls(device_available=True).can_start:
+            return
+        if self.state is RuntimeState.ERROR:
+            self._runtime.transition(RuntimeState.IDLE)
+        self.capture = capture
+        monitor = capture.monitor
+        if isinstance(monitor, CaptureSource):
+            pipeline = monitor.pipeline
+            pipeline.failure_callback = lambda failure: self._notify_worker_failure(monitor, failure)
+            pipeline.original_caption_callback = self.queue_caption
+            pipeline.caption_speaker_callback = self.queue_caption
+            pipeline.audio_gap_callback = self.queue_caption
+        self._runtime.transition(RuntimeState.STARTING)
+        self._begin_preparation(capture, preferred_language)
+
+    def toggle_pause(self) -> None:
+        if self.state is RuntimeState.LIVE:
+            self.request_stop(pause=True)
+        elif self.state is RuntimeState.PAUSED:
+            capture = self.capture
+            assert capture is not None
+            self._runtime.transition(RuntimeState.RESUMING)
+            self._begin_preparation(capture, None)
+
+    def _begin_preparation(
+        self, capture: ActiveCapture, preferred_language: str | None
+    ) -> None:
+        attempt = CaptureStart(preferred_language)
+        self.start_operation = attempt
+        self._on_event(CapturePreparing(capture))
+        thread = Thread(
+            target=self._prepare_capture,
+            args=(capture.monitor, attempt),
+            name="capture-start-worker",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except RuntimeError as error:
+            attempt.error = MicrophoneCaptureError(str(error))
+            self.finish_preparation(attempt)
+
+    def _prepare_capture(
+        self, monitor: CaptureSource, attempt: CaptureStart
+    ) -> None:
+        try:
+            if isinstance(monitor, CaptureSource):
+                monitor.start(cancel_event=attempt.cancelled, defer_audio=True)
+            else:
+                monitor.start()
+        except MicrophoneCaptureError as error:
+            attempt.error = error
+        except Exception as error:
+            logger.exception("Audio preparation failed")
+            attempt.error = MicrophoneCaptureError(f"Audio preparation failed. {error}")
+        finally:
+            self._notify_start_finished(attempt)
+
+    def finish_preparation(self, attempt: CaptureStart) -> None:
+        if self.start_operation is not attempt:
+            return
+        self.start_operation = None
+        capture = self.capture
+        assert capture is not None
+        monitor = capture.monitor
+        resuming = self.state is RuntimeState.RESUMING
+        request = attempt.stop_request
+        error = request.error or attempt.error
+        if isinstance(error, CaptureStartCancelled):
+            error = None
+        failure = self._fatal_failure(monitor)
+        if failure is not None:
+            error = MicrophoneCaptureError(failure.description)
+
+        if error is None and not attempt.cancelled.is_set():
+            try:
+                if resuming:
+                    assert self.history_session_id is not None
+                    self._history.resume_session(
+                        self.history_session_id, occurred_at=self._capture_wall_time(monitor)
+                    )
+                else:
+                    self.history_session_id = self._create_history_session(
+                        capture, attempt.preferred_language
+                    )
+            except (sqlite3.Error, ValueError):
+                logger.exception("Conversation history could not be opened for capture")
+                error = MicrophoneCaptureError("Local conversation history could not be started.")
+
+        if error is not None or attempt.cancelled.is_set():
+            request.error = error
+            self.request_stop(request)
+            self._on_event(SessionNotice(
+                device=str(error) if error else "Releasing prepared audio resources…"
+            ))
+            return
+
+        self._runtime.transition(RuntimeState.LIVE)
+        self._on_event(CaptureStarted(capture, resumed=resuming))
+        if isinstance(monitor, CaptureSource):
+            monitor.enable_audio()
+        for failure in attempt.optional_failures:
+            self.handle_worker_failure(monitor, failure)
+        if resuming:
+            logger.info("Caption session resumed")
+
+    def _create_history_session(
+        self, capture: ActiveCapture, preferred_language: str | None
+    ) -> int:
+        title_time = datetime.now().astimezone().strftime("%d %b %Y %H:%M")
+        return self._history.create_session(
+            title=f"{capture.label} · {title_time}",
+            audio_source=capture.source,
+            language_mode=preferred_language or "automatic",
+            preferred_source_language=preferred_language,
+            target_language=translation_target(preferred_language),
+        )
+
+    def request_stop(self, request: StopRequest | None = None, *, pause: bool = False) -> None:
+        request = request or StopRequest()
+        if self.start_operation is not None:
+            self.start_operation.cancelled.set()
+            self.start_operation.stop_request.merge(request)
+            self._on_event(SessionNotice(
+                status="Cancelling audio preparation…", controls_changed=True
+            ))
+            return
+        if self.stop_operation is not None:
+            self.stop_operation.request.merge(request)
+            return
+        capture = self.capture
+        target = RuntimeState.PAUSING if pause else RuntimeState.STOPPING
+        if capture is None or not self._runtime.can_transition(target):
+            return
+
+        stop = CaptureStop(self.state, request)
+        self._runtime.transition(target)
+        stop.thread = Thread(
+            target=self._stop_monitor,
+            args=(capture.monitor, stop, pause),
+            name="microphone-stop-worker",
+            daemon=True,
+        )
+        self.stop_operation = stop
+        stop.thread.start()
+        self._on_event(CaptureStopping(capture, stop, pause))
+
+    @staticmethod
+    def _stop_monitor(
+        monitor: CaptureSource, stop: CaptureStop, pause: bool
+    ) -> None:
+        try:
+            if pause:
+                monitor.pause()
+            else:
+                monitor.stop()
+        except MicrophoneCaptureError as error:
+            stop.error = error
+            logger.exception("Audio capture did not %s cleanly", "pause" if pause else "stop")
+
+    def poll_stop(self) -> None:
+        stop = self.stop_operation
+        if stop is None or stop.thread.is_alive():
+            return
+        stop.thread.join(timeout=0)
+        capture = self.capture
+        assert capture is not None
+        pausing = self.state is RuntimeState.PAUSING
+        request = stop.request
+        error = request.error or stop.error
+        failure = self._fatal_failure(capture.monitor)
+        if failure is not None:
+            error = MicrophoneCaptureError(failure.description)
+
+        # Stop joins every worker. Pause only joins capture and VAD.
+        self.drain_captions()
+        self.stop_operation = None
+        session_id = self.history_session_id
+        if pausing:
+            if error is None and session_id is not None:
+                try:
+                    self._history.pause_session(
+                        session_id, occurred_at=self._capture_wall_time(capture.monitor)
+                    )
+                except (sqlite3.Error, ValueError):
+                    logger.exception("Caption history session could not be paused")
+                    error = MicrophoneCaptureError("The session history could not be paused safely.")
+            if error is not None:
+                # The caption workers still own work after a failed Pause.
+                self._runtime.transition(RuntimeState.ERROR)
+                request.error = error
+                self.request_stop(request)
+                return
+            self._runtime.transition(RuntimeState.PAUSED)
+            self._on_event(CaptureEnded(capture, stop, True, session_id, None, None))
+            logger.info("Caption session paused; queued captions continue processing")
+            if request.close_window or request.after_stop is not None:
+                self.request_stop(request)
+            return
+
+        if session_id is not None:
+            try:
+                self._history.finish_session(
+                    session_id, status="incomplete" if error is not None else "completed"
+                )
+            except sqlite3.Error:
+                logger.exception("Caption history session could not be finished")
+                self._on_event(SessionNotice(status="History database error"))
+        self.history_session_id = None
+        self.capture = None
+        self._runtime.transition(RuntimeState.ERROR if error is not None else RuntimeState.IDLE)
+        if failure is not None:
+            logger.error("Session ended after a worker failure. %s", failure.description)
+        self._on_event(CaptureEnded(capture, stop, False, session_id, error, failure))
+
+    def skip_remaining(self) -> bool:
+        capture = self.capture
+        if capture is None or self.state is not RuntimeState.STOPPING:
+            return False
+        cancel = getattr(capture.pipeline, "cancel_pending_captions", None)
+        count = int(cancel()) if callable(cancel) else 0
+        logger.info("User skipped %d queued caption(s) during shutdown", count)
+        return True
+
+    def defer_translation(self) -> bool:
+        capture = self.capture
+        if capture is None or self.state is not RuntimeState.STOPPING:
+            return False
+        defer = getattr(capture.pipeline, "defer_pending_translations", None)
+        if not callable(defer):
+            return False
+        defer()
+        logger.info("User deferred pending translations during shutdown")
+        return True
+
+    @staticmethod
+    def _fatal_failure(monitor: CaptureSource) -> WorkerFailure | None:
+        return monitor.pipeline.fatal_failure if isinstance(monitor, CaptureSource) else None
+
+    @staticmethod
+    def _capture_wall_time(monitor: CaptureSource) -> str | None:
+        return monitor.pipeline.capture_wall_time() if isinstance(monitor, CaptureSource) else None
+
+    def handle_worker_failure(
+        self, monitor: CaptureSource, failure: WorkerFailure
+    ) -> None:
+        if self.capture is None or monitor is not self.capture.monitor:
+            return
+        if self.start_operation is not None:
+            if not failure.requires_stop:
+                self.start_operation.optional_failures.append(failure)
+            return
+
+        fatal_failure = self._fatal_failure(monitor)
+        if failure.requires_stop:
+            if self.stop_operation is None:
+                self.request_stop()
+            first_failure = fatal_failure or failure
+            self._on_event(SessionNotice(
+                status=f"{first_failure.summary}. Finishing accepted captions…",
+                device=first_failure.description,
+            ))
+        else:
+            logger.warning("%s", failure.description)
+            if self.stop_operation is None and fatal_failure is None:
+                fallback = (
+                    "Original captions are still available."
+                    if failure.stage is WorkerStage.TRANSLATION
+                    else "Affected captions show Unknown speakers."
+                )
+                self._on_event(SessionNotice(device=f"{failure.summary}. {fallback}"))
+
+    def check_worker_health(self) -> None:
+        capture = self.capture
+        if (
+            capture is not None
+            and isinstance(capture.monitor, CaptureSource)
+            and self.state in {RuntimeState.LIVE, RuntimeState.PAUSED}
+        ):
+            capture.pipeline.check_worker_health(
+                capture_active=self.state is RuntimeState.LIVE,
+                source_is_active=capture.monitor.is_active,
+            )
+
+    def _caption_work_pending(self) -> bool:
+        pipeline = self.capture.pipeline if self.capture is not None else None
+        if getattr(pipeline, "has_pending_captions", False):
+            return True
+        for attribute, queued, active in (
+            ("recognition_stats", "queued_segments", "active_segments"),
+            ("speaker_identification_stats", "queued_segments", "active_segments"),
+            ("translation_stats", "queued_captions", "active_captions"),
+        ):
+            stats = getattr(pipeline, attribute, None)
+            if getattr(stats, queued, 0) or getattr(stats, active, 0):
+                return True
+        return False
+
+    def queue_caption(self, result: CaptionResult) -> None:
+        """Accept a worker result for handoff to the service's caller thread."""
+        self._pending_captions.put(result)
+        self._notify_captions_ready()
+
+    def drain_captions(self) -> None:
+        """Save waiting results and publish updates in delivery order."""
+        while True:
+            try:
+                result = self._pending_captions.get_nowait()
+            except Empty:
+                return
+            if isinstance(result, OriginalCaption):
+                recognition = result.recognition
+                target = (
+                    translation_target(recognition.language)
+                    if recognition.text.strip() and not (recognition.skipped or recognition.error)
+                    else None
+                )
+                self.handle_caption(
+                    TranslationResult(recognition, None, target, 0.0, speaker=result.speaker),
+                    translation_state="pending" if target else "none",
+                )
+            elif isinstance(result, CaptionSpeakerUpdate):
+                self._apply_live_speaker(result)
+            elif isinstance(result, AudioGap):
+                self._record_audio_gap(result)
+            else:
+                self.handle_caption(result)
+
+    def _record_audio_gap(self, gap: AudioGap) -> None:
+        if self.history_session_id is None:
+            return
+        start = gap.start_sample / VAD_SAMPLE_RATE
+        end = gap.end_sample / VAD_SAMPLE_RATE
+        try:
+            event = self._history.add_audio_gap(
+                self.history_session_id, start, end,
+                _capture_time(gap.capture_origin, start) or local_timestamp(),
+                _capture_time(gap.capture_origin, end),
+            )
+        except sqlite3.Error:
+            logger.exception("Audio gap could not be saved to local history")
+            self._on_event(SessionNotice(status="Audio gap history save failed"))
+            return
+        logger.info("Audio gap saved at %.3fs through %.3fs", start, end)
+        self._on_event(event)
+
+    def handle_caption(
+        self, result: TranslationResult, *, translation_state: str | None = None
+    ) -> None:
+        recognition = result.recognition
+        if recognition.live_chunk_key is not None and translation_state is None:
+            self._apply_live_translation(result)
+            return
+        created_at = local_timestamp()
+        warning = bool(recognition.skipped or recognition.error or result.error)
+        speaker_label, session_person_id, message_id = self._save_caption_to_history(
+            result, created_at, translation_state
+        )
+        original_text = recognition.text or "[no speech recognized]"
+        self._on_event(CaptionAdded(
+            original_text=original_text,
+            source_language=recognition.language,
+            translated_text=result.translated_text,
+            target_language=result.target_language,
+            speaker=speaker_label,
+            created_at=created_at,
+            capture_started_at=_capture_time(
+                recognition.capture_origin, recognition.start_sample / VAD_SAMPLE_RATE
+            ),
+            warning=warning,
+            message_id=message_id,
+            translation_state=translation_state or "none",
+            session_person_id=session_person_id,
+        ))
+
+        if recognition.skipped or recognition.error:
+            self._on_event(SessionNotice(status="Caption warning"))
+        elif result.error:
+            self._on_event(SessionNotice(status="Translation warning"))
+        logger.info(
+            "Caption saved: source=%s, target=%s, original characters=%d, recognition=%.3fs",
+            recognition.language or "unknown",
+            result.target_language or "unavailable",
+            len(recognition.text),
+            recognition.processing_seconds,
+        )
+
+    def _apply_live_translation(self, result: TranslationResult) -> None:
+        session_id = self.history_session_id
+        key = result.recognition.live_chunk_key
+        if (
+            session_id is None or key is None or result.target_language is None
+            or result.deferred
+        ):
+            return
+        if result.translated_text:
+            state = "complete"
+        elif result.skipped:
+            state = "skipped"
+        elif result.error is not None:
+            state = "failed"
+        else:
+            return
+        try:
+            message_id = self._history.live_caption_id(session_id, key)
+            if message_id is None or not self._history.update_caption_translation(
+                session_id,
+                message_id,
+                state=state,
+                translated_text=result.translated_text,
+                error=result.error,
+            ):
+                return
+        except sqlite3.Error:
+            logger.exception("Translation could not be saved to local history")
+            self._on_event(SessionNotice(status="Translation history save failed"))
+            return
+        warning = result.error is not None
+        self._on_event(CaptionTranslated(
+            session_id, message_id, result.translated_text, state, warning
+        ))
+        logger.info(
+            "Caption translation %s: message=%d, target=%s, translation=%.3fs",
+            state, message_id, result.target_language, result.processing_seconds,
+        )
+
+    def _apply_live_speaker(self, result: CaptionSpeakerUpdate) -> None:
+        session_id = self.history_session_id
+        if session_id is None:
+            return
+        try:
+            message_id = self._history.live_caption_id(session_id, result.chunk_key)
+            if message_id is None:
+                return
+            speaker_label, session_person_id = self._save_speaker_identity(
+                session_id, result.speaker
+            )
+            self._history.update_caption_speaker(
+                session_id, message_id, speaker_label, session_person_id
+            )
+        except sqlite3.Error:
+            logger.exception("Caption speaker could not be saved to local history")
+            return
+        self._on_event(CaptionSpeakerChanged(
+            session_id, message_id, speaker_label, session_person_id
+        ))
+
+    def _save_speaker_identity(
+        self, session_id: int | None, speaker: SpeakerIdentification | None
+    ) -> tuple[str, int | None]:
+        source_label = self.capture.label if self.capture is not None else "Speaker"
+        speaker_label = speaker.label if speaker is not None else source_label
+        session_person_id: int | None = None
+        if session_id is not None and speaker is not None and speaker.session_speaker_index is not None:
+            try:
+                session_person_id = self._history.upsert_session_person(
+                    session_id=session_id,
+                    session_label=person_label(speaker.session_speaker_index),
+                    person_id=speaker.remembered_person_id,
+                    confidence=speaker.confidence,
+                )
+                if speaker.embedding is not None:
+                    embedding = np.asarray(speaker.embedding, dtype="<f4")
+                    self._history.add_session_voice_signature(
+                        session_person_id=session_person_id,
+                        embedding=embedding.tobytes(),
+                        model_name=SPEAKER_MODEL_NAME,
+                        model_version=SPEAKER_MODEL_VERSION,
+                        dimensions=embedding.size,
+                        quality_score=speaker.confidence,
+                    )
+                session_person = self._history.get_session_person(
+                    session_person_id
+                )
+                if session_person and session_person.display_name:
+                    speaker_label = session_person.display_name
+            except (sqlite3.Error, ValueError):
+                logger.exception("Speaker signature could not be saved")
+                session_person_id = None
+        return speaker_label, session_person_id
+
+    def _save_caption_to_history(
+        self,
+        result: TranslationResult,
+        created_at: str,
+        translation_state: str | None,
+    ) -> tuple[str, int | None, int | None]:
+        session_id = self.history_session_id
+        speaker_label, session_person_id = self._save_speaker_identity(
+            session_id, result.speaker
+        )
+        if session_id is None:
+            return speaker_label, session_person_id, None
+        recognition = result.recognition
+        start_offset = recognition.start_sample / VAD_SAMPLE_RATE
+        end_offset = recognition.end_sample / VAD_SAMPLE_RATE
+        try:
+            message_id = self._history.add_message(
+                session_id=session_id,
+                session_person_id=session_person_id,
+                speaker_label=speaker_label,
+                start_offset_seconds=start_offset,
+                end_offset_seconds=end_offset,
+                source_language=recognition.language,
+                language_confidence=recognition.language_probability,
+                original_text=recognition.text or "[no speech recognized]",
+                target_language=result.target_language,
+                translated_text=result.translated_text,
+                warning=bool(
+                    recognition.skipped or recognition.error or result.error
+                ),
+                error_text=recognition.error or result.error,
+                created_at=created_at,
+                live_chunk_key=recognition.live_chunk_key,
+                translation_state=translation_state,
+                capture_started_at=_capture_time(recognition.capture_origin, start_offset),
+                capture_ended_at=_capture_time(recognition.capture_origin, end_offset),
+            )
+        except sqlite3.Error:
+            logger.exception("Caption could not be saved to local history")
+            self._on_event(SessionNotice(status="Caption history save failed"))
+            message_id = None
+        return speaker_label, session_person_id, message_id
+
+    def can_translate_saved(self, session_id: int) -> bool:
+        return (
+            self.capture is None
+            and self.saved_translation is None
+            and self._history.has_pending_translations(session_id)
+        )
+
+    def start_saved_translation(
+        self,
+        session_id: int,
+        notify_update: SavedTranslationUpdate,
+        notify_finished: SavedTranslationFinished,
+    ) -> bool:
+        if not self.can_translate_saved(session_id):
+            return False
+        run = SavedTranslationRun(session_id)
+        run.thread = Thread(
+            target=self._translate_saved_messages,
+            args=(run, notify_update, notify_finished),
+            name="saved-caption-translation",
+        )
+        self.saved_translation = run
+        try:
+            run.thread.start()
+        except RuntimeError:
+            logger.exception("Could not start saved caption translation")
+            notify_finished(run, 0, 0, True)
+        return True
+
+    def _translate_saved_messages(
+        self,
+        run: SavedTranslationRun,
+        notify_update: SavedTranslationUpdate,
+        notify_finished: SavedTranslationFinished,
+    ) -> None:
+        completed = failed = after_id = 0
+        database_error = False
+        try:
+            translator = LocalTranslator()
+            while not run.cancelled.is_set():
+                messages = self._history.pending_translations(
+                    run.session_id, after_id=after_id
+                )
+                if not messages:
+                    break
+                for message in messages:
+                    if run.cancelled.is_set():
+                        break
+                    after_id = message.id
+                    try:
+                        translated = translator.translate(
+                            message.original_text,
+                            message.source_language,
+                            message.target_language or "",
+                        )
+                    except Exception as error:
+                        logger.warning(
+                            "Saved caption %d translation failed: %s", message.id, error
+                        )
+                        translated = None
+                        error_text = "Translation failed. You can try again."
+                    else:
+                        error_text = None
+                    state = "failed" if error_text else "complete"
+                    if self._history.update_caption_translation(
+                        run.session_id,
+                        message.id,
+                        state=state,
+                        translated_text=translated,
+                        error=error_text,
+                    ):
+                        completed += int(error_text is None)
+                        failed += int(error_text is not None)
+                        notify_update(
+                            run.session_id, message.id, translated, state, bool(error_text)
+                        )
+        except Exception:
+            logger.exception("Saved caption translation was interrupted")
+            database_error = True
+        finally:
+            notify_finished(run, completed, failed, database_error)
+
+    def finish_saved_translation(self, run: SavedTranslationRun) -> bool:
+        if self.saved_translation is not run:
+            return False
+        if run.thread.ident is not None:
+            run.thread.join()
+        self.saved_translation = None
+        return True

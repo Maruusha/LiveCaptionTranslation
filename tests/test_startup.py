@@ -432,7 +432,7 @@ def test_microphone_controls_start_update_and_stop() -> None:
     assert not window.microphone_selector.isEnabled()
     assert not window.speech_chunk_duration_slider.isEnabled()
     assert not window.speech_sensitivity_slider.isEnabled()
-    assert window._active_history_session_id is not None
+    assert window._session.history_session_id is not None
     assert window.conversation_sidebar.selected_key() == LIVE_ITEM_KEY
     assert window._history.list_sessions()[0].status == "live"
 
@@ -468,20 +468,20 @@ def test_microphone_controls_start_update_and_stop() -> None:
         "FR: Bonjour le monde\nEN: Hello world"
     )
     saved_messages = window._history.get_messages(
-        window._active_history_session_id
+        window._session.history_session_id
     )
     assert len(saved_messages) == 1
     assert saved_messages[0].original_text == "Bonjour le monde"
     assert saved_messages[0].translated_text == "Hello world"
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     assert window.runtime_state is RuntimeState.IDLE
     assert window.start_stop_button.text() == "Start microphone"
     assert window.microphone_selector.isEnabled()
     assert window.speech_chunk_duration_slider.isEnabled()
     assert window.speech_sensitivity_slider.isEnabled()
-    assert window._active_history_session_id is None
+    assert window._session.history_session_id is None
     assert window._history.list_sessions()[0].status == "completed"
     assert "Duration: 01:05" in window.performance_summary.text()
     assert "Average CPU: 2.5%" in window.performance_summary.text()
@@ -552,20 +552,20 @@ def test_caption_completed_during_stop_is_shown_and_saved() -> None:
         monitor_factory=monitor_factory,
     )
     start_capture(window)
-    session_id = window._active_history_session_id
+    session_id = window._session.history_session_id
     assert session_id is not None
 
     window.stop_button.click()
     assert caption_emitted.wait(timeout=1.0)
-    assert window._capture_stop is not None
-    stop_thread = window._capture_stop.thread
+    assert window._session.stop_operation is not None
+    stop_thread = window._session.stop_operation.thread
     assert isinstance(stop_thread, Thread)
     stop_thread.join(timeout=1.0)
 
     # Finish immediately, before Qt has to deliver the worker's wake-up signal.
     window._poll_microphone_stop()
 
-    assert window._capture_stop is None
+    assert window._session.stop_operation is None
     assert len(window.caption_chat.messages) == 1
     assert "Queued caption" in window.caption_chat.messages[0].message_label.text()
     saved_messages = window._history.get_messages(session_id)
@@ -593,7 +593,7 @@ def test_stop_returns_to_visible_idle_window_without_requesting_exit() -> None:
     window.show()
     start_capture(window)
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
 
     assert window.runtime_state is RuntimeState.IDLE
     assert window.isVisible()
@@ -644,7 +644,7 @@ def test_detected_session_speaker_can_be_remembered_with_user_approval() -> None
             ),
         )
     )
-    message = history.get_messages(window._active_history_session_id)[0]
+    message = history.get_messages(window._session.history_session_id)[0]
     assert message.session_person_id is not None
     assert window.caption_chat.messages[0].speaker_label.text() == "Person A"
 
@@ -659,7 +659,7 @@ def test_detected_session_speaker_can_be_remembered_with_user_approval() -> None
     assert window._remembered_speaker_profiles()[0].name == "Alice"
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     window.close()
 
 
@@ -688,7 +688,7 @@ def test_speaker_detection_setting_reaches_capture_pipeline() -> None:
     assert not window.speaker_match_slider.isEnabled()
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     assert window.speaker_match_slider.isEnabled()
     window.close()
 
@@ -709,7 +709,7 @@ def test_pause_resume_reuses_session_and_preserves_audio_offsets() -> None:
         history_database=history,
     )
     start_capture(window)
-    session_id = window._active_history_session_id
+    session_id = window._session.history_session_id
     assert session_id is not None
 
     window.caption_received.emit(
@@ -735,7 +735,7 @@ def test_pause_resume_reuses_session_and_preserves_audio_offsets() -> None:
     assert not monitors[0].stopped
     assert monitors[0].pause_calls == 1
     assert history.get_session(session_id).status == "paused"
-    assert window._active_history_session_id == session_id
+    assert window._session.history_session_id == session_id
     assert window.pause_resume_button.text() == "Resume"
     assert window.pause_resume_button.isEnabled()
     assert window.stop_button.isEnabled()
@@ -756,7 +756,7 @@ def test_pause_resume_reuses_session_and_preserves_audio_offsets() -> None:
     assert monitors[0].start_calls == 2
     assert window.runtime_state is RuntimeState.LIVE
     assert history.get_session(session_id).status == "live"
-    assert window._active_history_session_id == session_id
+    assert window._session.history_session_id == session_id
     assert window.pause_resume_button.text() == "Pause"
     assert monitors[0].has_pending_captions
 
@@ -820,7 +820,7 @@ def test_capture_start_failure_enters_error_state() -> None:
     start_capture(window)
 
     assert window.runtime_state is RuntimeState.ERROR
-    assert window._capture is None
+    assert window._session.capture is None
     assert window.statusBar().currentMessage() == "Audio capture could not start"
     assert window.device_status.text() == "Test capture could not start."
     window.close()
@@ -839,11 +839,11 @@ def test_failed_pause_history_write_drains_workers_before_releasing_session() ->
     window = MainWindow(device_provider=microphone_fixture, monitor_factory=factory,
                         history_database=history)
     start_capture(window)
-    session_id = window._active_history_session_id
+    session_id = window._session.history_session_id
     with patch.object(history, "pause_session", side_effect=sqlite3.OperationalError("disk full")):
         window.pause_resume_button.click()
         wait_until(lambda: window.runtime_state is RuntimeState.ERROR
-                   and window._capture_stop is None)
+                   and window._session.stop_operation is None)
     assert monitors[0].stopped
     assert history.get_session(session_id).status == "incomplete"
     window.close()
@@ -862,7 +862,7 @@ def test_live_caption_does_not_rescan_the_saved_history_list() -> None:
         assert query.call_count == 0
     assert len(window.caption_chat.messages) == 1
     window.stop_button.click()
-    wait_until(lambda: window._capture_stop is None)
+    wait_until(lambda: window._session.stop_operation is None)
     window.close()
 
 
@@ -903,7 +903,7 @@ def test_saved_conversation_can_stay_open_while_live_caption_is_saved() -> None:
     assert "Earlier message" in window.caption_chat.messages[0].message_label.text()
 
     start_capture(window)
-    live_session_id = window._active_history_session_id
+    live_session_id = window._session.history_session_id
     assert live_session_id is not None
     window.conversation_sidebar.select_session(old_session_id)
     assert window._viewing_history_session_id == old_session_id
@@ -930,7 +930,7 @@ def test_saved_conversation_can_stay_open_while_live_caption_is_saved() -> None:
     assert "Earlier message" in window.caption_chat.messages[0].message_label.text()
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     window.close()
 
 
@@ -985,7 +985,7 @@ def test_computer_audio_source_uses_the_loopback_pipeline() -> None:
     assert not window.computer_audio_source_button.isEnabled()
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     assert window.start_stop_button.text() == "Start computer audio"
     assert window.computer_audio_source_button.isEnabled()
     window.close()
@@ -1020,7 +1020,7 @@ def test_computer_audio_pipeline_warning_is_visible_and_logged(caplog) -> None:
     )
 
     window.stop_button.click()
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     window.close()
 
 
@@ -1081,7 +1081,7 @@ def test_active_computer_output_disconnect_stops_capture_and_refreshes() -> None
     outputs.clear()
     window._handle_connected_outputs_changed()
 
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     assert window.start_stop_button.text() == "Start computer audio"
     assert not window.start_stop_button.isEnabled()
     assert window.statusBar().currentMessage() == "Computer audio disconnected"
@@ -1209,7 +1209,7 @@ def test_active_microphone_disconnect_stops_capture_and_refreshes() -> None:
     connected_names.clear()
     window._handle_connected_microphones_changed()
 
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     assert window.start_stop_button.text() == "Start microphone"
     assert not window.start_stop_button.isEnabled()
     assert window.statusBar().currentMessage() == "Microphone disconnected"
@@ -1271,7 +1271,7 @@ def test_slow_stop_shows_caption_progress_without_blocking_the_window() -> None:
     assert "already in progress" in dialog.detail.text()
 
     release_stop.set()
-    wait_until(lambda: monitors[0].stopped and window._capture_stop is None)
+    wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
     assert window.start_stop_button.isEnabled()
     assert window.stop_button.isHidden()
     window.close()
@@ -1310,7 +1310,7 @@ def test_window_close_waits_in_background_and_closes_automatically() -> None:
     started = monotonic()
     window.close()
     assert monotonic() - started < 0.5
-    assert window._capture_stop is not None
+    assert window._session.stop_operation is not None
     wait_until(lambda: window._finishing_dialog is not None)
     dialog = window._finishing_dialog
     assert dialog is not None
@@ -1318,7 +1318,7 @@ def test_window_close_waits_in_background_and_closes_automatically() -> None:
     assert dialog.finish_now_button.text() == "Skip queued captions"
 
     release_stop.set()
-    wait_until(lambda: window._capture_stop is None)
+    wait_until(lambda: window._session.stop_operation is None)
     assert not window.isVisible()
 
 
@@ -1354,12 +1354,12 @@ def test_close_during_pause_keeps_one_capture_owner_until_cleanup() -> None:
         window.pause_resume_button.click()
         assert entered_pause.wait(timeout=1.0)
         assert window.runtime_state is RuntimeState.PAUSING
-        pending_pause = window._capture_stop
+        pending_pause = window._session.stop_operation
         window._toggle_pause_resume()
         window.toggle_microphone()
         window.close()
         window.close()
-        assert window._capture_stop is pending_pause
+        assert window._session.stop_operation is pending_pause
         assert len(monitors) == 1
         assert monitors[0].pause_calls == 1
         assert not window.start_stop_button.isEnabled()
@@ -1367,8 +1367,8 @@ def test_close_during_pause_keeps_one_capture_owner_until_cleanup() -> None:
 
         release_pause.set()
         wait_until(lambda: bool(exits))
-        assert window._capture is None
-        assert window._capture_stop is None
+        assert window._session.capture is None
+        assert window._session.stop_operation is None
         assert monitors[0].stop_calls == 1
         assert exits == [True]
         assert window._history.list_sessions()[0].status == "completed"
@@ -1395,7 +1395,7 @@ def test_retired_worker_failure_cannot_stop_a_new_session() -> None:
     )
     QApplication.processEvents()
     assert window.runtime_state is RuntimeState.LIVE
-    assert window._capture.monitor is monitors[1]
+    assert window._session.capture.monitor is monitors[1]
     assert window.statusBar().currentMessage() == "Microphone active"
     window.close()
 
@@ -1572,7 +1572,7 @@ def test_manual_conversation_refresh_preserves_selection_and_reloads_content() -
     window.close()
 
 
-def test_reopened_history_shows_pause_and_resume_events() -> None:
+def test_reopened_history_shows_audio_gap_separately_from_pause_and_resume() -> None:
     create_application(["live-caption-translation-test"])
     history = HistoryDatabase(":memory:")
     session_id = history.create_session(
@@ -1592,9 +1592,16 @@ def test_reopened_history_shows_pause_and_resume_events() -> None:
         original_text="Before the pause",
         target_language="fr",
         translated_text="Avant la pause",
+        created_at="2026-12-01T00:00:12+00:00",
+        capture_started_at="2026-12-01T00:00:00+00:00",
+        capture_ended_at="2026-12-01T00:00:01+00:00",
     )
-    history.pause_session(session_id)
-    history.resume_session(session_id)
+    history.add_audio_gap(
+        session_id, 1.0, 3.0,
+        "2026-12-01T00:00:01+00:00", "2026-12-01T00:00:03+00:00",
+    )
+    history.pause_session(session_id, occurred_at="2026-12-01T00:00:04+00:00")
+    history.resume_session(session_id, occurred_at="2026-12-01T00:00:10+00:00")
     history.finish_session(session_id)
 
     window = MainWindow(
@@ -1606,8 +1613,10 @@ def test_reopened_history_shows_pause_and_resume_events() -> None:
         for label in window.caption_chat.findChildren(QLabel, "conversationEvent")
     ]
 
-    assert any(text.startswith("Paused") for text in event_texts)
-    assert any(text.startswith("Resumed") for text in event_texts)
+    assert [text.split("  ·  ")[0] for text in event_texts] == [
+        "Audio gap (2.00 s)", "Paused", "Resumed",
+    ]
+    assert window.caption_chat._rows[0].objectName() != "conversationEvent"
     window.close()
 
 

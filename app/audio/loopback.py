@@ -10,10 +10,10 @@ from time import monotonic
 
 import soundcard as sc
 
-from app.audio.microphone import (
+from app.audio.pipeline import (
+    CaptionPipeline,
     CaptureStartCancelled,
     MicrophoneCaptureError,
-    MicrophoneLevelMonitor,
     check_capture_cancelled,
 )
 from app.core.state import WorkerFailure, WorkerStage
@@ -99,7 +99,7 @@ def refresh_output_devices() -> list[OutputAudioDevice]:
     return list_output_devices()
 
 
-class LoopbackCaptureMonitor(MicrophoneLevelMonitor):
+class LoopbackCaptureMonitor:
     """Feed Windows output sound into the existing local caption pipeline."""
 
     def __init__(
@@ -117,8 +117,7 @@ class LoopbackCaptureMonitor(MicrophoneLevelMonitor):
         session_speaker_profiles: tuple[SessionSpeakerProfile, ...] = (),
         speaker_match_threshold: float = 0.65,
     ) -> None:
-        super().__init__(
-            0,
+        self.pipeline = CaptionPipeline(
             level_callback,
             warning_callback,
             speech_event_callback,
@@ -139,6 +138,9 @@ class LoopbackCaptureMonitor(MicrophoneLevelMonitor):
     def is_running(self) -> bool:
         run = self._capture_run
         return run is not None and run.thread.is_alive()
+
+    def is_active(self) -> bool:
+        return self.is_running
 
     @property
     def is_releasing_device(self) -> bool:
@@ -166,11 +168,11 @@ class LoopbackCaptureMonitor(MicrophoneLevelMonitor):
                 return
             cancelled = cancel_event if cancel_event is not None else Event()
             try:
-                self._prepare_pipeline(cancelled)
+                self.pipeline.prepare(cancelled)
                 self._start_capture(cancelled)
             except Exception:
                 if not defer_audio:
-                    self._stop_pipeline()
+                    self.pipeline.stop()
                 raise
             if not defer_audio:
                 self.enable_audio()
@@ -222,14 +224,15 @@ class LoopbackCaptureMonitor(MicrophoneLevelMonitor):
     def enable_audio(self) -> None:
         run = self._capture_run
         if run is not None:
+            self.pipeline.begin_capture()
             run.audio_enabled.set()
 
     def stop(self) -> None:
         with self._lifecycle_lock:
             stop_error = self._close_capture_thread()
-            pipeline_error = self._stop_pipeline()
+            pipeline_error = self.pipeline.stop()
             stop_error = stop_error or pipeline_error
-            self._log_capture_summary("Computer audio")
+            self.pipeline.log_capture_summary("Computer audio")
         if stop_error is not None:
             raise MicrophoneCaptureError(
                 "Computer audio capture did not stop cleanly."
@@ -239,7 +242,7 @@ class LoopbackCaptureMonitor(MicrophoneLevelMonitor):
         """Pause loopback capture while queued captions keep processing."""
         with self._lifecycle_lock:
             stop_error = self._close_capture_thread()
-            pipeline_error = self._pause_pipeline()
+            pipeline_error = self.pipeline.pause()
             stop_error = stop_error or pipeline_error
         if stop_error is not None:
             raise MicrophoneCaptureError(
@@ -285,11 +288,11 @@ class LoopbackCaptureMonitor(MicrophoneLevelMonitor):
                     samples = recorder.record(numframes=LOOPBACK_BLOCK_FRAMES)
                     if run.stop_requested.is_set():
                         break
-                    self._accept_audio(samples, LOOPBACK_SAMPLE_RATE)
+                    self.pipeline.accept_audio(samples, LOOPBACK_SAMPLE_RATE)
         except Exception as error:
             run.error = error
             if ready and not run.stop_requested.is_set():
-                self._report_worker_failure(WorkerFailure(WorkerStage.CAPTURE, str(error)))
+                self.pipeline.report_worker_failure(WorkerFailure(WorkerStage.CAPTURE, str(error)))
         finally:
             run.capture_ready.set()
 

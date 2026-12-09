@@ -87,13 +87,13 @@ def test_loopback_capture_downmixes_stereo_into_shared_pipeline(monkeypatch) -> 
 
     monitor.start()
     deadline = monotonic() + 1.0
-    while monotonic() < deadline and monitor.processing_worker.stats.input_frames == 0:
+    while monotonic() < deadline and monitor.pipeline.processing_worker.stats.input_frames == 0:
         sleep(0.01)
     monitor.stop()
 
     assert levels
-    assert monitor.processing_worker.stats.input_frames > 0
-    assert monitor.performance_report is not None
+    assert monitor.pipeline.processing_worker.stats.input_frames > 0
+    assert monitor.pipeline.performance_report is not None
 
 
 @pytest.mark.parametrize("block_start", [True, False], ids=["startup", "read"])
@@ -170,12 +170,12 @@ def test_window_waits_for_loopback_release_before_retry(monkeypatch, block_start
         assert monitor.is_releasing_device
         assert window.runtime_state is RuntimeState.STOPPING
         assert not window.start_stop_button.isEnabled()
-        assert window._capture.monitor is monitor
-        pending_stop = window._capture_stop
+        assert window._session.capture.monitor is monitor
+        pending_stop = window._session.stop_operation
         assert pending_stop is not None
         window._stop_session()
         window.toggle_microphone()
-        assert window._capture_stop is pending_stop
+        assert window._session.stop_operation is pending_stop
         assert len(monitors) == 1
         assert not closed_recorders
         with pytest.raises(MicrophoneCaptureError, match="changing state"):
@@ -188,11 +188,11 @@ def test_window_waits_for_loopback_release_before_retry(monkeypatch, block_start
         release.set()
         pending_stop.thread.join(timeout=2.0)
         window._poll_microphone_stop()
-        assert window._capture_stop is None
+        assert window._session.stop_operation is None
         assert not monitor.is_running
         assert len(closed_recorders) == 1
         assert closed_recorders[0].read_calls == (0 if block_start else 1)
-        assert monitor.processing_worker.stats.input_frames == 0
+        assert monitor.pipeline.processing_worker.stats.input_frames == 0
         history = window._history.list_sessions()
         if block_start:
             assert history == []

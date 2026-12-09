@@ -24,7 +24,7 @@ A Windows desktop app for local microphone/computer-audio captions, French ↔ E
 | Translation | Marian OPUS-MT FR→EN and EN→FR through CTranslate2 INT8 |
 | Live speaker labels | sherpa-onnx TitaNet embeddings, one CPU thread |
 | Offline speaker diagnostic | sherpa-onnx segmentation + embeddings, two CPU threads |
-| History | SQLite, WAL, FTS5, schema version 4 |
+| History | SQLite, WAL, FTS5, schema version 5 |
 | Packaging | PyInstaller planned |
 
 Direct dependencies are pinned in requirements.txt; test tools are in requirements-dev.txt. CTranslate2 is explicitly pinned. Speaker model sources/hashes are in app/speakers/MODELS.md.
@@ -61,6 +61,7 @@ Microphone OR selected computer output
 
 - Only one source is active. Computer audio covers the selected speaker/headphone endpoint: browsers, players, calls, games. Protected media/unusual drivers may need a virtual cable. Per-app capture is future work.
 - Audio queues hold five seconds each. Recognition, speaker, and translation queues hold eight jobs each. If translation falls behind, the original stays saved and its translation can be finished later.
+- The microphone and computer-audio recorders use one shared caption pipeline. Queue drops preserve the missing interval on the timeline and split speech at the gap.
 - Speech chunks: user maximum 5–60 seconds, default 30; silence can finish sooner. Silero defaults: threshold 0.5, 400 ms end silence, 100 ms padding, 200 ms minimum segment. Sensitivity adjusts the threshold.
 - Original captions appear in audio order. Translation and speaker results update the matching bubble and SQLite row when ready. Drain the worker results before closing a session.
 - Automatic mode detects each chunk's language. Manual French/English modes force the source. Translate only normalized fr/en; keep other languages original-only and count them as unsupported.
@@ -85,7 +86,7 @@ Microphone OR selected computer output
 
 ## History, logging, and performance
 
-- Tables: sessions, session_events, messages, session_persons, session_voice_signatures, persons, person_voice_signatures. Store UTC; display local time. Pause/resume preserve continuous audio offsets.
+- Tables: sessions, session_events, messages, session_persons, session_voice_signatures, persons, person_voice_signatures. History stores caption and gap ranges in session seconds and UTC, and displays local time. Pause, Resume and dropped audio have separate events.
 - FTS5 searches caption/translation text alongside title search. Closed-session deletion cascades through session data. Approved signatures survive conversation deletion with null provenance; delete-all preserves active sessions.
 - Use transactions, foreign keys, indexes, ordered migrations, pre-migration backups, and quick integrity checks. Never silently replace damaged history. Maintain checks/optimizes/vacuums healthy databases.
 - Log to terminal and logs/application.log: four files total (current + three backups), 2 MiB each, about 8 MiB total. Native crash tracing follows the current log across rotation. Include lifecycle, device changes, manual refresh, drops, warnings, timings. Never log raw audio, caption text, signatures, or secrets.

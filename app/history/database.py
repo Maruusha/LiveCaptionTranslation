@@ -13,7 +13,7 @@ from threading import RLock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "history.sqlite3"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def local_timestamp() -> str:
@@ -54,6 +54,8 @@ class HistoryMessage:
     warning: bool
     error_text: str | None
     translation_state: str = "none"
+    capture_started_at: str | None = None
+    capture_ended_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +64,9 @@ class HistoryEvent:
     session_id: int
     event_type: str
     occurred_at: str
+    ended_at: str | None = None
+    start_offset_seconds: float | None = None
+    end_offset_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +285,7 @@ class HistoryDatabase:
             2: self._migrate_to_version_2,
             3: self._migrate_to_version_3,
             4: self._migrate_to_version_4,
+            5: self._migrate_to_version_5,
         }
         while current_version < SCHEMA_VERSION:
             next_version = current_version + 1
@@ -406,6 +412,27 @@ class HistoryDatabase:
                    ON messages(session_id, id) WHERE translation_state IN ('pending', 'failed')"""
             )
 
+    def _migrate_to_version_5(self) -> None:
+        """Store capture times separately from processing times."""
+        columns_to_add = {
+            "messages": {"capture_started_at": "TEXT", "capture_ended_at": "TEXT"},
+            "session_events": {
+                "ended_at": "TEXT",
+                "start_offset_seconds": "REAL",
+                "end_offset_seconds": "REAL",
+            },
+        }
+        with self._connection:
+            for table, additions in columns_to_add.items():
+                columns = {
+                    row["name"] for row in self._connection.execute(f"PRAGMA table_info({table})")
+                }
+                for column, column_type in additions.items():
+                    if column not in columns:
+                        self._connection.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {column} {column_type}"
+                        )
+
     def _create_pre_migration_backup(self, target_version: int) -> Path:
         source = Path(self.path)
         base = source.with_name(f"{source.name}.pre-v{target_version}.backup")
@@ -484,7 +511,7 @@ class HistoryDatabase:
                 (session_id, ended_at),
             )
 
-    def pause_session(self, session_id: int) -> None:
+    def pause_session(self, session_id: int, *, occurred_at: str | None = None) -> None:
         """Mark one open session paused and record its pause boundary."""
 
         self._set_open_session_status(
@@ -492,9 +519,10 @@ class HistoryDatabase:
             expected_status="live",
             new_status="paused",
             event_type="pause",
+            occurred_at=occurred_at,
         )
 
-    def resume_session(self, session_id: int) -> None:
+    def resume_session(self, session_id: int, *, occurred_at: str | None = None) -> None:
         """Mark one paused session live and record its resume boundary."""
 
         self._set_open_session_status(
@@ -502,6 +530,7 @@ class HistoryDatabase:
             expected_status="paused",
             new_status="live",
             event_type="resume",
+            occurred_at=occurred_at,
         )
 
     def _set_open_session_status(
@@ -510,8 +539,9 @@ class HistoryDatabase:
         expected_status: str,
         new_status: str,
         event_type: str,
+        occurred_at: str | None,
     ) -> None:
-        occurred_at = local_timestamp()
+        occurred_at = occurred_at or datetime.now(timezone.utc).isoformat(timespec="microseconds")
         with self._lock, self._connection:
             cursor = self._connection.execute(
                 """
@@ -532,6 +562,29 @@ class HistoryDatabase:
                 (session_id, event_type, occurred_at),
             )
 
+    def add_audio_gap(
+        self,
+        session_id: int,
+        start_offset_seconds: float,
+        end_offset_seconds: float,
+        occurred_at: str,
+        ended_at: str | None,
+    ) -> HistoryEvent:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                INSERT INTO session_events(
+                    session_id, event_type, occurred_at, ended_at,
+                    start_offset_seconds, end_offset_seconds
+                ) VALUES (?, 'audio_gap', ?, ?, ?, ?)
+                """,
+                (session_id, occurred_at, ended_at, start_offset_seconds, end_offset_seconds),
+            )
+            return HistoryEvent(
+                int(cursor.lastrowid), session_id, "audio_gap", occurred_at, ended_at,
+                start_offset_seconds, end_offset_seconds,
+            )
+
     def add_message(
         self,
         *,
@@ -550,6 +603,8 @@ class HistoryDatabase:
         created_at: str | None = None,
         live_chunk_key: str | None = None,
         translation_state: str | None = None,
+        capture_started_at: str | None = None,
+        capture_ended_at: str | None = None,
     ) -> int:
         with self._lock, self._connection:
             cursor = self._connection.execute(
@@ -558,8 +613,9 @@ class HistoryDatabase:
                     session_id, session_person_id, speaker_label, start_offset_seconds,
                     end_offset_seconds, created_at, source_language,
                     language_confidence, original_text, target_language,
-                    translated_text, warning, error_text, live_chunk_key, translation_state
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    translated_text, warning, error_text, live_chunk_key, translation_state,
+                    capture_started_at, capture_ended_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -577,6 +633,8 @@ class HistoryDatabase:
                     error_text,
                     live_chunk_key,
                     translation_state or ("complete" if translated_text else "none"),
+                    capture_started_at,
+                    capture_ended_at,
                 ),
             )
             return int(cursor.lastrowid)
@@ -808,6 +866,8 @@ class HistoryDatabase:
             warning=bool(row["warning"]),
             error_text=row["error_text"],
             translation_state=str(row["translation_state"]),
+            capture_started_at=row["capture_started_at"],
+            capture_ended_at=row["capture_ended_at"],
         )
 
     def upsert_session_person(
@@ -1391,7 +1451,8 @@ class HistoryDatabase:
         with self._lock:
             rows = self._connection.execute(
                 """
-                SELECT id, session_id, event_type, occurred_at
+                SELECT id, session_id, event_type, occurred_at, ended_at,
+                       start_offset_seconds, end_offset_seconds
                 FROM session_events
                 WHERE session_id = ?
                 ORDER BY id
@@ -1404,6 +1465,9 @@ class HistoryDatabase:
                 session_id=int(row["session_id"]),
                 event_type=str(row["event_type"]),
                 occurred_at=str(row["occurred_at"]),
+                ended_at=row["ended_at"],
+                start_offset_seconds=row["start_offset_seconds"],
+                end_offset_seconds=row["end_offset_seconds"],
             )
             for row in rows
         ]

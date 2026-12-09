@@ -32,10 +32,11 @@ def clean_up_qt_objects_after_tests():
     deadline = monotonic() + 3.0
     while any(
         isValid(widget)
+        and (session := getattr(widget, "_session", None)) is not None
         and (
-            getattr(widget, "_capture_start", None) is not None
-            or getattr(widget, "_capture_stop", None) is not None
-            or getattr(widget, "_saved_translation", None) is not None
+            session.start_operation is not None
+            or session.stop_operation is not None
+            or session.saved_translation is not None
         )
         for widget in widgets
     ):

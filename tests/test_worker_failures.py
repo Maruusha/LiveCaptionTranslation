@@ -16,12 +16,12 @@ from app.core.state import RuntimeState, WorkerStage
 from app.history.database import HistoryDatabase
 from app.main import create_application
 from app.speech.vad import SpeechSegment
-from app.ui import main_window
+from app.core import session
 from app.ui.main_window import MainWindow
 from app.ui.overlay_settings import MemorySettings
 
 
-def fail(*_args):
+def fail(*_args, **_kwargs):
     raise RuntimeError("Simulated worker failure")
 
 
@@ -82,15 +82,15 @@ def worker_session(monkeypatch):
                     )
                 )
 
-            monitor.recognition_worker._model_factory = create_model
+            monitor.pipeline.recognition_worker._model_factory = create_model
             detector = fail if stage is WorkerStage.VAD else lambda _samples: None
-            monitor.voice_activity_worker._detector_factory = lambda: detector
-            monitor.translation_worker._model_factory = (
+            monitor.pipeline.voice_activity_worker._detector_factory = lambda: detector
+            monitor.pipeline.translation_worker._model_factory = (
                 fail if stage is WorkerStage.TRANSLATION
                 else lambda *_args: SimpleNamespace(translate=lambda _text: "Bonjour")
             )
-            if monitor.speaker_worker is not None:
-                monitor.speaker_worker._model_factory = fail
+            if monitor.pipeline.speaker_worker is not None:
+                monitor.pipeline.speaker_worker._model_factory = fail
             if configure is not None:
                 configure(monitor, history)
             return monitor
@@ -125,25 +125,25 @@ def test_required_worker_failure_stops_and_keeps_accepted_caption(worker_session
     window, monitor, history, _release = worker_session(stage)
     session_id = history.list_sessions()[0].id
     recorded_audio = np.ones(512, dtype=np.float32)
-    monitor._handle_speech_segment(SpeechSegment(recorded_audio, 0, 512))
+    monitor.pipeline._handle_speech_segment(SpeechSegment(recorded_audio, 0, 512))
 
     if stage is WorkerStage.CAPTURE:
-        monkeypatch.setattr(monitor, "_accept_audio", fail)
+        monkeypatch.setattr(monitor.pipeline, "accept_audio", fail)
     elif stage is WorkerStage.AUDIO_PROCESSING:
-        monkeypatch.setattr(monitor.processing_worker, "_create_resampler", fail)
+        monkeypatch.setattr(monitor.pipeline.processing_worker, "_create_resampler", fail)
     monitor._stream.callback(recorded_audio, 512, None, None)
 
     wait_until(lambda: window.runtime_state is RuntimeState.ERROR)
-    assert window._capture_stop is None
+    assert window._session.stop_operation is None
     assert window.start_stop_button.isEnabled()
     assert window.statusBar().currentMessage() == f"{stage.value} failed"
     assert "Simulated worker failure" in window.device_status.text()
     assert history.list_sessions()[0].status == "incomplete"
     assert not monitor.is_running
     if stage is not WorkerStage.CAPTURE:
-        queued_frames = monitor.audio_buffer.stats.queued_frames
-        monitor._accept_audio(recorded_audio, 16_000)
-        assert monitor.audio_buffer.stats.queued_frames == queued_frames
+        queued_frames = monitor.pipeline.audio_buffer.stats.queued_frames
+        monitor.pipeline.accept_audio(recorded_audio, 16_000)
+        assert monitor.pipeline.audio_buffer.stats.queued_frames == queued_frames
     [caption] = history.get_messages(session_id)
     assert caption.original_text == "Hello"
     assert caption.translated_text == "Bonjour"
@@ -154,7 +154,7 @@ def test_optional_worker_failure_preserves_captions(worker_session, stage):
     window, monitor, history, _release = worker_session(stage)
     session_id = history.list_sessions()[0].id
     samples = np.ones(16_000, dtype=np.float32)
-    monitor._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
+    monitor.pipeline._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
     expected_state = "failed" if stage is WorkerStage.TRANSLATION else "complete"
     wait_until(
         lambda: any(
@@ -201,10 +201,10 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
         return [SimpleNamespace(text=original)], SimpleNamespace(language="en")
 
     def configure(monitor, _history):
-        monitor.recognition_worker._model_factory = lambda: SimpleNamespace(
+        monitor.pipeline.recognition_worker._model_factory = lambda: SimpleNamespace(
             transcribe=transcribe
         )
-        monitor.translation_worker._model_factory = lambda *_: SimpleNamespace(
+        monitor.pipeline.translation_worker._model_factory = lambda *_: SimpleNamespace(
             translate=translate
         )
 
@@ -215,7 +215,7 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
     samples = np.ones(16_000, dtype=np.float32)
     try:
         for index in range(3):
-            monitor._handle_speech_segment(
+            monitor.pipeline._handle_speech_segment(
                 SpeechSegment(samples, index * samples.size, (index + 1) * samples.size)
             )
         wait_until(
@@ -243,8 +243,8 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
         assert [caption.translation_state for caption in saved] == [
             "complete", "pending", "pending"
         ]
-        assert monitor.translation_stats.deferred_captions == 2
-        assert monitor.translation_stats.failed_captions == 0
+        assert monitor.pipeline.translation_stats.deferred_captions == 2
+        assert monitor.pipeline.translation_stats.failed_captions == 0
         assert [caption.id for caption in saved][:2] == [first_saved.id, second_saved.id]
     finally:
         release_recognition.set()
@@ -264,7 +264,7 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
         }[text]
 
     monkeypatch.setattr(
-        main_window, "LocalTranslator", lambda: SimpleNamespace(translate=translate_saved)
+        session, "LocalTranslator", lambda: SimpleNamespace(translate=translate_saved)
     )
     with closing(HistoryDatabase(history_path)) as reopened:
         replay = MainWindow(
@@ -279,12 +279,12 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
             assert button.isEnabled()
             before = replay.caption_chat.messages
             button.click()
-            wait_until(lambda: replay._saved_translation is None)
+            wait_until(lambda: replay._session.saved_translation is None)
             assert before[-1].translation_state == "failed"
             assert "Translation failed" in before[-1].message_label.text()
             assert button.isEnabled()
             button.click()
-            wait_until(lambda: replay._saved_translation is None)
+            wait_until(lambda: replay._session.saved_translation is None)
             assert replay.caption_chat.messages == before
             assert [bubble.translated_text for bubble in before] == [
                 "Premier sous-titre", "Deuxieme sous-titre", "Troisieme sous-titre"
@@ -301,7 +301,7 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
             assert not button.isEnabled()
         finally:
             replay.close()
-            wait_until(lambda: replay._saved_translation is None)
+            wait_until(lambda: replay._session.saved_translation is None)
 
 
 def test_slow_speaker_detection_updates_the_original_bubble(worker_session):
@@ -314,7 +314,7 @@ def test_slow_speaker_detection_updates_the_original_bubble(worker_session):
         return np.array([1.0, 0.0], dtype=np.float32)
 
     def configure(monitor, _history):
-        monitor.speaker_worker._model_factory = lambda: SimpleNamespace(
+        monitor.pipeline.speaker_worker._model_factory = lambda: SimpleNamespace(
             dimension=2, compute=compute
         )
 
@@ -322,7 +322,7 @@ def test_slow_speaker_detection_updates_the_original_bubble(worker_session):
     session_id = history.list_sessions()[0].id
     samples = np.ones(16_000, dtype=np.float32)
     try:
-        monitor._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
+        monitor.pipeline._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
         wait_until(
             lambda: speaker_started.is_set()
             and bool(window.caption_chat.messages)
@@ -355,13 +355,13 @@ def test_failure_during_stop_marks_history_incomplete_before_queued_gui_event(
         fail()
 
     try:
-        monkeypatch.setattr(monitor.processing_worker, "_create_resampler", fail_while_draining)
+        monkeypatch.setattr(monitor.pipeline.processing_worker, "_create_resampler", fail_while_draining)
         monitor._stream.callback(np.ones(512, dtype=np.float32), 512, None, None)
         assert entered.wait(timeout=1.0)
         window.stop_button.click()
         release.set()
-        assert window._capture_stop is not None
-        window._capture_stop.thread.join(timeout=3.0)
+        assert window._session.stop_operation is not None
+        window._session.stop_operation.thread.join(timeout=3.0)
         window._poll_microphone_stop()
         assert window.runtime_state is RuntimeState.ERROR
         assert history.list_sessions()[0].status == "incomplete"
@@ -389,7 +389,7 @@ def test_health_check_detects_inactive_microphone(worker_session):
 )
 def test_health_check_detects_worker_exit_without_event(worker_session, worker_name, stage):
     window, monitor, history, _release = worker_session(None)
-    getattr(monitor, worker_name).stop()
+    getattr(monitor.pipeline, worker_name).stop()
     window._update_performance_stats()
 
     wait_until(lambda: window.runtime_state is RuntimeState.ERROR)
@@ -427,19 +427,58 @@ def test_loopback_read_failure_stops_session(worker_session, monkeypatch):
         release_read.set()
 
 
+@pytest.mark.parametrize("use_loopback", [False, True])
+def test_capture_sources_use_the_same_caption_lifecycle(worker_session, monkeypatch, use_loopback):
+    class Recorder:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def record(self, numframes):
+            sleep(0.01)
+            return np.zeros((numframes, 2), dtype=np.float32)
+
+    monkeypatch.setattr(
+        loopback.sc, "get_microphone",
+        lambda *_args, **_kwargs: SimpleNamespace(recorder=lambda **_options: Recorder()),
+    )
+    window, monitor, history, _ = worker_session(use_loopback=use_loopback)
+    session_id = window._session.history_session_id
+    recognition = monitor.pipeline.recognition_worker
+
+    window.pause_resume_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.PAUSED)
+    assert history.get_session(session_id).status == "paused"
+    assert recognition.is_running
+
+    window.pause_resume_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.LIVE)
+    assert monitor.pipeline.recognition_worker is recognition
+    samples = np.ones(512, dtype=np.float32)
+    monitor.pipeline._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
+    window.stop_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+    [message] = history.get_messages(session_id)
+    assert message.translated_text == "Bonjour"
+    assert history.get_session(session_id).status == "completed"
+    assert not recognition.is_running
+
+
 def test_audio_waits_for_required_models_and_history(worker_session):
     entered = Event()
     release = Event()
 
     def configure(monitor, _history):
-        create_model = monitor.recognition_worker._model_factory
+        create_model = monitor.pipeline.recognition_worker._model_factory
 
         def delayed_model():
             entered.set()
             assert release.wait(timeout=5.0)
             return create_model()
 
-        monitor.recognition_worker._model_factory = delayed_model
+        monitor.pipeline.recognition_worker._model_factory = delayed_model
 
     try:
         window, monitor, history, _ = worker_session(wait_for_live=False, configure=configure)
@@ -453,14 +492,14 @@ def test_audio_waits_for_required_models_and_history(worker_session):
         release.set()
         wait_until(lambda: window.runtime_state is RuntimeState.LIVE)
         assert history.list_sessions()[0].status == "live"
-        assert monitor.recognition_worker.is_ready
-        assert monitor.voice_activity_worker.is_ready
+        assert monitor.pipeline.recognition_worker.is_ready
+        assert monitor.pipeline.voice_activity_worker.is_ready
         # FakeStream sent a frame during its start call, before history was committed.
-        assert monitor.audio_buffer.stats.queued_frames == 0
-        assert monitor.processing_worker.stats.input_frames == 0
+        assert monitor.pipeline.audio_buffer.stats.queued_frames == 0
+        assert monitor.pipeline.processing_worker.stats.input_frames == 0
 
         monitor._stream.callback(np.ones(512, dtype=np.float32), 512, None, None)
-        wait_until(lambda: monitor.processing_worker.stats.input_frames == 1)
+        wait_until(lambda: monitor.pipeline.processing_worker.stats.input_frames == 1)
     finally:
         release.set()
 
@@ -473,8 +512,8 @@ def test_missing_recognition_model_rolls_back_before_opening_device(worker_sessi
     wait_until(lambda: window.runtime_state is RuntimeState.ERROR)
     assert history.list_sessions() == []
     assert not monitor.is_running
-    assert not monitor.voice_activity_worker.is_running
-    assert not monitor.translation_worker.is_running
+    assert not monitor.pipeline.voice_activity_worker.is_running
+    assert not monitor.pipeline.translation_worker.is_running
     assert window.statusBar().currentMessage() == "Speech recognition failed"
     assert window.start_stop_button.isEnabled()
 
@@ -484,14 +523,14 @@ def test_cancel_during_model_load_allows_retry_after_cleanup(worker_session):
     release = Event()
 
     def configure(monitor, _history):
-        create_model = monitor.recognition_worker._model_factory
+        create_model = monitor.pipeline.recognition_worker._model_factory
 
         def delayed_model():
             entered.set()
             assert release.wait(timeout=5.0)
             return create_model()
 
-        monitor.recognition_worker._model_factory = delayed_model
+        monitor.pipeline.recognition_worker._model_factory = delayed_model
 
     try:
         window, monitor, history, _ = worker_session(wait_for_live=False, configure=configure)
@@ -504,7 +543,7 @@ def test_cancel_during_model_load_allows_retry_after_cleanup(worker_session):
 
         release.set()
         wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
-        assert not monitor.recognition_worker.is_running
+        assert not monitor.pipeline.recognition_worker.is_running
         assert history.list_sessions() == []
 
         window.start_stop_button.click()
@@ -530,7 +569,7 @@ def test_prepare_failure_releases_started_workers(worker_session, monkeypatch, f
 
     def configure(monitor, history):
         if failure_point == "worker":
-            monitor.processing_worker.start = fail
+            monitor.pipeline.processing_worker.start = fail
         if failure_point == "history":
             def unavailable(**_options):
                 raise sqlite3.OperationalError("history unavailable")
@@ -541,10 +580,10 @@ def test_prepare_failure_releases_started_workers(worker_session, monkeypatch, f
     wait_until(lambda: window.runtime_state is RuntimeState.ERROR)
     assert history.list_sessions() == []
     assert not monitor.is_running
-    assert not monitor.recognition_worker.is_running
-    assert not monitor.voice_activity_worker.is_running
-    assert not monitor.processing_worker.is_running
-    assert not monitor.translation_worker.is_running
+    assert not monitor.pipeline.recognition_worker.is_running
+    assert not monitor.pipeline.voice_activity_worker.is_running
+    assert not monitor.pipeline.processing_worker.is_running
+    assert not monitor.pipeline.translation_worker.is_running
     if failure_point == "history":
         assert len(streams) == 1
         assert streams[0].closed
@@ -589,7 +628,7 @@ def test_resume_waits_for_speech_detection_and_keeps_same_session(worker_session
     release = Event()
     window, monitor, history, _ = worker_session()
     session_id = history.list_sessions()[0].id
-    recognition_thread = monitor.recognition_worker._thread
+    recognition_thread = monitor.pipeline.recognition_worker._thread
     window.pause_resume_button.click()
     wait_until(lambda: window.runtime_state is RuntimeState.PAUSED)
 
@@ -599,7 +638,7 @@ def test_resume_waits_for_speech_detection_and_keeps_same_session(worker_session
         return lambda _samples: None
 
     try:
-        monitor.voice_activity_worker._detector_factory = delayed_detector
+        monitor.pipeline.voice_activity_worker._detector_factory = delayed_detector
         window.pause_resume_button.click()
         assert entered.wait(timeout=1.0)
         assert window.runtime_state is RuntimeState.RESUMING
@@ -610,6 +649,6 @@ def test_resume_waits_for_speech_detection_and_keeps_same_session(worker_session
         wait_until(lambda: window.runtime_state is RuntimeState.LIVE)
         assert history.get_session(session_id).status == "live"
         assert len(history.list_sessions()) == 1
-        assert monitor.recognition_worker._thread is recognition_thread
+        assert monitor.pipeline.recognition_worker._thread is recognition_thread
     finally:
         release.set()

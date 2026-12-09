@@ -2,7 +2,11 @@
 
 Initial review **25 November 2026**. Progress updated **1 December 2026**.
 
-**R1, R2, R3, R7 and M3 are implemented.** Original captions appear as Whisper finishes. Q3, Q5, T1 and D2 have parts in place for late speaker labels, deferred translation and saved-message updates. Real Windows audio and game-performance checks remain open. See the [suggested next change](#22-suggested-next-change).
+**Implemented:** R1, R2, R3, R5 B, R6 A, R7, Q6 A+B+C and M3. The session service coordinates both recorders through a shared caption pipeline. Schema v5 saves capture times and audio gaps. R6 C stays on the future-work list.
+
+**Partly implemented:** Q3 and D2 link late results to saved captions. Q5 and T1 support deferring and finishing saved translations. D7 uses capture time to order new history entries. A1 and A2 have device-selection and refresh safeguards. Stable microphone identity and a safer refresh still need work.
+
+The latest automated run passed **159 tests**. Real-device checks for the shared pipeline and timeline gaps, plus game-performance checks, remain open. See the [suggested next change](#22-suggested-next-change).
 
 Reading guide: start with the [recommendation](#1-main-recommendation) and [first priorities](#3-current-design-what-to-retain-and-where-it-strains). Sections 4–16 contain **90 improvement items**, each with alternative approaches. Then see the [8 architecture options](#17-larger-architecture-alternatives), [implementation order](#19-step-by-step-implementation-order), [test checklist](#20-measurement-and-acceptance-checklist) and [file map](#21-file-to-work-map). Technical terms are explained in the [glossary](#23-short-glossary).
 
@@ -54,13 +58,13 @@ Priority runs from P0 (correctness and data safety) through P1 (next improvement
 
 ## 3. Current design: what to retain and where it strains
 
-Microphone or computer audio → mono 16 kHz → Silero speech chunks → Whisper → save and show the original in audio order. French and English captions also go to the local translator. Optional speaker matching runs alongside Whisper. Each result updates the matching saved message and chat bubble. The overlay updates only when the result belongs to its latest caption.
+The session service starts the selected recorder. Both sources feed the same pipeline from bounded audio queues to mono 16 kHz, Silero speech chunks and Whisper. Queue drops preserve a gap on the timeline. Originals are saved and shown in audio order. Translation and speaker matching update the same saved message and bubble when ready. The overlay applies updates for the caption it is currently showing.
 
 Useful foundations already exist: a state machine, immutable audio copies, bounded work queues, separate speech/translation engines, language gating, explicit speaker approval, SQL parameters, foreign keys, WAL, FTS5, migration backups, log rotation, injectable test doubles and shutdown-drain tests. Preserve them during refactoring.
 
 | First priorities | Why | Detailed items |
 | --- | --- | --- |
-| Finish lifecycle safety and verify on real devices | R1, R2, R3 and R7 passed automated checks. Callback failures, stalled workers and live device behavior need further work. | R4, R8 and section 20 |
+| Finish lifecycle safety and verify on real devices | Automated checks cover both recorders through the shared pipeline. Callback failures, stalled workers and real Windows device behavior need further work. | R4, R8 and section 20 |
 | Bound the entire pipeline | Bounded input queues do not bound result dictionaries or UI handoffs | Q1–Q4 |
 | Make mandatory history genuinely reliable | A failed save currently leaves a visible caption without a durable copy | D1–D3 |
 | Protect late updates | Original delivery is independent. A failed save or a stale result can still leave a caption without its later updates. | Q3, D1, D2 |
@@ -102,15 +106,16 @@ Sources: [main window](app/ui/main_window.py), [entry point](app/main.py), [stat
 
 ### R5. Move session coordination out of MainWindow — P1 / L
 
-- **Observed.** The main window still combines layout, worker lifecycle, history, speaker conversion, settings and metrics. R7 centralizes the control rules within that window.
+- **Implemented B.** The plain Python [session service](app/core/session.py) owns Start, Pause, Resume, Stop, worker failures, live caption writes, and saved-translation runs. The main window passes the selected source and settings to the service, displays its events, and uses Qt to deliver worker notifications on the GUI thread.
 - **Ways:** A) extract a Qt-aware SessionController; B) a Qt-independent application service with UI adapters; C) separate headless engine process plus a presentation client.
-- **Recommend:** B incrementally. First extract lifecycle and result handling without changing behavior; then history/settings services. Keep Qt widget access on the GUI thread. Existing control/history tests must remain green after each extraction.
+- **Verified.** A test runs Start, Pause, Resume, Stop and an update to a saved caption without a Qt window. Existing window tests cover simulated native workers, shutdown, history and deferred translation.
+- **Remaining.** History browsing and settings stay in the window. D5 covers moving slow database operations off the GUI thread. Option C remains available for crash isolation.
 
 ### R6. Prefer composition for audio sources — P1 / M
 
-- **Observed:** `LoopbackCaptureMonitor` inherits a microphone class and supplies a dummy microphone index to reuse the pipeline.
-- **Ways:** A) shared `CaptionPipeline` plus interchangeable capture sources; B) a small shared monitor base; C) a native capture adapter behind a common interface.
-- **Recommend:** A. Define start/pause/stop, format, error and device identity contracts. Keep microphone and loopback implementations independent; run the same lifecycle contract tests against both.
+- **Implemented A.** The microphone and Windows loopback each own their device and use the same `CaptionPipeline` for processing, voice activity detection, recognition, translation and optional speakers. The session service starts and stops either source through the same interface.
+- **Verified.** Both sources pass the same Start, Pause, Resume, Stop and caption-saving test with simulated devices.
+- **Future C.** Evaluate a native capture adapter behind the same interface if the app needs better access to Windows audio formats, device failures or timestamps. [Shared pipeline](app/audio/pipeline.py)
 
 ### R7. Reduce duplicated runtime flags — P1 / M
 
@@ -127,7 +132,7 @@ Sources: [main window](app/ui/main_window.py), [entry point](app/main.py), [stat
 
 ## 5. Queues, job identity and data flow
 
-Sources: [audio queue](app/core/queues.py), [recognition](app/speech/recognition.py), [translation](app/translation/translator.py), [speaker join](app/audio/microphone.py), [UI handoff](app/ui/main_window.py).
+Sources: [audio queue](app/core/queues.py), [recognition](app/speech/recognition.py), [translation](app/translation/translator.py), [speaker join](app/audio/pipeline.py), [session handoff](app/core/session.py).
 
 ### Q1. Bound all result buffers, not just work queues — P0 / M
 
@@ -161,9 +166,8 @@ Sources: [audio queue](app/core/queues.py), [recognition](app/speech/recognition
 
 ### Q6. Preserve timeline gaps when audio is dropped — P1 / M
 
-- **Observed:** capture frames carry `captured_at`, but VAD offsets advance from processed samples. Dropped frames can compress time and join audio that was not adjacent.
-- **Ways:** A) sample sequence numbers plus explicit gap events; B) capture-clock mapping to a monotonic session clock; C) both audio-time and wall-time ranges in each segment.
-- **Recommend:** A+C. Reset VAD/resampler state at a real discontinuity, record the gap and preserve pause boundaries. Test overflow during a word, sample-rate changes and clock changes; do not manufacture continuous speech across missing audio.
+- **Implemented A+B+C.** Both audio queues number submissions and track their positions on the session timeline, including dropped frames. The resampler and speech detector start fresh at applicable discontinuities. The capture clock uses monotonic elapsed time and sample counts, with a fixed UTC anchor for the conversation. History saves caption and gap ranges, and shows dropped audio separately from Pause and Resume.
+- **Verified.** Tests cover a drop before resampling, a drop between speech blocks, a dropped tail after Resume and saved timing. Run the same checks with real Windows audio. Loopback block times are estimated at read completion because the current adapter supplies audio blocks without device timestamps.
 
 ### Q7. Give queues explicit lifecycle and admission validation — P2 / S–M
 
@@ -177,13 +181,15 @@ Sources: [devices](app/audio/devices.py), [loopback](app/audio/loopback.py), [mi
 
 ### A1. Make device identity reliable — P1 / M
 
-- **Observed:** microphone backend aliases use name heuristics; ASCII-only normalization can mishandle non-Latin names. Two devices can share a name, and Qt/PortAudio names may differ.
+- **In place.** Refresh keeps a playback device by its endpoint ID. Microphone selection and settings use the normalized device name and host API, so they can survive a PortAudio index change. Microphone disconnect checks use device descriptions from Qt.
+- **Remaining.** PortAudio groups microphone aliases with ASCII-only name matching. Identical names and different descriptions across Qt and PortAudio can give an ambiguous or wrong match. Playback restore can also use a saved name when the endpoint ID is unavailable.
 - **Ways:** A) Unicode-safe matching with ambiguous-match rejection; B) Windows endpoint IDs as the primary identity; C) one backend for discovery and capture.
 - **Recommend:** A now, evaluate B. Keep the current selection when still connected; clearly announce a fallback. Test identical names, renamed devices, accented/non-Latin names, changed indices and no default endpoint.
 
 ### A2. Refresh devices without global backend disruption — P1 / M
 
-- **Observed:** microphone Refresh calls private PortAudio terminate/initialize functions; current UI guards help but do not make a process-global reset intrinsically safe.
+- **In place.** Microphone refresh wraps the private PortAudio terminate and initialize calls in one helper. The capture controls allow a refresh when idle or after an error once capture has been released. Device changes can defer refresh until Stop. Computer-audio refresh re-queries the playback endpoints through SoundCard.
+- **Remaining.** The PortAudio reset affects the entire app process. The helper checks whether the private functions are callable. Device discovery still runs on the GUI thread, and bursts of device-change notifications can trigger repeated queries.
 - **Ways:** A) encapsulate/version-check the reset and require no live streams; B) discover via stable Windows endpoint APIs; C) isolate discovery/capture in a helper process.
 - **Recommend:** A with lifecycle tests, then B if needed. Debounce device-change bursts and keep discovery off the GUI thread. Test connect/disconnect while starting, pausing and stopping—not only while idle.
 
@@ -277,6 +283,7 @@ Source: [recognition worker](app/speech/recognition.py).
 
 ### M2. Compare speech models without changing the app — P2 / M
 
+- **Benchmark on this PC.** Compare the current multilingual Whisper `small` with multilingual `base` on the same French and English clips. Use the same chunk limit and language settings for each comparison. Measure time to the original caption, queue buildup, and errors in names, numbers and accented speech. Try multilingual `tiny` if `base` still takes too long. Use the results to decide whether to offer a lower-CPU model option.
 - **Ways:** A) current multilingual small; B) multilingual base/tiny for a lower-cost mode; C) a different engine such as quantized whisper.cpp or a suitable streaming sherpa-onnx model.
 - **Trade-offs:** smaller models may lose names/accents; a different runtime changes deployment and may not be faster here; language-specific streaming models change automatic-language behavior.
 - **Recommend:** a common recognizer interface and a fixed French/English benchmark before selecting anything. Do not pick an English-only model for the bilingual default. Upstream benchmark numbers are not this PC's results. [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
@@ -412,7 +419,7 @@ Sources: [database repository](app/history/database.py), [history/display integr
 
 ### D2. Store one caption atomically and idempotently — P0 / M
 
-- **Partly implemented.** Schema v4 enforces one original per session and live chunk key. Translation updates apply only to pending or failed rows. A duplicate original still raises an insert error. Speaker identity, signature and message writes use separate transactions, so a failure can save only part of a speaker update.
+- **Partly implemented.** A unique database key prevents two originals from sharing the same session and chunk key. Translation updates apply only to pending or failed rows. A duplicate original still raises an insert error. Speaker identity, signature and message writes use separate transactions, so a failure can save only part of a speaker update.
 - **Ways:** A) a repository `save_caption()` transaction; B) unit-of-work around existing repository methods; C) versioned message/upsert commands keyed by session/job ID.
 - **Recommend:** A+C. Include provenance and a clear original/translation/speaker status. Test failure between every write and duplicate result replay; either the complete intended change commits or it rolls back safely.
 
@@ -421,6 +428,8 @@ Sources: [database repository](app/history/database.py), [history/display integr
 - **Observed/risk:** initialization calls `_create_schema()` before checking the stored version and before pre-migration backup. Migration scripts and version updates are not one clearly explicit atomic boundary. A newer database can be touched before rejection.
 - **Ways:** A) read-only version inspection, backup, then explicit migration transaction; B) migrate a validated copy and replace only after success; C) a small migration framework with equivalent guarantees.
 - **Recommend:** A for this schema. Understand `executescript()` transaction behavior rather than assuming a surrounding context manager makes every step atomic. Test real old-schema fixtures, future versions, duplicate session labels and interruption between schema/version changes. [Python sqlite3](https://docs.python.org/3.12/library/sqlite3.html)
+
+- **Deferred TODO.** Remove all schema migration code from `app/history/database.py`, clear the app’s local databases, and initialize a fresh SQLite database directly from the current schema. Confirm the reset before deleting saved conversations and speaker profiles.
 
 ### D4. Define durability and integrity guarantees — P1 / M
 
@@ -442,9 +451,9 @@ Sources: [database repository](app/history/database.py), [history/display integr
 
 ### D7. Store event time separately from processing time — P1 / M
 
-- **Observed.** The GUI timestamps an original when it processes the recognition result. Later translations keep that timestamp. Delayed recognition can still place pre-pause speech after a Resume divider when history reloads. Timestamps have second precision.
+- **Partly implemented through Q6.** Schema v5 stores capture start and end separately from the time the original was saved. History uses capture time to position new captions around Pause, Resume and gap events. Older messages use their saved timestamp.
 - **Ways:** A) store capture range, finalized time and saved time; B) a session event sequence ordering all timeline entries; C) map audio offsets to pause-aware wall time.
-- **Recommend A+B**, with C where wall time is needed. Test recognition delayed across Pause and Resume, multiple events in one second, time-zone changes and dropped audio.
+- **Remaining.** Evaluate a shared event sequence and a separate model-completion timestamp. Verify ordering across Pause and Resume with delayed recognition and real devices.
 
 ### D8. Keep schema fields meaningful and relationships valid — P1–P2 / M
 
@@ -727,7 +736,7 @@ Two different changes: A) C# WPF/WinUI shell with a local engine; B) C++/Rust au
 
 ### Option 7 — Local job ledger and replayable text events
 
-Schema v4 already stores live chunk keys and translation state. A fuller ledger could also record interrupted stages and preserve finalized text if the GUI cannot write it.
+The current schema stores live chunk keys, translation state and capture ranges. A fuller ledger could also record interrupted stages and preserve finalized text if the GUI cannot write it.
 
 - **Ways:** current SQLite tables plus stable job/status columns; an append-only text event table with current-state projections; a small bounded durable outbox for finalized text.
 - **Benefits:** duplicate-safe delivery, late speaker/translation updates, stronger crash recovery and a UI that can reconnect/reload.
@@ -785,10 +794,10 @@ R1, R2, R3 and R7 are implemented and covered by automated tests. Slices 1 and 2
 | --- | --- | --- | --- |
 | 1. Safety regression tests | R1–R3 and R7 covered. Add tests for R4, Q1/Q4, D1/D3/D10, S1 and remaining X2/X3 cases. | None | Reproduce each failure with a test before changing its behavior |
 | 2. Lifecycle ownership | R1–R3 and R7 implemented. Finish R4/R8 and run live Windows checks. | Relevant tests from slice 1 | Start, Pause, Resume, Stop and Close are safe through failures, device release and delayed work |
-| 3. Reliable job/result flow | Q1–Q7, starting with Q1 | Capture lifecycle in place and relevant tests for each change | Bounded stress test, missing speaker, duplicate/stale events and Skip policy pass |
+| 3. Reliable job/result flow | Q6 implemented. Continue with Q1–Q5 and Q7. | Capture lifecycle in place and relevant tests for each change | Bounded stress test, missing speaker, duplicate/stale events and Skip policy pass |
 | 4. Reliable history | D1–D4/D7–D10 | Stable IDs from slice 3 | Save failures visible; atomic replay, backup/restore, migration and second-instance tests pass |
 | 5. Measurements and low-CPU tuning | O1–O5, M1, V1/V3, A4 | Stable pipeline | Repeatable current-PC baseline; chosen setting improves agreed metrics without quality loss |
-| 6. Controller/adapters extraction | R5/R6, C4/C5 | Existing tests preserved | Same behavior through smaller modules; headless replay can exercise the pipeline |
+| 6. Controller/adapters extraction | R5 B and R6 A implemented. C4/C5 remain. | Existing tests preserved | Capture lifecycle can be tested without a window and both audio sources share a caption pipeline |
 | 7. Earlier useful text | M3 and saved translation implemented. Continue with T2, Q3 and D2. | Stable IDs/storage | Original appears independently and translation and speaker results update the same saved bubble |
 | 8. Speaker quality | S1–S10, V6, X4 | Replay harness and model identity | Known/unknown, mixed/overlapping and cross-session tests meet agreed error thresholds |
 | 9. History/UI scale | D5/D6, U1–U3/U5 | Controller/storage boundaries | Large histories stay responsive and refresh keeps the reading anchor |
@@ -802,15 +811,15 @@ A faster result should not require waiting for every slice: small independent do
 
 | Existing stage | Improvements to prioritize |
 | --- | --- |
-| 0 — Foundation | R7 implemented. R5, C1–C5, X5/X6 and H1–H4 remain. |
-| 1 — Microphone | R2/R3 implemented. Verify with a real microphone, then continue with R4, A1–A6 and Q6. |
-| 2 — VAD | V1–V6 and gap-aware timestamps |
+| 0 — Foundation | R5 option B and R7 implemented. C1–C5, X5/X6 and H1–H4 remain. |
+| 1 — Microphone | R2/R3, R6 A and Q6 implemented. Verify with a real microphone, then continue with R4 and A1–A6. |
+| 2 — VAD | Q6 preserves timestamps and resets detection at gaps. Continue with V1–V6. |
 | 3 — Recognition | M3 delivers originals immediately. Remaining work includes result bounds, chunk identity, recognition quality and latency measurement. |
 | 4 — Translation | T1 supports offline completion and retry. A live translation switch, model provenance and T2–T4 remain open. T5 is deferred. |
-| 5 — Computer audio | R1/R2/R3 implemented. Verify with a real output device and investigate the historical crash. A1–A5 remain, with A7 later. |
+| 5 — Computer audio | R1/R2/R3, R6 A and Q6 implemented. Verify with a real output device and investigate the historical crash. Continue with A1–A5. R6 C and A7 remain future work. |
 | 6 — Controls | R7 implemented and tested with simulated devices. Continue with R8, Q5, U5 and live Pause/Resume/Stop/Close checks. |
 | 7 — Chat/overlay | U1–U7; full redesign remains a separate decision |
-| 8 — History | Schema v4 stores translation state and live chunk keys. Continue with write failures, safe replay, migrations and the remaining history improvements. |
+| 8 — History | Schema v5 stores capture ranges and gap events alongside translation state and live chunk keys. Continue with write failures, safe replay, migrations and the remaining history improvements. |
 | 9 — Session speakers | S1–S4/S7/S10, real speaker reference tests |
 | 10 — Remembered people | S4–S9, model identity, quality/forgetting rules |
 | 11 — Packaging | C6 only after runtime/reproducibility gates and approval |
@@ -860,10 +869,11 @@ This map covers the maintained source/config/test/doc files so a future implemen
 | Files | Main work |
 | --- | --- |
 | `app/main.py`, `app/__init__.py` | Startup/bootstrap, explicit resource ownership, entry-point compatibility, version metadata: R3/R8, C5, O4 |
-| `app/audio/devices.py` | Stable Unicode-safe identities, safe discovery/refresh: A1/A2 |
+| `app/audio/devices.py` | WASAPI input discovery and PortAudio refresh helper. Stable Unicode-safe identity and safer refresh remain (A1, A2). |
 | `app/audio/loopback.py` | Recorder ownership and background preparation implemented. Format negotiation and process capture option remain: A3/A7 |
-| `app/audio/microphone.py` | Worker failure reporting and model readiness implemented. Capture/pipeline composition, joins, admission, cancellation and callback budget remain: R4/R6, Q1–Q6, A4/A5 |
-| `app/audio/processing.py` | Resampler lifecycle, discontinuities, validation and metrics: Q6, A3–A5, O1 |
+| `app/audio/microphone.py` | Microphone device ownership and capture timestamps. Further format negotiation and callback tuning remain (A3–A5). |
+| `app/audio/pipeline.py` | Shared processing, model workers and capture clock. Result bounds, identity and cancellation tests remain (Q1, Q3–Q5). |
+| `app/audio/processing.py` | Discontinuity-aware resampling implemented. Format negotiation, validation and metrics remain (A3–A5, O1). |
 | `app/core/queues.py` | Total bounds, ownership, closure, validation: Q1/Q2/Q7 |
 | `app/core/state.py` | Shared state rules for capture buttons and commands implemented in R7. Additional operation-sequence tests remain under X2. |
 | `app/core/performance.py` | Measurement scope, rolling/windowed counters: O1–O3 |
@@ -875,7 +885,8 @@ This map covers the maintained source/config/test/doc files so a future implemen
 | `app/speakers/diarization.py` | True overlap semantics, turn validation, offline/live distinction: S1–S3 |
 | `app/speakers/MODELS.md` | Exact artifact provenance/compatibility and test sample licensing: S6, C2, H4 |
 | `app/history/database.py`, `app/history/__init__.py` | Atomic save/migrations, pagination, integrity, recovery/privacy: D1–D11 |
-| `app/ui/main_window.py` | Background preparation and centralized capture controls implemented. Controller extraction, bounded handoff, timestamps and settings remain: R5, U2–U5, C4 |
+| `app/core/session.py` | Capture lifecycle, live result persistence and saved translation. Bounded result delivery and explicit shutdown ownership remain (Q1, Q3, R8). |
+| `app/ui/main_window.py` | Qt presentation, capture configuration, history browsing and settings. Scroll anchoring and settings remain (U2, C4). |
 | `app/ui/chat_view.py` | Bubbles update by message ID. Virtualized rows, scroll anchoring and accessibility remain (U1, U2, U7). |
 | `app/ui/history_sidebar.py` | Paged/incremental sessions, debounced search, selection: D6, U2/U4 |
 | `app/ui/caption_overlay.py` | Screen bounds, long text, focus/click-through: U6/U7 |

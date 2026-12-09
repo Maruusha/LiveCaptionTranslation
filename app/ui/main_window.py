@@ -1,12 +1,9 @@
 """Main desktop window for the application shell."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from datetime import datetime
 import logging
-from queue import Empty, SimpleQueue
 import sqlite3
-from threading import Event, Thread
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -38,13 +35,8 @@ from app.audio.devices import (
     list_input_devices,
     refresh_input_devices,
 )
-from app.audio.microphone import (
-    CaptionSpeakerUpdate,
-    CaptureStartCancelled,
-    MicrophoneCaptureError,
-    MicrophoneLevelMonitor,
-    OriginalCaption,
-)
+from app.audio.microphone import MicrophoneLevelMonitor
+from app.audio.pipeline import CaptureSource, MicrophoneCaptureError
 from app.audio.loopback import (
     LoopbackCaptureMonitor,
     LoopbackStartError,
@@ -53,41 +45,40 @@ from app.audio.loopback import (
     refresh_output_devices,
 )
 from app.core.performance import PerformanceReport, format_mebibytes
-from app.core.state import (
-    CaptureControls,
-    RuntimeState,
-    RuntimeStateMachine,
-    WorkerFailure,
-    WorkerStage,
+from app.core.session import (
+    ActiveCapture,
+    CaptionAdded,
+    CaptionSpeakerChanged,
+    CaptionTranslated,
+    CaptureEnded,
+    CapturePreparing,
+    CaptureStart,
+    CaptureStarted,
+    CaptureStop,
+    CaptureStopping,
+    SavedTranslationRun,
+    SessionEvent,
+    SessionNotice,
+    SessionService,
+    StopRequest,
 )
-from app.history.database import (
-    HistoryDatabase,
-    HistoryEvent,
-    HistoryMessage,
-    local_timestamp,
-)
+from app.core.state import CaptureControls, RuntimeState, WorkerFailure
+from app.history.database import HistoryDatabase, HistoryEvent, HistoryMessage
 from app.speech.recognition import RecognitionStats
-from app.speakers.diarization import person_index, person_label
+from app.speakers.diarization import person_index
 from app.speakers.identification import (
     SPEAKER_MODEL_NAME,
     SPEAKER_MODEL_VERSION,
     RememberedSpeakerProfile,
     SessionSpeakerProfile,
-    SpeakerIdentification,
     SpeakerIdentificationStats,
 )
 from app.speech.vad import (
-    VAD_SAMPLE_RATE,
     SpeechEvent,
     SpeechSegment,
     VoiceActivityStats,
 )
-from app.translation.translator import (
-    LocalTranslator,
-    TranslationResult,
-    TranslationStats,
-    translation_target,
-)
+from app.translation.translator import TranslationResult, TranslationStats
 from app.ui.caption_overlay import CaptionOverlay
 from app.ui.chat_view import CaptionChatView
 from app.ui.finishing_dialog import FinishingCaptionsDialog
@@ -136,55 +127,6 @@ LoopbackMonitorFactory = Callable[
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True, slots=True)
-class _ActiveCapture:
-    device: AudioDevice | OutputAudioDevice
-    monitor: MicrophoneLevelMonitor
-
-    @property
-    def source(self) -> str:
-        return "computer_audio" if isinstance(self.device, OutputAudioDevice) else "microphone"
-
-    @property
-    def label(self) -> str:
-        return "Computer audio" if isinstance(self.device, OutputAudioDevice) else "Microphone"
-
-
-@dataclass(slots=True)
-class _StopRequest:
-    close_window: bool = False
-    after_stop: Callable[[], None] | None = None
-    error: MicrophoneCaptureError | None = None
-
-    def merge(self, request: "_StopRequest") -> None:
-        self.close_window = self.close_window or request.close_window
-        self.after_stop = request.after_stop or self.after_stop
-        self.error = self.error or request.error
-
-
-@dataclass(slots=True)
-class _CaptureStart:
-    cancelled: Event = field(default_factory=Event)
-    error: MicrophoneCaptureError | None = None
-    optional_failures: list[WorkerFailure] = field(default_factory=list)
-    stop_request: _StopRequest = field(default_factory=_StopRequest)
-
-
-@dataclass(slots=True)
-class _CaptureStop:
-    origin: RuntimeState
-    request: _StopRequest
-    thread: Thread = field(init=False)
-    error: MicrophoneCaptureError | None = None
-
-
-@dataclass(slots=True)
-class _SavedTranslationRun:
-    session_id: int
-    cancelled: Event = field(default_factory=Event)
-    thread: Thread = field(init=False)
-
-
 class MainWindow(QMainWindow):
     """Application shell for local microphone captions and translation."""
 
@@ -211,7 +153,6 @@ class MainWindow(QMainWindow):
         interface_settings: SettingsBackend | None = None,
     ) -> None:
         super().__init__()
-        self._runtime = RuntimeStateMachine()
         self._history = history_database or HistoryDatabase()
         self._interface_settings = interface_settings or create_interface_settings()
         recovered_sessions = self._history.recover_interrupted_sessions()
@@ -220,9 +161,9 @@ class MainWindow(QMainWindow):
                 "Recovered %d interrupted caption session(s)",
                 recovered_sessions,
             )
-        self._active_history_session_id: int | None = None
         self._viewing_history_session_id: int | None = None
         self._showing_live_conversation = False
+        self._live_has_audio_gaps = False
         self._history_search_text = ""
         self._device_provider = device_provider or list_input_devices
         self._refresh_device_provider = device_provider or refresh_input_devices
@@ -237,17 +178,17 @@ class MainWindow(QMainWindow):
         self._connected_name_provider = (
             connected_name_provider or self._qt_connected_microphone_names
         )
-        self._capture: _ActiveCapture | None = None
         self._device_refresh_pending = False
         self._outputs_loaded = False
         self._completed_speech_chunks = 0
-        self._capture_start: _CaptureStart | None = None
-        self._capture_stop: _CaptureStop | None = None
         self._finishing_dialog: FinishingCaptionsDialog | None = None
-        self._pending_caption_results: SimpleQueue[
-            TranslationResult | OriginalCaption | CaptionSpeakerUpdate
-        ] = SimpleQueue()
-        self._saved_translation: _SavedTranslationRun | None = None
+        self._session = SessionService(
+            self._history,
+            self._present_session_event,
+            self.capture_start_finished.emit,
+            self.worker_failure_received.emit,
+            self.queued_captions_ready.emit,
+        )
 
         self.microphone_level_received.connect(self._set_microphone_level)
         self.microphone_warning_received.connect(self._show_microphone_warning)
@@ -686,27 +627,15 @@ class MainWindow(QMainWindow):
     @property
     def runtime_state(self) -> RuntimeState:
         """Return the current processing state for UI and diagnostics."""
-        return self._runtime.state
+        return self._session.state
 
     def _capture_controls(self) -> CaptureControls:
-        state = self.runtime_state
-        computer_audio = self.computer_audio_source_button.isChecked()
-        return CaptureControls(
-            state=state,
-            owns_capture=self._capture is not None,
-            device_available=(
-                self._saved_translation is None
-                and (
-                    isinstance(self.output_selector.currentData(), OutputAudioDevice)
-                    if computer_audio
-                    else isinstance(self.microphone_selector.currentData(), AudioDevice)
-                )
-            ),
-            cancelling=(
-                self._capture_start is not None and self._capture_start.cancelled.is_set()
-            ),
-            captions_pending=state is RuntimeState.PAUSED and self._caption_work_pending(),
+        device_available = (
+            isinstance(self.output_selector.currentData(), OutputAudioDevice)
+            if self.computer_audio_source_button.isChecked()
+            else isinstance(self.microphone_selector.currentData(), AudioDevice)
         )
+        return self._session.controls(device_available=device_available)
 
     def _render_capture_controls(self) -> None:
         controls = self._capture_controls()
@@ -739,7 +668,7 @@ class MainWindow(QMainWindow):
         self.start_stop_button.setEnabled(controls.can_start)
         self.pause_resume_button.setVisible(
             state in {RuntimeState.LIVE, RuntimeState.PAUSING, RuntimeState.PAUSED, RuntimeState.RESUMING}
-            or (state is RuntimeState.STOPPING and self._active_history_session_id is not None)
+            or (state is RuntimeState.STOPPING and self._session.history_session_id is not None)
         )
         self.pause_resume_button.setEnabled(controls.can_pause_or_resume)
         pause_text = {
@@ -757,8 +686,7 @@ class MainWindow(QMainWindow):
         self.stop_button.setText("Cancelling…" if controls.cancelling else stop_text)
         self._render_saved_translation_button()
 
-    def _transition_capture(self, state: RuntimeState) -> None:
-        self._runtime.transition(state)
+    def _render_capture_state(self) -> None:
         status = {
             RuntimeState.STARTING: "preparing…",
             RuntimeState.RESUMING: "preparing…",
@@ -766,7 +694,7 @@ class MainWindow(QMainWindow):
             RuntimeState.PAUSING: "pausing capture…",
             RuntimeState.PAUSED: "paused",
             RuntimeState.STOPPING: "finishing captions…",
-        }.get(state, "stopped")
+        }.get(self.runtime_state, "stopped")
         self.speech_status.setText(f"Speech detection: {status}")
 
     def _refresh_conversation_sidebar(
@@ -781,7 +709,7 @@ class MainWindow(QMainWindow):
             if self._history_search_text
             else all_sessions
         )
-        active_session_id = self._active_history_session_id
+        active_session_id = self._session.history_session_id
         sessions = [
             session for session in sessions if session.id != active_session_id
         ]
@@ -792,10 +720,10 @@ class MainWindow(QMainWindow):
         )
         self.conversation_sidebar.set_sessions(
             sessions,
-            show_live=self._active_history_session_id is not None,
+            show_live=self._session.history_session_id is not None,
             live_status=(
                 "Paused"
-                if self._runtime.state
+                if self.runtime_state
                 in {RuntimeState.PAUSING, RuntimeState.PAUSED}
                 else "Listening now"
             ),
@@ -810,14 +738,14 @@ class MainWindow(QMainWindow):
                 self._show_saved_conversation(current_key)
 
     def _show_live_conversation(self, *, scroll_position: int | None = None) -> None:
-        session_id = self._active_history_session_id
+        session_id = self._session.history_session_id
         if session_id is None:
             return
         self._showing_live_conversation = True
         self._viewing_history_session_id = session_id
         self.chat_group.setTitle(
             "Live conversation · Paused"
-            if self._runtime.state is RuntimeState.PAUSED
+            if self.runtime_state is RuntimeState.PAUSED
             else "Live conversation"
         )
         self._load_history_messages(session_id, scroll_position=scroll_position)
@@ -844,7 +772,7 @@ class MainWindow(QMainWindow):
         for message in self._history.get_messages(session_id):
             timeline.append(
                 (
-                    self._history_sort_time(message.created_at),
+                    self._history_sort_time(message.capture_started_at or message.created_at),
                     1,
                     message.id,
                     "message",
@@ -852,7 +780,7 @@ class MainWindow(QMainWindow):
                 )
             )
         for event in self._history.get_events(session_id):
-            if event.event_type not in {"pause", "resume"}:
+            if event.event_type not in {"pause", "resume", "audio_gap"}:
                 continue
             timeline.append(
                 (
@@ -867,7 +795,7 @@ class MainWindow(QMainWindow):
         for _occurred_at, _priority, _item_id, kind, item in timeline:
             if kind == "event" and isinstance(item, HistoryEvent):
                 self.caption_chat.add_event(
-                    "Paused" if item.event_type == "pause" else "Resumed",
+                    self._history_event_label(item),
                     self._history_message_time(item.occurred_at),
                 )
             elif isinstance(item, HistoryMessage):
@@ -877,7 +805,7 @@ class MainWindow(QMainWindow):
                     translated_text=item.translated_text,
                     target_language=item.target_language,
                     speaker=item.speaker_label,
-                    timestamp=self._history_message_time(item.created_at),
+                    timestamp=self._history_message_time(item.capture_started_at or item.created_at),
                     warning=item.warning,
                     session_person_id=item.session_person_id,
                     message_id=item.id,
@@ -886,99 +814,39 @@ class MainWindow(QMainWindow):
         self.caption_chat.finish_reload(scroll_position)
         self._render_saved_translation_button()
 
+    @staticmethod
+    def _history_event_label(event: HistoryEvent) -> str:
+        if event.event_type == "audio_gap":
+            assert event.start_offset_seconds is not None and event.end_offset_seconds is not None
+            return f"Audio gap ({event.end_offset_seconds - event.start_offset_seconds:.2f} s)"
+        return "Paused" if event.event_type == "pause" else "Resumed"
+
     def _render_saved_translation_button(self) -> None:
         session_id = self._viewing_history_session_id
         saved = session_id is not None and not self._showing_live_conversation
         button = self.finish_pending_translations_button
         button.setVisible(saved)
         button.setEnabled(
-            saved
-            and self._capture is None
-            and self._saved_translation is None
-            and self._history.has_pending_translations(session_id)
+            saved and self._session.can_translate_saved(session_id)
         )
 
     def _start_saved_translation(self) -> None:
         session_id = self._viewing_history_session_id
-        if (
-            session_id is None
-            or self._showing_live_conversation
-            or self._capture is not None
-            or self._saved_translation is not None
-            or not self._history.has_pending_translations(session_id)
-        ):
+        if session_id is None or self._showing_live_conversation:
             return
-        run = _SavedTranslationRun(session_id)
-        run.thread = Thread(
-            target=self._translate_saved_messages,
-            args=(run,),
-            name="saved-caption-translation",
-        )
-        self._saved_translation = run
-        self._render_capture_controls()
-        self.statusBar().showMessage("Translating saved captions…")
-        try:
-            run.thread.start()
-        except RuntimeError:
-            logger.exception("Could not start saved caption translation")
-            self._finish_saved_translation(run, 0, 0, True)
-
-    def _translate_saved_messages(self, run: _SavedTranslationRun) -> None:
-        completed = failed = after_id = 0
-        database_error = False
-        try:
-            translator = LocalTranslator()
-            while not run.cancelled.is_set():
-                messages = self._history.pending_translations(
-                    run.session_id, after_id=after_id
-                )
-                if not messages:
-                    break
-                for message in messages:
-                    if run.cancelled.is_set():
-                        break
-                    after_id = message.id
-                    try:
-                        translated = translator.translate(
-                            message.original_text,
-                            message.source_language,
-                            message.target_language or "",
-                        )
-                    except Exception as error:
-                        logger.warning(
-                            "Saved caption %d translation failed: %s", message.id, error
-                        )
-                        translated = None
-                        error_text = "Translation failed. You can try again."
-                    else:
-                        error_text = None
-                    state = "failed" if error_text else "complete"
-                    if self._history.update_caption_translation(
-                        run.session_id,
-                        message.id,
-                        state=state,
-                        translated_text=translated,
-                        error=error_text,
-                    ):
-                        completed += int(error_text is None)
-                        failed += int(error_text is not None)
-                        self.saved_translation_updated.emit(
-                            run.session_id, message.id, translated, state, bool(error_text)
-                        )
-        except Exception:
-            logger.exception("Saved caption translation was interrupted")
-            database_error = True
-        finally:
-            self.saved_translation_finished.emit(run, completed, failed, database_error)
+        if self._session.start_saved_translation(
+            session_id,
+            self.saved_translation_updated.emit,
+            self.saved_translation_finished.emit,
+        ):
+            self._render_capture_controls()
+            self.statusBar().showMessage("Translating saved captions…")
 
     def _finish_saved_translation(
-        self, run: _SavedTranslationRun, completed: int, failed: int, database_error: bool
+        self, run: SavedTranslationRun, completed: int, failed: int, database_error: bool
     ) -> None:
-        if self._saved_translation is not run:
+        if not self._session.finish_saved_translation(run):
             return
-        if run.thread.ident is not None:
-            run.thread.join()
-        self._saved_translation = None
         if run.cancelled.is_set():
             self.close()
             return
@@ -1090,7 +958,7 @@ class MainWindow(QMainWindow):
             self._viewing_history_session_id = None
             self._showing_live_conversation = False
         preferred_key = (
-            LIVE_ITEM_KEY if self._active_history_session_id is not None else None
+            LIVE_ITEM_KEY if self._session.history_session_id is not None else None
         )
         self._refresh_conversation_sidebar(preferred_key)
         self._show_selected_conversation()
@@ -1116,12 +984,12 @@ class MainWindow(QMainWindow):
             return
         if (
             self._viewing_history_session_id is not None
-            and self._viewing_history_session_id != self._active_history_session_id
+            and self._viewing_history_session_id != self._session.history_session_id
         ):
             self._viewing_history_session_id = None
             self._showing_live_conversation = False
         preferred_key = (
-            LIVE_ITEM_KEY if self._active_history_session_id is not None else None
+            LIVE_ITEM_KEY if self._session.history_session_id is not None else None
         )
         self._refresh_conversation_sidebar(preferred_key)
         self._show_selected_conversation()
@@ -1129,7 +997,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Deleted {deleted} conversation(s)")
 
     def _maintain_history_database(self) -> None:
-        if self._runtime.state not in {RuntimeState.IDLE, RuntimeState.PAUSED}:
+        if self.runtime_state not in {RuntimeState.IDLE, RuntimeState.PAUSED}:
             self.statusBar().showMessage(
                 "Pause or stop captioning before database maintenance"
             )
@@ -1163,26 +1031,6 @@ class MainWindow(QMainWindow):
             report.reclaimed_bytes,
         )
         self.statusBar().showMessage("History database is healthy")
-
-    def _create_history_session(self, active_source: str) -> int:
-        source_label = (
-            "Computer audio" if active_source == "computer_audio" else "Microphone"
-        )
-        preferred_language = self.language_selector.currentData()
-        language_mode = preferred_language or "automatic"
-        target_language = (
-            "en" if preferred_language == "fr" else "fr"
-            if preferred_language == "en"
-            else None
-        )
-        title_time = datetime.now().astimezone().strftime("%d %b %Y %H:%M")
-        return self._history.create_session(
-            title=f"{source_label} · {title_time}",
-            audio_source=active_source,
-            language_mode=str(language_mode),
-            preferred_source_language=preferred_language,
-            target_language=target_language,
-        )
 
     def refresh_microphones(
         self,
@@ -1399,7 +1247,7 @@ class MainWindow(QMainWindow):
     def _current_session_speaker_profiles(
         self,
     ) -> tuple[SessionSpeakerProfile, ...]:
-        session_id = self._active_history_session_id
+        session_id = self._session.history_session_id
         if session_id is None:
             return ()
         profiles = []
@@ -1425,7 +1273,7 @@ class MainWindow(QMainWindow):
                 )
         return tuple(profiles)
 
-    def _create_selected_capture(self) -> _ActiveCapture:
+    def _create_selected_capture(self) -> ActiveCapture:
         """Build a fresh capture pipeline for the currently selected source."""
 
         computer_audio = self.computer_audio_source_button.isChecked()
@@ -1439,7 +1287,7 @@ class MainWindow(QMainWindow):
             self.microphone_warning_received.emit,
             self.speech_event_received.emit,
             self.speech_segment_received.emit,
-            self._queue_caption_from_worker,
+            self._session.queue_caption,
             self.language_selector.currentData(),
             float(self.speech_chunk_duration_slider.value()),
             self._speech_threshold(),
@@ -1460,7 +1308,7 @@ class MainWindow(QMainWindow):
             monitor = self._loopback_monitor_factory(
                 selected_output, *common_arguments, **speaker_options
             )
-            return _ActiveCapture(selected_output, monitor)
+            return ActiveCapture(selected_output, monitor)
 
         selected_device = self.microphone_selector.currentData()
         if not isinstance(selected_device, AudioDevice):
@@ -1468,7 +1316,7 @@ class MainWindow(QMainWindow):
         monitor = self._monitor_factory(
             selected_device.input_indices, *common_arguments, **speaker_options
         )
-        return _ActiveCapture(selected_device, monitor)
+        return ActiveCapture(selected_device, monitor)
 
     def toggle_microphone(self) -> None:
         """Start a new caption session for the selected audio source."""
@@ -1481,209 +1329,108 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(str(error))
             return
 
-        if self.runtime_state is RuntimeState.ERROR:
-            self._transition_capture(RuntimeState.IDLE)
-        self._capture = capture
-        monitor = capture.monitor
-        if isinstance(monitor, MicrophoneLevelMonitor):
-            monitor.failure_callback = self.worker_failure_received.emit
-            monitor.original_caption_callback = self._queue_caption_from_worker
-            monitor.caption_speaker_callback = self._queue_caption_from_worker
-        self._transition_capture(RuntimeState.STARTING)
-        self._begin_capture_start(capture)
+        self._session.start(capture, self.language_selector.currentData())
 
-    def _begin_capture_start(self, capture: _ActiveCapture) -> None:
-        attempt = _CaptureStart()
-        self._capture_start = attempt
-        self._render_capture_controls()
-        self.device_status.setText(f"Preparing captions for {capture.device.name}…")
-        self.statusBar().showMessage("Preparing captions…")
-        thread = Thread(
-            target=self._prepare_capture_in_background,
-            args=(capture.monitor, attempt),
-            name="capture-start-worker",
-            daemon=True,
-        )
-        try:
-            thread.start()
-        except RuntimeError as error:
-            attempt.error = MicrophoneCaptureError(str(error))
-            self._finish_capture_start(attempt)
-
-    def _prepare_capture_in_background(
-        self, monitor: MicrophoneLevelMonitor, attempt: _CaptureStart
-    ) -> None:
-        try:
-            if isinstance(monitor, MicrophoneLevelMonitor):
-                monitor.start(cancel_event=attempt.cancelled, defer_audio=True)
-            else:
-                monitor.start()
-        except MicrophoneCaptureError as error:
-            attempt.error = error
-        except Exception as error:
-            logger.exception("Audio preparation failed")
-            attempt.error = MicrophoneCaptureError(f"Audio preparation failed. {error}")
-        finally:
-            self.capture_start_finished.emit(attempt)
-
-    def _finish_capture_start(self, attempt: _CaptureStart) -> None:
-        if self._capture_start is not attempt:
-            return
-        self._capture_start = None
-        capture = self._capture
-        assert capture is not None
-        monitor = capture.monitor
-        resuming = self._runtime.state is RuntimeState.RESUMING
-        request = attempt.stop_request
-        error = request.error or attempt.error
-        if isinstance(error, CaptureStartCancelled):
-            error = None
-        failure = monitor.fatal_failure if isinstance(monitor, MicrophoneLevelMonitor) else None
-        if failure is not None:
-            error = MicrophoneCaptureError(failure.description)
-
-        if error is None and not attempt.cancelled.is_set():
-            try:
-                if resuming:
-                    session_id = self._active_history_session_id
-                    assert session_id is not None
-                    self._history.resume_session(session_id)
-                else:
-                    self._active_history_session_id = self._create_history_session(capture.source)
-            except (sqlite3.Error, ValueError):
-                logger.exception("Conversation history could not be opened for capture")
-                error = MicrophoneCaptureError("Local conversation history could not be started.")
-
-        if error is not None or attempt.cancelled.is_set():
-            request.error = error
-            self._stop_microphone(request)
-            self.device_status.setText(str(error) if error else "Releasing prepared audio resources…")
-            return
-
-        self._transition_capture(RuntimeState.LIVE)
-        self._showing_live_conversation = True
-        self._viewing_history_session_id = self._active_history_session_id
-        self.chat_group.setTitle("Live conversation")
-        self._refresh_conversation_sidebar(LIVE_ITEM_KEY)
-        self._render_capture_controls()
-        self.device_status.setText(
-            f"Listening to {capture.device.name}. Audio is not saved."
-        )
-        self.statusBar().showMessage(f"{capture.label} active")
-        if resuming:
-            self.caption_overlay.set_paused(False)
-            logger.info("Caption session resumed")
-        else:
-            self._completed_speech_chunks = 0
-            self.speech_turn_status.setText("Completed speech chunks: 0")
-            self.caption_chat.clear_messages()
-            self.caption_overlay.clear_message()
-            self.performance_summary.setText("Measuring performance…")
-        if isinstance(monitor, MicrophoneLevelMonitor):
-            monitor.enable_audio()
-        for failure in attempt.optional_failures:
-            self._show_worker_failure(monitor, failure)
-        self._performance_timer.start()
-        self._update_performance_stats()
+    def _finish_capture_start(self, attempt: CaptureStart) -> None:
+        self._session.finish_preparation(attempt)
+        if self.runtime_state is RuntimeState.LIVE:
+            self._update_performance_stats()
 
     def _toggle_pause_resume(self) -> None:
-        controls = self._capture_controls()
-        if not controls.can_pause_or_resume:
-            return
-        if controls.state is RuntimeState.LIVE:
-            self._stop_microphone(pause=True)
-        else:
-            self._resume_microphone()
+        self._session.toggle_pause()
 
     def _stop_session(self) -> None:
         if self._capture_controls().can_stop:
             self._stop_microphone()
 
-    def _resume_microphone(self) -> None:
-        """Resume capture while the existing caption queue keeps working."""
+    def _stop_microphone(self, request: StopRequest | None = None) -> None:
+        self._session.request_stop(request)
+        stop = self._session.stop_operation
+        if stop is not None and self._finishing_dialog is not None:
+            self._finishing_dialog.set_closing_application(stop.request.close_window)
 
-        capture = self._capture
-        if self.runtime_state is not RuntimeState.PAUSED or capture is None:
-            return
-        self._transition_capture(RuntimeState.RESUMING)
-        self._begin_capture_start(capture)
-
-    def _stop_microphone(
-        self,
-        request: _StopRequest | None = None,
-        *,
-        pause: bool = False,
-    ) -> None:
-        """Stop capture in the background so the interface remains responsive."""
-        request = request or _StopRequest()
-        if self._capture_start is not None:
-            self._capture_start.cancelled.set()
-            self._capture_start.stop_request.merge(request)
-            self._render_capture_controls()
-            self.statusBar().showMessage("Cancelling audio preparation…")
-            return
-
-        if self._capture_stop is not None:
-            self._capture_stop.request.merge(request)
-            if self._finishing_dialog is not None:
-                self._finishing_dialog.set_closing_application(
-                    self._capture_stop.request.close_window
+    def _present_session_event(self, event: SessionEvent) -> None:
+        if isinstance(event, SessionNotice):
+            if event.device is not None:
+                self.device_status.setText(event.device)
+            if event.status is not None:
+                self.statusBar().showMessage(event.status)
+            if event.controls_changed:
+                self._render_capture_controls()
+        elif isinstance(event, CaptionAdded):
+            self._present_caption(event)
+        elif isinstance(event, CaptionTranslated):
+            self._update_visible_translation(
+                event.session_id, event.message_id, event.text, event.state, event.warning
+            )
+            self.caption_overlay.update_translation(
+                event.message_id, event.text, event.state, event.warning
+            )
+        elif isinstance(event, CaptionSpeakerChanged):
+            if self._viewing_history_session_id == event.session_id:
+                self.caption_chat.update_speaker(
+                    event.message_id, event.label, event.session_person_id
                 )
-            return
+            self.caption_overlay.update_speaker(event.message_id, event.label)
+        elif isinstance(event, HistoryEvent):
+            self._live_has_audio_gaps = True
+            self.statusBar().showMessage(self._history_event_label(event))
+        else:
+            self._render_capture_state()
+            if isinstance(event, CapturePreparing):
+                self._render_capture_controls()
+                self.device_status.setText(f"Preparing captions for {event.capture.device.name}…")
+                self.statusBar().showMessage("Preparing captions…")
+            elif isinstance(event, CaptureStarted):
+                self._present_capture_started(event)
+            elif isinstance(event, CaptureStopping):
+                self._present_capture_stopping(event)
+            elif isinstance(event, CaptureEnded):
+                self._present_capture_ended(event)
 
-        capture = self._capture
-        if capture is None:
-            if request.close_window:
-                self.close()
-            return
+    def _present_capture_started(self, event: CaptureStarted) -> None:
+        capture = event.capture
+        self._showing_live_conversation = True
+        self._viewing_history_session_id = self._session.history_session_id
+        self.chat_group.setTitle("Live conversation")
+        self._refresh_conversation_sidebar(LIVE_ITEM_KEY)
+        self._render_capture_controls()
+        self.device_status.setText(f"Listening to {capture.device.name}. Audio is not saved.")
+        self.statusBar().showMessage(f"{capture.label} active")
+        if event.resumed:
+            self.caption_overlay.set_paused(False)
+        else:
+            self._completed_speech_chunks = 0
+            self._live_has_audio_gaps = False
+            self.speech_turn_status.setText("Completed speech chunks: 0")
+            self.caption_chat.clear_messages()
+            self.caption_overlay.clear_message()
+            self.performance_summary.setText("Measuring performance…")
+        self._performance_timer.start()
 
-        target = RuntimeState.PAUSING if pause else RuntimeState.STOPPING
-        if not self._runtime.can_transition(target):
-            return
-        stop = _CaptureStop(self.runtime_state, request)
-        self._transition_capture(target)
-        if not pause:
+    def _present_capture_stopping(self, event: CaptureStopping) -> None:
+        if not event.pausing:
             self._performance_timer.stop()
         self.input_level.setValue(0)
         self._render_capture_controls()
         self.statusBar().showMessage(
             "Pausing audio capture… queued captions will keep processing."
-            if pause
+            if event.pausing
             else "Finishing accepted captions…"
         )
-        monitor = capture.monitor
+        monitor = event.capture.monitor
         if isinstance(monitor, LoopbackCaptureMonitor) and monitor.is_running:
             self.statusBar().showMessage(
                 "Releasing the computer audio device and finishing accepted captions…"
             )
-
-        stop.thread = Thread(
-            target=self._stop_monitor_in_background,
-            args=(monitor, stop, pause),
-            name="microphone-stop-worker",
-            daemon=True,
-        )
-        self._capture_stop = stop
-        stop.thread.start()
         self._stop_poll_timer.start()
-        if not pause:
+        if not event.pausing:
+            stop = event.operation
             QTimer.singleShot(200, self, lambda: self._show_finishing_dialog_if_needed(stop))
 
-    def _stop_monitor_in_background(
-        self, monitor: MicrophoneLevelMonitor, stop: _CaptureStop, pause: bool
-    ) -> None:
-        try:
-            if pause:
-                monitor.pause()
-            else:
-                monitor.stop()
-        except MicrophoneCaptureError as error:
-            stop.error = error
-            logger.exception("Audio capture did not %s cleanly", "pause" if pause else "stop")
-
-    def _show_finishing_dialog_if_needed(self, stop: _CaptureStop) -> None:
+    def _show_finishing_dialog_if_needed(self, stop: CaptureStop) -> None:
         if (
-            stop is not self._capture_stop
+            stop is not self._session.stop_operation
             or not stop.thread.is_alive()
             or self._finishing_dialog is not None
         ):
@@ -1692,8 +1439,8 @@ class MainWindow(QMainWindow):
             self,
             closing_application=stop.request.close_window,
             can_defer_translation=callable(
-                getattr(self._capture.monitor, "defer_pending_translations", None)
-            ) if self._capture is not None else False,
+                getattr(self._session.capture.pipeline, "defer_pending_translations", None)
+            ) if self._session.capture is not None else False,
         )
         dialog.finish_now_requested.connect(self._skip_remaining_captions)
         dialog.defer_translation_requested.connect(self._defer_pending_translations)
@@ -1702,27 +1449,23 @@ class MainWindow(QMainWindow):
         dialog.open()
 
     def _poll_microphone_stop(self) -> None:
-        stop = self._capture_stop
-        if stop is None:
+        self._session.poll_stop()
+        if self._session.stop_operation is None:
             self._stop_poll_timer.stop()
-            return
-        if stop.thread.is_alive():
+        else:
             self._update_finishing_dialog()
-            return
-        stop.thread.join(timeout=0.0)
-        self._finish_microphone_stop(stop)
 
     def _update_finishing_dialog(self) -> None:
         dialog = self._finishing_dialog
-        capture = self._capture
+        capture = self._session.capture
         if dialog is None or capture is None:
             return
         monitor = capture.monitor
         if isinstance(monitor, LoopbackCaptureMonitor) and monitor.is_releasing_device:
             dialog.update_progress(remaining_captions=0, estimated_seconds=None)
             return
-        recognition_stats = getattr(monitor, "recognition_stats", None)
-        translation_stats = getattr(monitor, "translation_stats", None)
+        recognition_stats = getattr(capture.pipeline, "recognition_stats", None)
+        translation_stats = getattr(capture.pipeline, "translation_stats", None)
         recognition_remaining, recognition_estimate, _ = self._queue_progress(
             recognition_stats,
             queued_name="queued_segments",
@@ -1794,84 +1537,21 @@ class MainWindow(QMainWindow):
         return remaining, queued * average_seconds + active_remaining, average_seconds
 
     def _skip_remaining_captions(self) -> None:
-        capture = self._capture
-        if capture is None or self.runtime_state is not RuntimeState.STOPPING:
-            return
-        cancel = getattr(capture.monitor, "cancel_pending_captions", None)
-        cancelled = int(cancel()) if callable(cancel) else 0
-        logger.info("User skipped %d queued caption(s) during shutdown", cancelled)
-        if self._finishing_dialog is not None:
+        if self._session.skip_remaining() and self._finishing_dialog is not None:
             self._finishing_dialog.show_finishing_current_caption()
 
     def _defer_pending_translations(self) -> None:
-        capture = self._capture
-        if capture is None or self.runtime_state is not RuntimeState.STOPPING:
-            return
-        defer = getattr(capture.monitor, "defer_pending_translations", None)
-        if callable(defer):
-            defer()
-            logger.info("User deferred pending translations during shutdown")
-            if self._finishing_dialog is not None:
-                self._finishing_dialog.show_translations_deferred()
+        if self._session.defer_translation() and self._finishing_dialog is not None:
+            self._finishing_dialog.show_translations_deferred()
 
-    def _finish_microphone_stop(self, stop: _CaptureStop) -> None:
-        capture = self._capture
-        assert capture is not None
-        monitor = capture.monitor
+    def _present_capture_ended(self, event: CaptureEnded) -> None:
         dialog = self._finishing_dialog
-        pausing = self.runtime_state is RuntimeState.PAUSING
-        request = stop.request
-        show_ready = not request.close_window and request.after_stop is None
-        stop_error = request.error or stop.error
-        worker_failure = (
-            monitor.fatal_failure if isinstance(monitor, MicrophoneLevelMonitor) else None
-        )
-        if worker_failure is not None:
-            stop_error = MicrophoneCaptureError(worker_failure.description)
-
-        # On final Stop, every worker is finished. On Pause, only capture and
-        # VAD are stopped, so results may continue arriving from the caption
-        # workers after this immediate handoff drain.
-        self._drain_queued_captions()
-
-        self._stop_poll_timer.stop()
-        self._capture_stop = None
         self._finishing_dialog = None
         if dialog is not None:
             dialog.accept()
             dialog.deleteLater()
 
-        if not pausing:
-            self._show_performance_report(
-                monitor.performance_report,
-                monitor.voice_activity_stats,
-                monitor.recognition_stats,
-                monitor.translation_stats,
-                getattr(monitor, "speaker_identification_stats", None),
-            )
-
-        if pausing and stop_error is None:
-            history_session_id = self._active_history_session_id
-            if history_session_id is not None:
-                try:
-                    self._history.pause_session(history_session_id)
-                except (sqlite3.Error, ValueError) as error:
-                    logger.exception("Caption history session could not be paused")
-                    stop_error = MicrophoneCaptureError(
-                        "The session history could not be paused safely."
-                    )
-                    stop_error.__cause__ = error
-
-        if pausing and stop_error is not None:
-            # Caption workers are still alive after Pause. Finish their drain
-            # before releasing this session, even when saving Pause failed.
-            self._transition_capture(RuntimeState.ERROR)
-            request.error = stop_error
-            self._stop_microphone(request)
-            return
-
-        if pausing:
-            self._transition_capture(RuntimeState.PAUSED)
+        if event.paused:
             self.device_status.setText(
                 "Paused. New audio is not captured; queued captions are still processing."
             )
@@ -1880,55 +1560,46 @@ class MainWindow(QMainWindow):
             self.caption_overlay.set_paused(True)
             self._render_capture_controls()
             self._refresh_conversation_sidebar(LIVE_ITEM_KEY)
-            logger.info(
-                "Caption session paused; queued captions continue processing"
-            )
-            if request.close_window or request.after_stop is not None:
-                self._stop_microphone(request)
             return
 
-        history_session_id = self._active_history_session_id
-        if history_session_id is not None:
-            history_status = "incomplete" if stop_error is not None else "completed"
-            try:
-                self._history.finish_session(
-                    history_session_id,
-                    status=history_status,
-                )
-            except sqlite3.Error:
-                logger.exception("Caption history session could not be finished")
-                self.statusBar().showMessage("History database error")
-            self._active_history_session_id = None
+        pipeline = event.capture.pipeline
+        self._show_performance_report(
+            pipeline.performance_report,
+            pipeline.voice_activity_stats,
+            pipeline.recognition_stats,
+            pipeline.translation_stats,
+            getattr(pipeline, "speaker_identification_stats", None),
+        )
+        if event.session_id is not None:
             if self._showing_live_conversation:
                 self._showing_live_conversation = False
-                self._viewing_history_session_id = history_session_id
-                session = self._history.get_session(history_session_id)
+                self._viewing_history_session_id = event.session_id
+                session = self._history.get_session(event.session_id)
                 if session is not None:
-                    self.chat_group.setTitle(
-                        f"{session.title} · {session.status.capitalize()}"
+                    self.chat_group.setTitle(f"{session.title} · {session.status.capitalize()}")
+                if self._live_has_audio_gaps:
+                    self._load_history_messages(
+                        event.session_id,
+                        scroll_position=self.caption_chat.verticalScrollBar().value(),
                     )
-            self._refresh_conversation_sidebar(
-                self._viewing_history_session_id
-            )
+            self._refresh_conversation_sidebar(self._viewing_history_session_id)
 
-        self._capture = None
-        if stop_error is not None:
-            self._transition_capture(RuntimeState.ERROR)
-            self.device_status.setText(str(stop_error))
-            if isinstance(stop_error, LoopbackStartError) and stop.origin is RuntimeState.STARTING:
-                self.statusBar().showMessage("Computer audio could not start")
-            elif stop.origin is RuntimeState.STARTING:
-                self.statusBar().showMessage("Audio capture could not start")
-            elif stop.origin is RuntimeState.RESUMING:
-                self.statusBar().showMessage("Audio capture could not resume")
-            elif isinstance(monitor, LoopbackCaptureMonitor):
-                self.statusBar().showMessage("Computer audio stop warning")
+        request = event.operation.request
+        show_ready = not request.close_window and request.after_stop is None
+        error = event.error
+        if error is not None:
+            self.device_status.setText(str(error))
+            if isinstance(error, LoopbackStartError) and event.operation.origin is RuntimeState.STARTING:
+                status = "Computer audio could not start"
+            elif event.operation.origin is RuntimeState.STARTING:
+                status = "Audio capture could not start"
+            elif event.operation.origin is RuntimeState.RESUMING:
+                status = "Audio capture could not resume"
             else:
-                self.statusBar().showMessage("Microphone stop warning")
-        else:
-            self._transition_capture(RuntimeState.IDLE)
-        if stop_error is None and show_ready:
-            if stop.origin is RuntimeState.STARTING:
+                status = f"{event.capture.label} stop warning"
+            self.statusBar().showMessage(status)
+        elif show_ready:
+            if event.operation.origin is RuntimeState.STARTING:
                 self.device_status.setText("Audio preparation cancelled.")
                 self.statusBar().showMessage("Audio preparation cancelled")
             else:
@@ -1942,10 +1613,9 @@ class MainWindow(QMainWindow):
                 self.refresh_selected_devices()
         if request.after_stop is not None:
             request.after_stop()
-        if worker_failure is not None:
-            logger.error("Session ended after a worker failure. %s", worker_failure.description)
-            self.device_status.setText(worker_failure.description)
-            self.statusBar().showMessage(worker_failure.summary)
+        if event.worker_failure is not None:
+            self.device_status.setText(event.worker_failure.description)
+            self.statusBar().showMessage(event.worker_failure.summary)
         if request.close_window:
             self.close()
 
@@ -1954,7 +1624,7 @@ class MainWindow(QMainWindow):
             self.input_level.setValue(int(round(level)))
 
     def _show_microphone_warning(self, warning: str) -> None:
-        capture = self._capture
+        capture = self._session.capture
         if capture is None:
             return
         source_name = capture.label
@@ -1962,32 +1632,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{source_name} warning: {warning}")
 
     def _show_worker_failure(
-        self, monitor: MicrophoneLevelMonitor, failure: WorkerFailure
+        self, monitor: CaptureSource, failure: WorkerFailure
     ) -> None:
-        if self._capture is None or monitor is not self._capture.monitor:
-            return
-        if self._capture_start is not None:
-            if not failure.requires_stop:
-                self._capture_start.optional_failures.append(failure)
-            return
-
-        if failure.requires_stop:
-            if self._capture_stop is None:
-                self._stop_microphone()
-            first_failure = monitor.fatal_failure or failure
-            self.device_status.setText(first_failure.description)
-            self.statusBar().showMessage(
-                f"{first_failure.summary}. Finishing accepted captions…"
-            )
-        else:
-            logger.warning("%s", failure.description)
-            if self._capture_stop is None and monitor.fatal_failure is None:
-                fallback = (
-                    "Original captions are still available."
-                    if failure.stage is WorkerStage.TRANSLATION
-                    else "Affected captions show Unknown speakers."
-                )
-                self.device_status.setText(f"{failure.summary}. {fallback}")
+        self._session.handle_worker_failure(monitor, failure)
 
     def _show_speech_event(self, event: object) -> None:
         kind = getattr(event, "kind", None)
@@ -2020,224 +1667,33 @@ class MainWindow(QMainWindow):
             forced_split,
         )
 
-    def _queue_caption_from_worker(
-        self, result: TranslationResult | OriginalCaption | CaptionSpeakerUpdate
-    ) -> None:
-        """Hand a worker result to the UI without losing it during shutdown."""
-        self._pending_caption_results.put(result)
-        self.queued_captions_ready.emit()
-
     def _drain_queued_captions(self) -> None:
-        """Display all worker results currently waiting for the UI thread."""
-        while True:
-            try:
-                result = self._pending_caption_results.get_nowait()
-            except Empty:
-                return
-            if isinstance(result, OriginalCaption):
-                recognition = result.recognition
-                target = (
-                    translation_target(recognition.language)
-                    if recognition.text.strip() and not (recognition.skipped or recognition.error)
-                    else None
-                )
-                self._show_caption(
-                    TranslationResult(recognition, None, target, 0.0, speaker=result.speaker),
-                    translation_state="pending" if target else "none",
-                )
-            elif isinstance(result, CaptionSpeakerUpdate):
-                self._apply_live_speaker(result)
-            else:
-                self._show_caption(result)
+        self._session.drain_captions()
 
-    def _show_caption(
-        self, result: TranslationResult, *, translation_state: str | None = None
-    ) -> None:
-        recognition = result.recognition
-        if recognition.live_chunk_key is not None and translation_state is None:
-            self._apply_live_translation(result)
-            return
-        created_at = local_timestamp()
-        warning = bool(recognition.skipped or recognition.error or result.error)
-        speaker_label, session_person_id, message_id = self._save_caption_to_history(
-            result, created_at, translation_state
-        )
-        original_text = recognition.text or "[no speech recognized]"
-        timestamp = self._history_message_time(created_at)
+    def _show_caption(self, result: TranslationResult) -> None:
+        self._session.handle_caption(result)
+
+    def _present_caption(self, event: CaptionAdded) -> None:
         message = dict(
-            original_text=original_text,
-            source_language=recognition.language,
-            translated_text=result.translated_text,
-            target_language=result.target_language,
-            speaker=speaker_label,
-            timestamp=timestamp,
-            warning=warning,
-            message_id=message_id,
-            translation_state=translation_state or "none",
+            original_text=event.original_text,
+            source_language=event.source_language,
+            translated_text=event.translated_text,
+            target_language=event.target_language,
+            speaker=event.speaker,
+            timestamp=self._history_message_time(event.capture_started_at or event.created_at),
+            warning=event.warning,
+            message_id=event.message_id,
+            translation_state=event.translation_state,
         )
         if self._showing_live_conversation:
-            self.caption_chat.add_message(
-                **message, session_person_id=session_person_id
-            )
+            self.caption_chat.add_message(**message, session_person_id=event.session_person_id)
         self.caption_overlay.set_message(**message)
-
-        if recognition.skipped or recognition.error:
-            self.statusBar().showMessage("Caption warning")
-        elif result.error:
-            self.statusBar().showMessage("Translation warning")
-        logger.info(
-            "Caption saved: source=%s, target=%s, original characters=%d, recognition=%.3fs",
-            recognition.language or "unknown",
-            result.target_language or "unavailable",
-            len(recognition.text),
-            recognition.processing_seconds,
-        )
-
-    def _apply_live_translation(self, result: TranslationResult) -> None:
-        session_id = self._active_history_session_id
-        key = result.recognition.live_chunk_key
-        if (
-            session_id is None or key is None or result.target_language is None
-            or result.deferred
-        ):
-            return
-        if result.translated_text:
-            state = "complete"
-        elif result.skipped:
-            state = "skipped"
-        elif result.error is not None:
-            state = "failed"
-        else:
-            return
-        try:
-            message_id = self._history.live_caption_id(session_id, key)
-            if message_id is None or not self._history.update_caption_translation(
-                session_id,
-                message_id,
-                state=state,
-                translated_text=result.translated_text,
-                error=result.error,
-            ):
-                return
-        except sqlite3.Error:
-            logger.exception("Translation could not be saved to local history")
-            self.statusBar().showMessage("Translation history save failed")
-            return
-        warning = result.error is not None
-        self._update_visible_translation(
-            session_id, message_id, result.translated_text, state, warning
-        )
-        self.caption_overlay.update_translation(
-            message_id, result.translated_text, state, warning
-        )
-        logger.info(
-            "Caption translation %s: message=%d, target=%s, translation=%.3fs",
-            state, message_id, result.target_language, result.processing_seconds,
-        )
 
     def _update_visible_translation(
         self, session_id: int, message_id: int, text: str | None, state: str, warning: bool
     ) -> None:
         if self._viewing_history_session_id == session_id:
             self.caption_chat.update_translation(message_id, text, state, warning)
-
-    def _apply_live_speaker(self, result: CaptionSpeakerUpdate) -> None:
-        session_id = self._active_history_session_id
-        if session_id is None:
-            return
-        try:
-            message_id = self._history.live_caption_id(session_id, result.chunk_key)
-            if message_id is None:
-                return
-            speaker_label, session_person_id = self._save_speaker_identity(
-                session_id, result.speaker
-            )
-            self._history.update_caption_speaker(
-                session_id, message_id, speaker_label, session_person_id
-            )
-        except sqlite3.Error:
-            logger.exception("Caption speaker could not be saved to local history")
-            return
-        if self._viewing_history_session_id == session_id:
-            self.caption_chat.update_speaker(message_id, speaker_label, session_person_id)
-        self.caption_overlay.update_speaker(message_id, speaker_label)
-
-    def _save_speaker_identity(
-        self, session_id: int | None, speaker: SpeakerIdentification | None
-    ) -> tuple[str, int | None]:
-        source_label = self._capture.label if self._capture is not None else "Speaker"
-        speaker_label = speaker.label if speaker is not None else source_label
-        session_person_id: int | None = None
-        if session_id is not None and speaker is not None and speaker.session_speaker_index is not None:
-            try:
-                session_person_id = self._history.upsert_session_person(
-                    session_id=session_id,
-                    session_label=person_label(speaker.session_speaker_index),
-                    person_id=speaker.remembered_person_id,
-                    confidence=speaker.confidence,
-                )
-                if speaker.embedding is not None:
-                    embedding = np.asarray(speaker.embedding, dtype="<f4")
-                    self._history.add_session_voice_signature(
-                        session_person_id=session_person_id,
-                        embedding=embedding.tobytes(),
-                        model_name=SPEAKER_MODEL_NAME,
-                        model_version=SPEAKER_MODEL_VERSION,
-                        dimensions=embedding.size,
-                        quality_score=speaker.confidence,
-                    )
-                session_person = self._history.get_session_person(
-                    session_person_id
-                )
-                if session_person and session_person.display_name:
-                    speaker_label = session_person.display_name
-            except (sqlite3.Error, ValueError):
-                logger.exception("Speaker signature could not be saved")
-                session_person_id = None
-        return speaker_label, session_person_id
-
-    def _save_caption_to_history(
-        self,
-        result: TranslationResult,
-        created_at: str,
-        translation_state: str | None,
-    ) -> tuple[str, int | None, int | None]:
-        session_id = self._active_history_session_id
-        speaker_label, session_person_id = self._save_speaker_identity(
-            session_id, result.speaker
-        )
-        if session_id is None:
-            return speaker_label, session_person_id, None
-        recognition = result.recognition
-        try:
-            message_id = self._history.add_message(
-                session_id=session_id,
-                session_person_id=session_person_id,
-                speaker_label=speaker_label,
-                start_offset_seconds=(
-                    recognition.start_sample / VAD_SAMPLE_RATE
-                ),
-                end_offset_seconds=(
-                    recognition.end_sample / VAD_SAMPLE_RATE
-                ),
-                source_language=recognition.language,
-                language_confidence=recognition.language_probability,
-                original_text=recognition.text or "[no speech recognized]",
-                target_language=result.target_language,
-                translated_text=result.translated_text,
-                warning=bool(
-                    recognition.skipped or recognition.error or result.error
-                ),
-                error_text=recognition.error or result.error,
-                created_at=created_at,
-                live_chunk_key=recognition.live_chunk_key,
-                translation_state=translation_state,
-            )
-        except sqlite3.Error:
-            logger.exception("Caption could not be saved to local history")
-            self.statusBar().showMessage("Caption history save failed")
-            message_id = None
-        return speaker_label, session_person_id, message_id
 
     def _remember_speaker(self, session_person_id: int) -> None:
         session_person = self._history.get_session_person(session_person_id)
@@ -2278,8 +1734,8 @@ class MainWindow(QMainWindow):
         self._drain_queued_captions()
         dialog = RememberedPeopleDialog(self._history, self)
         dialog.exec()
-        monitor = self._capture.monitor if self._capture is not None else None
-        speaker_worker = getattr(monitor, "speaker_worker", None)
+        capture = self._session.capture
+        speaker_worker = getattr(capture.pipeline, "speaker_worker", None) if capture else None
         if speaker_worker is not None:
             speaker_worker.refresh_profiles(
                 self._remembered_speaker_profiles(),
@@ -2546,39 +2002,20 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Caption screen cleared")
 
     def _update_performance_stats(self) -> None:
-        capture = self._capture
+        capture = self._session.capture
         if capture is None:
             return
-        monitor = capture.monitor
-        if isinstance(monitor, MicrophoneLevelMonitor) and self._runtime.state in {
-            RuntimeState.LIVE, RuntimeState.PAUSED,
-        }:
-            monitor.check_worker_health(
-                capture_active=self._runtime.state is RuntimeState.LIVE
-            )
-        if self._runtime.state is RuntimeState.PAUSED:
+        pipeline = capture.pipeline
+        self._session.check_worker_health()
+        if self.runtime_state is RuntimeState.PAUSED:
             self._render_capture_controls()
         self._show_performance_report(
-            monitor.performance_report,
-            monitor.voice_activity_stats,
-            monitor.recognition_stats,
-            monitor.translation_stats,
-            getattr(monitor, "speaker_identification_stats", None),
+            pipeline.performance_report,
+            pipeline.voice_activity_stats,
+            pipeline.recognition_stats,
+            pipeline.translation_stats,
+            getattr(pipeline, "speaker_identification_stats", None),
         )
-
-    def _caption_work_pending(self) -> bool:
-        monitor = self._capture.monitor if self._capture is not None else None
-        if getattr(monitor, "has_pending_captions", False):
-            return True
-        for attribute, queued, active in (
-            ("recognition_stats", "queued_segments", "active_segments"),
-            ("speaker_identification_stats", "queued_segments", "active_segments"),
-            ("translation_stats", "queued_captions", "active_captions"),
-        ):
-            stats = getattr(monitor, attribute, None)
-            if getattr(stats, queued, 0) or getattr(stats, active, 0):
-                return True
-        return False
 
     def _show_performance_report(
         self,
@@ -2652,7 +2089,7 @@ class MainWindow(QMainWindow):
 
     def _handle_connected_microphones_changed(self) -> None:
         """React to microphone connection changes reported by Windows and Qt."""
-        capture = self._capture
+        capture = self._session.capture
         if capture is None:
             if self.microphone_source_button.isChecked():
                 self.refresh_connected_microphones()
@@ -2682,7 +2119,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Microphone disconnected")
 
             self._stop_microphone(
-                _StopRequest(
+                StopRequest(
                     after_stop=finish_disconnect,
                     error=MicrophoneCaptureError("The microphone was disconnected."),
                 )
@@ -2697,7 +2134,7 @@ class MainWindow(QMainWindow):
 
     def _handle_connected_outputs_changed(self) -> None:
         """React to speaker and headphone connection changes reported by Qt."""
-        capture = self._capture
+        capture = self._session.capture
         if capture is None:
             if self.computer_audio_source_button.isChecked() and self._outputs_loaded:
                 self.refresh_connected_outputs()
@@ -2729,7 +2166,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Computer audio disconnected")
 
             self._stop_microphone(
-                _StopRequest(
+                StopRequest(
                     after_stop=finish_disconnect,
                     error=MicrophoneCaptureError("The computer audio device was disconnected."),
                 )
@@ -2744,14 +2181,14 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Release audio asynchronously before allowing the window to close."""
-        if self._saved_translation is not None:
+        if self._session.saved_translation is not None:
             event.ignore()
-            self._saved_translation.cancelled.set()
+            self._session.saved_translation.cancelled.set()
             self.statusBar().showMessage("Finishing the current translation before closing…")
             return
-        if self._capture is not None:
+        if self._session.capture is not None:
             event.ignore()
-            self._stop_microphone(_StopRequest(close_window=True))
+            self._stop_microphone(StopRequest(close_window=True))
             return
         self._save_interface_settings()
         self.caption_overlay.hide()
