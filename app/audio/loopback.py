@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, field
 import logging
+import sys
 from threading import Event, Lock, Thread
 from time import monotonic
 
@@ -36,6 +39,31 @@ logger = logging.getLogger(__name__)
 
 class LoopbackStartError(MicrophoneCaptureError):
     """A failed loopback run that needs background cleanup."""
+
+
+COINIT_MULTITHREADED = 0
+
+
+@contextmanager
+def _capture_com() -> Iterator[None]:
+    """Keep the Windows COM apartment alive for this recorder thread."""
+    if sys.platform != "win32":
+        yield
+        return
+    ole32 = ctypes.WinDLL("ole32.dll")
+    initialize = ole32.CoInitializeEx
+    initialize.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+    initialize.restype = ctypes.c_long
+    result = initialize(None, COINIT_MULTITHREADED)
+    if result < 0:
+        raise OSError(f"Could not initialize Windows audio COM (0x{result & 0xFFFFFFFF:08X})")
+    try:
+        yield
+    finally:
+        uninitialize = ole32.CoUninitialize
+        uninitialize.argtypes = ()
+        uninitialize.restype = None
+        uninitialize()
 
 
 @dataclass(slots=True)
@@ -270,25 +298,26 @@ class LoopbackCaptureMonitor:
         try:
             if run.stop_requested.is_set():
                 return
-            microphone = sc.get_microphone(
-                self.output_device.id,
-                include_loopback=True,
-            )
-            if run.stop_requested.is_set():
-                return
-            with microphone.recorder(
-                samplerate=LOOPBACK_SAMPLE_RATE,
-                channels=LOOPBACK_CHANNELS,
-                blocksize=LOOPBACK_BLOCK_FRAMES * 2,
-            ) as recorder:
-                ready = True
-                run.capture_ready.set()
-                run.audio_enabled.wait()
-                while not run.stop_requested.is_set():
-                    samples = recorder.record(numframes=LOOPBACK_BLOCK_FRAMES)
-                    if run.stop_requested.is_set():
-                        break
-                    self.pipeline.accept_audio(samples, LOOPBACK_SAMPLE_RATE)
+            with _capture_com():
+                microphone = sc.get_microphone(
+                    self.output_device.id,
+                    include_loopback=True,
+                )
+                if run.stop_requested.is_set():
+                    return
+                with microphone.recorder(
+                    samplerate=LOOPBACK_SAMPLE_RATE,
+                    channels=LOOPBACK_CHANNELS,
+                    blocksize=LOOPBACK_BLOCK_FRAMES * 2,
+                ) as recorder:
+                    ready = True
+                    run.capture_ready.set()
+                    run.audio_enabled.wait()
+                    while not run.stop_requested.is_set():
+                        samples = recorder.record(numframes=LOOPBACK_BLOCK_FRAMES)
+                        if run.stop_requested.is_set():
+                            break
+                        self.pipeline.accept_audio(samples, LOOPBACK_SAMPLE_RATE)
         except Exception as error:
             run.error = error
             if ready and not run.stop_requested.is_set():

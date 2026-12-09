@@ -88,7 +88,7 @@ Microphone OR selected computer output
 
 - Tables: sessions, session_events, messages, session_persons, session_voice_signatures, persons, person_voice_signatures. History stores caption and gap ranges in session seconds and UTC, and displays local time. Pause, Resume and dropped audio have separate events.
 - FTS5 searches caption/translation text alongside title search. Closed-session deletion cascades through session data. Approved signatures survive conversation deletion with null provenance; delete-all preserves active sessions.
-- Use transactions, foreign keys, indexes, ordered migrations, pre-migration backups, and quick integrity checks. Never silently replace damaged history. Maintain checks/optimizes/vacuums healthy databases.
+- Fresh databases start at schema v5 with foreign keys, indexes, and FTS5. Startup checks the version of existing history and opens compatible files. Maintenance checks, optimizes, and vacuums healthy databases.
 - Log to terminal and logs/application.log: four files total (current + three backups), 2 MiB each, about 8 MiB total. Native crash tracing follows the current log across rotation. Include lifecycle, device changes, manual refresh, drops, warnings, timings. Never log raw audio, caption text, signatures, or secrets.
 - Simple stats cover wall duration, average process CPU, memory/change/process peak, VAD timing, queues, captions, translations, speakers. CPU above 100% reflects multiple cores; peak memory belongs to the entire process.
 - Review improvements: remove full saved-history scans per live caption; batch history rendering; limit meter updates to 20 Hz; remove old pause-dialog/offset/fallback code; clean up Qt test windows on the GUI thread after each test.
@@ -113,12 +113,12 @@ The updated build then captured 11 seconds of computer audio, completed two capt
 | 5 — Computer audio | Browser runs pass; intermittent Start crash open | Capture native failure trace/retest; player/call, device switch/disconnect, long run, cold-start loss, game CPU/FPS and clean Stop |
 | 6 — Controls | Recent Pause/Resume/Stop runs pass | Live retest after review; queued Close/Hide progress and loaded-game Stop |
 | 7 — Chat/overlay | Foundation implemented | Live refresh/settings restoration, DPI/multi-monitor/game/resizing; planned WhatsApp-style redesign |
-| 8 — History | Current milestone complete | Normal-use checks and packaged migration validation |
+| 8 — History | Fresh schema v5 verified | Normal-use checks and packaged database startup |
 | 9 — Session speakers | Live labels implemented | Ground-truth 2/3/4+ speakers, merges/splits, similar voices, short turns, overlap/mixed chunks |
 | 10 — Remembered people | Management implemented; initial reuse observed | Confirm known/unknown voices across sessions; manager actions, quality filtering, false accepts/rejects |
 | 11 — Packaging | Not started | Windows package, first-run downloader, hash/file verification, disk/progress UI, clean-PC/offline tests, upgrades/uninstall preserving history |
 
-Finish runtime quality/device tests before the full UI redesign, then display/stability checks and packaging. Include quiet/noisy/music/silence inputs, short/overlapping speech, deliberate overload, queued Stop/Close, crash recovery, deletion/migration/backups, and large history where relevant.
+Finish runtime quality and device tests before the full UI redesign, then check display, stability, and packaging. Include quiet and noisy inputs, music, silence, short and overlapping speech, deliberate overload, queued Stop and Close, crash recovery, database compatibility, deletion, backups, and large history.
 
 ## Deferred work
 

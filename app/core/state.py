@@ -1,9 +1,16 @@
-"""Explicit runtime states for one live caption session."""
+"""Worker notifications and runtime states for one live caption session."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+import logging
+from typing import TypeVar
+
+
+logger = logging.getLogger(__name__)
+_Payload = TypeVar("_Payload")
 
 
 class WorkerStage(StrEnum):
@@ -13,6 +20,8 @@ class WorkerStage(StrEnum):
     RECOGNITION = "Speech recognition"
     TRANSLATION = "Translation"
     SPEAKER = "Speaker detection"
+    HISTORY = "Caption history"
+    RESULT_DELIVERY = "Caption result delivery"
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,7 +31,9 @@ class WorkerFailure:
 
     @property
     def requires_stop(self) -> bool:
-        return self.stage not in {WorkerStage.TRANSLATION, WorkerStage.SPEAKER}
+        return self.stage not in {
+            WorkerStage.TRANSLATION, WorkerStage.SPEAKER, WorkerStage.RESULT_DELIVERY,
+        }
 
     @property
     def summary(self) -> str:
@@ -31,6 +42,32 @@ class WorkerFailure:
     @property
     def description(self) -> str:
         return f"{self.summary}. {self.detail}"
+
+
+def notify_worker(callback: Callable[[_Payload], None], value: _Payload) -> None:
+    """Keep an observer failure from interrupting processing or cleanup."""
+    try:
+        callback(value)
+    except Exception:
+        logger.exception("Worker notification callback failed")
+
+
+def deliver_worker_result(
+    callback: Callable[[_Payload], None],
+    result: _Payload,
+    report_failure: Callable[[WorkerFailure], None],
+    *,
+    stage: WorkerStage,
+    start_sample: int,
+    end_sample: int,
+) -> None:
+    """Report a failed delivery once; the receiver may have accepted the result."""
+    try:
+        callback(result)
+    except Exception:
+        detail = f"{stage.value} result for samples {start_sample}–{end_sample}."
+        logger.exception("Could not deliver %s", detail)
+        notify_worker(report_failure, WorkerFailure(WorkerStage.RESULT_DELIVERY, detail))
 
 
 class RuntimeState(StrEnum):
@@ -72,9 +109,12 @@ class CaptureControls:
 
     @property
     def can_stop(self) -> bool:
-        return not self.cancelling and self.state in {
-            RuntimeState.STARTING, RuntimeState.RESUMING, RuntimeState.LIVE, RuntimeState.PAUSED,
-        }
+        return not self.cancelling and (
+            self.state in {
+                RuntimeState.STARTING, RuntimeState.RESUMING, RuntimeState.LIVE, RuntimeState.PAUSED,
+            }
+            or (self.state is RuntimeState.ERROR and self.owns_capture)
+        )
 
     @property
     def can_manage_people(self) -> bool:

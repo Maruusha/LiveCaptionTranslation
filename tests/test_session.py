@@ -4,6 +4,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from queue import Queue
 
+import pytest
+
 from app.audio.devices import AudioDevice
 from app.audio.pipeline import OriginalCaption
 from app.core.session import ActiveCapture, CaptionAdded, CaptionTranslated, SessionService
@@ -14,7 +16,8 @@ from app.speech.vad import AudioGap
 from app.translation.translator import TranslationResult
 
 
-def test_session_lifecycle_and_caption_updates_without_a_window() -> None:
+@pytest.mark.parametrize("fail_observers", [False, True])
+def test_session_lifecycle_and_caption_updates_without_a_window(fail_observers) -> None:
     class CaptureMonitor:
         def start(self) -> None:
             calls.append("start")
@@ -28,13 +31,23 @@ def test_session_lifecycle_and_caption_updates_without_a_window() -> None:
     events = []
     calls = []
     preparations = Queue()
+
+    def present(event):
+        events.append(event)
+        if fail_observers and isinstance(event, CaptionAdded):
+            raise RuntimeError("Simulated display failure after accepting a caption")
+
+    def wake_consumer():
+        if fail_observers:
+            raise RuntimeError("Simulated wake-up notification failure")
+
     with closing(HistoryDatabase(":memory:")) as history:
         service = SessionService(
             history,
-            on_event=events.append,
+            on_event=present,
             notify_start_finished=preparations.put,
             notify_worker_failure=lambda *_: None,
-            notify_captions_ready=lambda: None,
+            notify_captions_ready=wake_consumer,
         )
         device = AudioDevice(1, "Test mic", "Test API", 1, 16_000)
         service.start(ActiveCapture(device, CaptureMonitor()), "en")
@@ -51,8 +64,7 @@ def test_session_lifecycle_and_caption_updates_without_a_window() -> None:
         service.queue_caption(AudioGap(0, 32_000, recognition.capture_origin))
         service.queue_caption(OriginalCaption(recognition, None))
         service.drain_captions()
-        original = events[-1]
-        assert isinstance(original, CaptionAdded)
+        [original] = [event for event in events if isinstance(event, CaptionAdded)]
         assert original.translation_state == "pending"
 
         service.toggle_pause()

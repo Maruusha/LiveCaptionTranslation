@@ -12,7 +12,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
-from app.audio.processing import AudioProcessingError, AudioProcessingWorker
+from app.audio.processing import AudioProcessingWorker
 from app.core.performance import (
     PerformanceReport,
     build_performance_report,
@@ -20,9 +20,8 @@ from app.core.performance import (
     take_process_snapshot,
 )
 from app.core.queues import AudioPosition, BoundedAudioFrameQueue
-from app.core.state import WorkerFailure, WorkerStage
+from app.core.state import WorkerFailure, WorkerStage, deliver_worker_result, notify_worker
 from app.speech.recognition import (
-    RecognitionError,
     RecognitionResult,
     RecognitionStats,
     RecognitionWorker,
@@ -31,7 +30,6 @@ from app.speech.vad import (
     AudioGap,
     SpeechEvent,
     SpeechSegment,
-    VoiceActivityError,
     VoiceActivityStats,
     VoiceActivityWorker,
 )
@@ -39,12 +37,10 @@ from app.speakers.identification import (
     RememberedSpeakerProfile,
     SessionSpeakerProfile,
     SpeakerIdentification,
-    SpeakerIdentificationError,
     SpeakerIdentificationStats,
     SpeakerIdentificationWorker,
 )
 from app.translation.translator import (
-    TranslationError,
     TranslationResult,
     TranslationStats,
     TranslationWorker,
@@ -52,6 +48,7 @@ from app.translation.translator import (
 
 
 logger = logging.getLogger(__name__)
+MAX_SPEAKER_MATCHES_WAITING = 32
 
 
 class MicrophoneCaptureError(RuntimeError):
@@ -95,6 +92,9 @@ class CaptureSource(Protocol):
 
     pipeline: CaptionPipeline
 
+    @property
+    def is_running(self) -> bool: ...
+
     def is_active(self) -> bool: ...
 
     def start(self, *, cancel_event: Event | None = None, defer_audio: bool = False) -> None: ...
@@ -122,7 +122,7 @@ class CaptionPipeline:
         audio_buffer: BoundedAudioFrameQueue | None = None,
     ) -> None:
         self._level_callback = level_callback
-        self._warning_callback = warning_callback
+        self._warning_callback = lambda warning: notify_worker(warning_callback, warning)
         self.failure_callback: Callable[[WorkerFailure], None] | None = None
         self._failure_lock = Lock()
         self._fatal_failure: WorkerFailure | None = None
@@ -194,11 +194,11 @@ class CaptionPipeline:
         self._pending_speaker_results: dict[
             tuple[int, int], SpeakerIdentification
         ] = {}
-        self._awaiting_speaker: set[tuple[int, int]] = set()
+        self._awaiting_speaker: dict[tuple[int, int], None] = {}
         self.voice_activity_worker = (
             VoiceActivityWorker(
                 source_queue=self.processed_audio_buffer,
-                event_callback=speech_event_callback,
+                event_callback=lambda event: notify_worker(speech_event_callback, event),
                 warning_callback=self._warning_callback,
                 segment_callback=self._handle_speech_segment,
                 max_segment_seconds=max_segment_seconds,
@@ -228,7 +228,7 @@ class CaptionPipeline:
         if self.failure_callback is None:
             self._warning_callback(failure.description)
         else:
-            self.failure_callback(failure)
+            notify_worker(self.failure_callback, failure)
 
     def check_worker_health(self, *, capture_active: bool, source_is_active: Callable[[], bool]) -> None:
         """Check required workers while the session expects them to be running."""
@@ -347,7 +347,7 @@ class CaptionPipeline:
             captured_at = now - duration
         if now - self._last_level_update >= 0.05:
             self._last_level_update = now
-            self._level_callback(float(calculate_input_level(mono_samples)))
+            notify_worker(self._level_callback, float(calculate_input_level(mono_samples)))
         with self._failure_lock:
             if self._fatal_failure is not None:
                 return
@@ -407,55 +407,68 @@ class CaptionPipeline:
 
     def pause(self) -> Exception | None:
         """Flush accepted audio but leave caption-model workers running."""
-        stop_error: Exception | None = None
-        try:
-            self.processing_worker.stop(timeout=None)
-        except AudioProcessingError as error:
-            stop_error = error
-
-        if self.voice_activity_worker is not None:
-            try:
-                self.voice_activity_worker.stop(timeout=None)
-            except VoiceActivityError as error:
-                stop_error = stop_error or error
-        return stop_error
+        return self._stop_workers(self.processing_worker, self.voice_activity_worker)
 
     def stop(self) -> Exception | None:
-        stop_error = self.pause()
+        stop_error = self._stop_workers(
+            self.processing_worker, self.voice_activity_worker,
+            self.recognition_worker, self.speaker_worker,
+        )
+        if not any(
+            worker is not None and worker.is_running
+            for worker in (self.recognition_worker, self.speaker_worker)
+        ):
+            with self._speaker_join_lock:
+                if self.translation_worker is not None:
+                    for key, result in self._pending_recognition_results.items():
+                        self.translation_worker.submit(
+                            result, self._pending_speaker_results.get(key)
+                        )
+                self._pending_recognition_results.clear()
+                self._pending_speaker_results.clear()
+                self._awaiting_speaker.clear()
+        translation_error = self._stop_workers(self.translation_worker)
+        return stop_error or translation_error
 
-        if self.recognition_worker is not None:
+    @staticmethod
+    def _stop_workers(
+        *workers: AudioProcessingWorker | VoiceActivityWorker | RecognitionWorker
+        | SpeakerIdentificationWorker | TranslationWorker | None,
+    ) -> Exception | None:
+        first_error = None
+        for worker in workers:
+            if worker is None:
+                continue
             try:
-                self.recognition_worker.stop(timeout=None)
-            except RecognitionError as error:
-                stop_error = stop_error or error
+                worker.stop(timeout=None)
+            except Exception as error:
+                logger.exception("Could not stop %s", type(worker).__name__)
+                first_error = first_error or error
+        return first_error
 
-        if self.speaker_worker is not None:
-            try:
-                self.speaker_worker.stop(timeout=None)
-            except SpeakerIdentificationError as error:
-                stop_error = stop_error or error
-
-        if self.translation_worker is not None:
-            try:
-                self.translation_worker.stop(timeout=None)
-            except TranslationError as error:
-                stop_error = stop_error or error
-        return stop_error
+    @property
+    def has_running_workers(self) -> bool:
+        return any(
+            worker is not None and worker.is_running
+            for worker in (
+                self.processing_worker, self.voice_activity_worker,
+                self.recognition_worker, self.speaker_worker, self.translation_worker,
+            )
+        )
 
     def _handle_audio_gap(self, gap: AudioGap) -> None:
         if self.audio_gap_callback is not None:
-            self.audio_gap_callback(gap)
+            notify_worker(self.audio_gap_callback, gap)
 
     def _handle_speech_segment(self, segment: SpeechSegment) -> None:
         if self._speech_segment_callback is not None:
-            self._speech_segment_callback(segment)
-        if self.recognition_worker is not None:
-            with self._caption_count_lock:
-                self._pending_caption_count += 1
-        if self.speaker_worker is not None:
+            notify_worker(self._speech_segment_callback, segment)
+        if self.recognition_worker is None:
+            return
+        with self._caption_count_lock:
+            self._pending_caption_count += 1
+        if self.recognition_worker.submit(segment) and self.speaker_worker is not None:
             self.speaker_worker.submit(segment)
-        if self.recognition_worker is not None:
-            self.recognition_worker.submit(segment)
 
     def _handle_caption_result(self, result: TranslationResult) -> None:
         try:
@@ -463,7 +476,7 @@ class CaptionPipeline:
                 self._caption_callback(result)
         finally:
             with self._caption_count_lock:
-                self._pending_caption_count -= 1
+                self._pending_caption_count -= result.recognition.chunk_count
 
     def _handle_recognition_result(self, result: RecognitionResult) -> None:
         if self.translation_worker is None:
@@ -473,9 +486,15 @@ class CaptionPipeline:
             result = replace(result, live_chunk_key=f"{key[0]}:{key[1]}")
             with self._speaker_join_lock:
                 speaker = self._pending_speaker_results.pop(key, None)
-                self.original_caption_callback(OriginalCaption(result, speaker))
-                if self.speaker_worker is not None and speaker is None:
-                    self._awaiting_speaker.add(key)
+                deliver_worker_result(
+                    self.original_caption_callback, OriginalCaption(result, speaker),
+                    self.report_worker_failure, stage=WorkerStage.RECOGNITION,
+                    start_sample=result.start_sample, end_sample=result.end_sample,
+                )
+                if self.speaker_worker is not None and speaker is None and not result.unadmitted:
+                    self._awaiting_speaker[key] = None
+                    if len(self._awaiting_speaker) > MAX_SPEAKER_MATCHES_WAITING:
+                        self._awaiting_speaker.pop(next(iter(self._awaiting_speaker)))
             self.translation_worker.submit(result)
             return
         if self.speaker_worker is None:
@@ -484,6 +503,12 @@ class CaptionPipeline:
         key = (result.start_sample, result.end_sample)
         with self._speaker_join_lock:
             self._pending_recognition_results[key] = result
+            if len(self._pending_recognition_results) > MAX_SPEAKER_MATCHES_WAITING:
+                oldest = next(iter(self._pending_recognition_results))
+                waiting = self._pending_recognition_results.pop(oldest)
+                self.translation_worker.submit(
+                    waiting, self._pending_speaker_results.pop(oldest, None)
+                )
             self._submit_aligned_captions()
 
     def _handle_speaker_result(self, result: SpeakerIdentification) -> None:
@@ -491,10 +516,12 @@ class CaptionPipeline:
         with self._speaker_join_lock:
             if key not in self._awaiting_speaker:
                 self._pending_speaker_results[key] = result
+                if len(self._pending_speaker_results) > MAX_SPEAKER_MATCHES_WAITING:
+                    self._pending_speaker_results.pop(next(iter(self._pending_speaker_results)))
                 if self.original_caption_callback is None:
                     self._submit_aligned_captions()
                 return
-            self._awaiting_speaker.remove(key)
+            self._awaiting_speaker.pop(key)
         if self.caption_speaker_callback is not None:
             self.caption_speaker_callback(CaptionSpeakerUpdate(f"{key[0]}:{key[1]}", result))
 
@@ -502,10 +529,11 @@ class CaptionPipeline:
         """Called with the join lock held; preserve recognition/audio order."""
         while self._pending_recognition_results:
             key = next(iter(self._pending_recognition_results))
+            recognition = self._pending_recognition_results[key]
             speaker = self._pending_speaker_results.pop(key, None)
-            if speaker is None:
+            if speaker is None and not recognition.unadmitted:
                 return
-            recognition = self._pending_recognition_results.pop(key)
+            self._pending_recognition_results.pop(key)
             if self.translation_worker is not None:
                 self.translation_worker.submit(recognition, speaker)
 

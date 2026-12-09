@@ -178,6 +178,10 @@ class CaptionOverlay(QWidget):
             f"color: {header_colour.name(QColor.NameFormat.HexArgb)};"
         )
 
+    @property
+    def message_id(self) -> int | None:
+        return self._message_id
+
     def set_message(
         self,
         *,

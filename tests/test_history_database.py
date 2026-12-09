@@ -295,67 +295,69 @@ def test_backup_can_be_opened_as_a_complete_recovery_copy(tmp_path) -> None:
     recovered.close()
 
 
-def test_version_one_database_is_backed_up_and_migrated(tmp_path) -> None:
+def test_fresh_database_creates_complete_history_schema(tmp_path) -> None:
     database_path = tmp_path / "history.sqlite3"
     database = HistoryDatabase(database_path)
-    session_id = create_session(database, "Needs migration")
-    database.add_message(
-        session_id=session_id,
-        speaker_label="Speaker",
-        start_offset_seconds=0.0,
-        end_offset_seconds=1.0,
-        source_language="en",
-        language_confidence=0.9,
-        original_text="Migration searchable",
-        target_language="fr",
-        translated_text="Migration consultable",
-    )
-    pending_id = database.add_message(
+    session_id = create_session(database, "Fresh conversation")
+    message_id = database.add_message(
         session_id=session_id,
         speaker_label="Speaker",
         start_offset_seconds=1.0,
         end_offset_seconds=2.0,
         source_language="en",
         language_confidence=0.9,
-        original_text="Still needs a translation",
+        original_text="Searchable original",
         target_language="fr",
         translated_text=None,
+        live_chunk_key="16000:32000",
+        translation_state="pending",
+        capture_started_at="2026-12-09T12:00:01+00:00",
+        capture_ended_at="2026-12-09T12:00:02+00:00",
+    )
+    gap = database.add_audio_gap(
+        session_id, 0.0, 1.0,
+        "2026-12-09T12:00:00+00:00", "2026-12-09T12:00:01+00:00",
     )
     database.close()
 
-    connection = sqlite3.connect(database_path)
-    connection.executescript(
-        """
-        UPDATE schema_meta SET value = '1' WHERE key = 'schema_version';
-        DROP TRIGGER messages_fts_after_insert;
-        DROP TRIGGER messages_fts_after_delete;
-        DROP TRIGGER messages_fts_after_update;
-        DROP TABLE messages_fts;
-        DROP INDEX messages_live_chunk_index;
-        DROP INDEX messages_pending_translation_index;
-        ALTER TABLE messages DROP COLUMN live_chunk_key;
-        ALTER TABLE messages DROP COLUMN translation_state;
-        ALTER TABLE messages DROP COLUMN capture_started_at;
-        ALTER TABLE messages DROP COLUMN capture_ended_at;
-        ALTER TABLE session_events DROP COLUMN ended_at;
-        ALTER TABLE session_events DROP COLUMN start_offset_seconds;
-        ALTER TABLE session_events DROP COLUMN end_offset_seconds;
-        """
-    )
-    connection.close()
+    reopened = HistoryDatabase(database_path)
+    try:
+        version = reopened._connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+        ).fetchone()[0]
+        assert version == "5"
+        assert reopened.startup_integrity == ("ok",)
+        assert [row.id for row in reopened.pending_translations(session_id)] == [message_id]
+        message = reopened.get_messages(session_id)[0]
+        assert message.capture_started_at == gap.ended_at
+        assert message.capture_ended_at == "2026-12-09T12:00:02+00:00"
+        assert gap in reopened.get_events(session_id)
+        assert reopened.update_caption_translation(
+            session_id, message_id, state="complete", translated_text="Consultez"
+        )
+        assert reopened.list_sessions("searchable")[0].id == session_id
+        assert reopened.list_sessions("Consultez")[0].id == session_id
+        assert reopened.pending_translations(session_id) == []
+    finally:
+        reopened.close()
+    assert not list(tmp_path.glob("*.backup*"))
 
-    migrated = HistoryDatabase(database_path)
-    version = migrated._connection.execute(
-        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-    ).fetchone()[0]
-    assert version == "5"
-    assert migrated.list_sessions("searchable")[0].id == session_id
-    assert [row.translation_state for row in migrated.get_messages(session_id)] == [
-        "complete", "pending"
-    ]
-    assert [row.id for row in migrated.pending_translations(session_id)] == [pending_id]
-    assert list(tmp_path.glob("history.sqlite3.pre-v2.backup*"))
-    migrated.close()
+
+@pytest.mark.parametrize("version", ["1", "6"])
+def test_incompatible_history_is_rejected_without_changes(tmp_path, version) -> None:
+    path = tmp_path / "history.sqlite3"
+    connection = sqlite3.connect(path)
+    with connection:
+        connection.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute("INSERT INTO schema_meta VALUES ('schema_version', ?)", (version,))
+    connection.close()
+    original = path.read_bytes()
+
+    with pytest.raises(sqlite3.DatabaseError, match=f"schema version {version} is incompatible"):
+        HistoryDatabase(path)
+
+    assert path.read_bytes() == original
+    assert [file.name for file in tmp_path.iterdir()] == [path.name]
 
 
 def test_large_history_search_and_maintenance_remain_practical(tmp_path) -> None:

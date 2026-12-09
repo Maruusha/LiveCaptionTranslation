@@ -133,40 +133,59 @@ class HistoryDatabase:
             str(DEFAULT_DATABASE_PATH),
         )
         self.path = str(configured_path)
-        database_file = None if self.path == ":memory:" else Path(self.path)
-        self._database_preexisted = bool(
-            database_file is not None
-            and database_file.is_file()
-            and database_file.stat().st_size > 0
-        )
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(self.path, check_same_thread=False)
-        self._connection.row_factory = sqlite3.Row
-        self._connection.execute("PRAGMA foreign_keys = ON")
-        if self.path != ":memory:":
-            self._connection.execute("PRAGMA journal_mode = WAL")
-            self._connection.execute("PRAGMA synchronous = NORMAL")
         self._lock = RLock()
-        self._create_schema()
-        self._apply_migrations()
-        self.startup_integrity = self.integrity_check()
+        self._connection = sqlite3.connect(self.path, check_same_thread=False)
+        try:
+            self._connection.row_factory = sqlite3.Row
+            self._connection.execute("PRAGMA foreign_keys = ON")
+            self._initialize_schema()
+            if self.path != ":memory:":
+                self._connection.execute("PRAGMA journal_mode = WAL")
+                self._connection.execute("PRAGMA synchronous = NORMAL")
+            self.startup_integrity = self.integrity_check()
+        except Exception:
+            self._connection.close()
+            raise
 
     def close(self) -> None:
         with self._lock:
             self._connection.close()
 
+    def _initialize_schema(self) -> None:
+        objects = self._connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1"
+        ).fetchone()
+        if objects is None:
+            self._create_schema()
+            return
+
+        metadata = self._connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_meta'"
+        ).fetchone()
+        if metadata is None:
+            raise sqlite3.DatabaseError("This file has no history schema metadata.")
+        row = self._connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        version = row["value"] if row is not None else "unknown"
+        if version != str(SCHEMA_VERSION):
+            raise sqlite3.DatabaseError(
+                f"History schema version {version} is incompatible. "
+                f"This app requires version {SCHEMA_VERSION}."
+            )
+
     def _create_schema(self) -> None:
         with self._lock, self._connection:
             self._connection.executescript(
                 """
+                BEGIN IMMEDIATE;
+
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
-
-                INSERT OR IGNORE INTO schema_meta(key, value)
-                VALUES ('schema_version', '1');
 
                 CREATE TABLE IF NOT EXISTS persons (
                     id INTEGER PRIMARY KEY,
@@ -197,7 +216,10 @@ class HistoryDatabase:
                     session_id INTEGER NOT NULL REFERENCES sessions(id)
                         ON DELETE CASCADE,
                     event_type TEXT NOT NULL,
-                    occurred_at TEXT NOT NULL
+                    occurred_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    start_offset_seconds REAL,
+                    end_offset_seconds REAL
                 );
 
                 CREATE TABLE IF NOT EXISTS session_persons (
@@ -256,7 +278,13 @@ class HistoryDatabase:
                     recognition_confidence REAL,
                     overlap_status TEXT NOT NULL DEFAULT 'none',
                     warning INTEGER NOT NULL DEFAULT 0,
-                    error_text TEXT
+                    error_text TEXT,
+                    live_chunk_key TEXT,
+                    translation_state TEXT NOT NULL DEFAULT 'none' CHECK (
+                        translation_state IN ('none', 'pending', 'complete', 'failed', 'skipped')
+                    ),
+                    capture_started_at TEXT,
+                    capture_ended_at TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS sessions_started_at_index
@@ -267,44 +295,7 @@ class HistoryDatabase:
                     ON session_events(session_id, id);
                 CREATE INDEX IF NOT EXISTS session_signatures_person_index
                     ON session_voice_signatures(session_person_id, id);
-                """
-            )
 
-    def _apply_migrations(self) -> None:
-        row = self._connection.execute(
-            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-        ).fetchone()
-        current_version = int(row["value"]) if row is not None else 1
-        if current_version > SCHEMA_VERSION:
-            raise sqlite3.DatabaseError(
-                f"History database version {current_version} is newer than "
-                f"supported version {SCHEMA_VERSION}."
-            )
-
-        migrations = {
-            2: self._migrate_to_version_2,
-            3: self._migrate_to_version_3,
-            4: self._migrate_to_version_4,
-            5: self._migrate_to_version_5,
-        }
-        while current_version < SCHEMA_VERSION:
-            next_version = current_version + 1
-            if self._database_preexisted:
-                self._create_pre_migration_backup(next_version)
-            migrations[next_version]()
-            with self._connection:
-                self._connection.execute(
-                    "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
-                    (str(next_version),),
-                )
-            current_version = next_version
-
-    def _migrate_to_version_2(self) -> None:
-        """Add indexed text search and relationship indexes."""
-
-        with self._connection:
-            self._connection.executescript(
-                """
                 CREATE INDEX IF NOT EXISTS messages_created_at_index
                     ON messages(created_at);
                 CREATE INDEX IF NOT EXISTS session_persons_session_index
@@ -313,6 +304,13 @@ class HistoryDatabase:
                     ON session_persons(person_id);
                 CREATE INDEX IF NOT EXISTS person_signatures_person_index
                     ON person_voice_signatures(person_id, id);
+
+                CREATE UNIQUE INDEX IF NOT EXISTS session_persons_label_index
+                    ON session_persons(session_id, session_label);
+                CREATE UNIQUE INDEX IF NOT EXISTS messages_live_chunk_index
+                    ON messages(session_id, live_chunk_key) WHERE live_chunk_key IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS messages_pending_translation_index
+                    ON messages(session_id, id) WHERE translation_state IN ('pending', 'failed');
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                     original_text,
@@ -366,83 +364,9 @@ class HistoryDatabase:
                 """
             )
             self._connection.execute(
-                "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')"
+                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
             )
-
-    def _migrate_to_version_3(self) -> None:
-        """Guarantee one row for each temporary label in a session."""
-
-        with self._connection:
-            self._connection.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS session_persons_label_index
-                ON session_persons(session_id, session_label)
-                """
-            )
-
-    def _migrate_to_version_4(self) -> None:
-        """Track unfinished translations independently of saved original text."""
-        with self._connection:
-            columns = {
-                row["name"] for row in self._connection.execute("PRAGMA table_info(messages)")
-            }
-            if "live_chunk_key" not in columns:
-                self._connection.execute("ALTER TABLE messages ADD COLUMN live_chunk_key TEXT")
-            if "translation_state" not in columns:
-                self._connection.execute(
-                    """ALTER TABLE messages ADD COLUMN translation_state TEXT NOT NULL
-                       DEFAULT 'none' CHECK (translation_state IN
-                       ('none', 'pending', 'complete', 'failed', 'skipped'))"""
-                )
-                self._connection.execute(
-                    """UPDATE messages SET translation_state = CASE
-                           WHEN translated_text IS NOT NULL THEN 'complete'
-                           WHEN (source_language = 'fr' AND target_language = 'en'
-                              OR source_language = 'en' AND target_language = 'fr')
-                              AND TRIM(original_text) <> ''
-                              AND original_text NOT GLOB '[[]*' THEN 'pending'
-                           ELSE 'none' END"""
-                )
-            self._connection.execute(
-                """CREATE UNIQUE INDEX IF NOT EXISTS messages_live_chunk_index
-                   ON messages(session_id, live_chunk_key) WHERE live_chunk_key IS NOT NULL"""
-            )
-            self._connection.execute(
-                """CREATE INDEX IF NOT EXISTS messages_pending_translation_index
-                   ON messages(session_id, id) WHERE translation_state IN ('pending', 'failed')"""
-            )
-
-    def _migrate_to_version_5(self) -> None:
-        """Store capture times separately from processing times."""
-        columns_to_add = {
-            "messages": {"capture_started_at": "TEXT", "capture_ended_at": "TEXT"},
-            "session_events": {
-                "ended_at": "TEXT",
-                "start_offset_seconds": "REAL",
-                "end_offset_seconds": "REAL",
-            },
-        }
-        with self._connection:
-            for table, additions in columns_to_add.items():
-                columns = {
-                    row["name"] for row in self._connection.execute(f"PRAGMA table_info({table})")
-                }
-                for column, column_type in additions.items():
-                    if column not in columns:
-                        self._connection.execute(
-                            f"ALTER TABLE {table} ADD COLUMN {column} {column_type}"
-                        )
-
-    def _create_pre_migration_backup(self, target_version: int) -> Path:
-        source = Path(self.path)
-        base = source.with_name(f"{source.name}.pre-v{target_version}.backup")
-        destination = base
-        suffix = 1
-        while destination.exists():
-            destination = base.with_name(f"{base.name}.{suffix}")
-            suffix += 1
-        self.backup_to(destination)
-        return destination
 
     def recover_interrupted_sessions(self) -> int:
         """Mark sessions left live or paused by an earlier exit as incomplete."""
@@ -845,6 +769,27 @@ class HistoryDatabase:
                 ORDER BY id
                 """,
                 (session_id,),
+            ).fetchall()
+        return [self._message_from_row(row) for row in rows]
+
+    def get_latest_message(self, session_id: int) -> HistoryMessage | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        return self._message_from_row(row) if row is not None else None
+
+    def get_message_range(
+        self, session_id: int, first_id: int, last_id: int, *, limit: int
+    ) -> list[HistoryMessage]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM messages WHERE session_id = ? AND id BETWEEN ? AND ?
+                ORDER BY id LIMIT ?
+                """,
+                (session_id, first_id, last_id, limit),
             ).fetchall()
         return [self._message_from_row(row) for row in rows]
 

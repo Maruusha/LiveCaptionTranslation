@@ -11,7 +11,7 @@ from typing import Protocol
 
 import numpy as np
 
-from app.core.state import WorkerFailure, WorkerStage
+from app.core.state import WorkerFailure, WorkerStage, deliver_worker_result, notify_worker
 from app.speakers.diarization import (
     DEFAULT_EMBEDDING_MODEL,
     SPEAKER_SAMPLE_RATE,
@@ -245,7 +245,7 @@ class SpeakerIdentificationWorker:
             self._emit_unknown(segment, model_error)
         else:
             message = "Speaker detection is behind; one speaker label was skipped."
-            self._warning_callback(message)
+            notify_worker(self._warning_callback, message)
             self._emit_unknown(segment, message)
         return False
 
@@ -288,7 +288,7 @@ class SpeakerIdentificationWorker:
             message = f"Speaker-identification model could not load: {error}"
             with self._state_lock:
                 self._model_error = message
-            self._failure_callback(WorkerFailure(WorkerStage.SPEAKER, message))
+            notify_worker(self._failure_callback, WorkerFailure(WorkerStage.SPEAKER, message))
             self._finish_queued_segments(message)
             return
 
@@ -316,13 +316,13 @@ class SpeakerIdentificationWorker:
                     self._emit_unknown(segment)
                     continue
                 embedding = _normalized_embedding(model.compute(segment.samples))
-                self._result_callback(
+                self._deliver_result(
                     self._classify(segment, embedding, profiles)
                 )
                 with self._state_lock:
                     self._completed_segments += 1
             except Exception as error:
-                self._failure_callback(WorkerFailure(WorkerStage.SPEAKER, str(error)))
+                notify_worker(self._failure_callback, WorkerFailure(WorkerStage.SPEAKER, str(error)))
                 self._emit_unknown(segment, str(error))
             finally:
                 with self._state_lock:
@@ -504,7 +504,7 @@ class SpeakerIdentificationWorker:
             self._unknown_segments += 1
             if error is not None:
                 self._failed_segments += 1
-        self._result_callback(
+        self._deliver_result(
             SpeakerIdentification(
                 segment.start_sample,
                 segment.end_sample,
@@ -515,4 +515,11 @@ class SpeakerIdentificationWorker:
                 None,
                 error,
             )
+        )
+
+    def _deliver_result(self, result: SpeakerIdentification) -> None:
+        deliver_worker_result(
+            self._result_callback, result, self._failure_callback,
+            stage=WorkerStage.SPEAKER,
+            start_sample=result.start_sample, end_sample=result.end_sample,
         )

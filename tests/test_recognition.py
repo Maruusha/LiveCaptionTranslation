@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from threading import Event
 import numpy as np
 
 from app.speech.recognition import RecognitionResult, RecognitionWorker
@@ -61,6 +62,41 @@ def test_recognition_queue_reports_visible_overload() -> None:
     assert results[1].skipped
     assert results[1].text == "[caption skipped: processing too slow]"
     assert "behind" in warnings[0]
+
+
+def test_stalled_recognition_coalesces_many_rejected_chunks() -> None:
+    entered = Event()
+    release = Event()
+    results = []
+    warnings = []
+
+    def transcribe(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(timeout=3)
+        return [SimpleNamespace(text="Hello")], SimpleNamespace(language="en")
+
+    worker = RecognitionWorker(
+        results.append, warnings.append,
+        model_factory=lambda: SimpleNamespace(transcribe=transcribe),
+    )
+    worker.start()
+    try:
+        assert worker.submit(speech_segment())
+        assert entered.wait(timeout=3)
+        for index in range(1, 100):
+            worker.submit(speech_segment(start=index * 1_600))
+        assert worker.stats.queued_segments == 8
+        assert len(worker._pending_results) == 1
+        assert len(warnings) == 1
+    finally:
+        release.set()
+        worker.stop()
+
+    assert len(results) == 10
+    assert sum(result.chunk_count for result in results) == 100
+    assert results[-1].chunk_count == 91
+    assert (results[-1].start_sample, results[-1].end_sample) == (9 * 1_600, 100 * 1_600)
+    assert all(not result.skipped for result in results[:-1])
 
 
 def test_pending_recognition_can_be_cancelled_during_shutdown() -> None:
@@ -149,5 +185,34 @@ def test_one_failed_caption_does_not_report_recognition_worker_failure() -> None
     assert results[0].error == "Could not transcribe this chunk"
     assert results[1].text == "Hello"
     assert failures == []
+
+
+def test_result_callback_error_does_not_strand_later_captions() -> None:
+    attempts = []
+    failures = []
+
+    def receive(result):
+        attempts.append(result.start_sample)
+        if result.start_sample == 0:
+            raise RuntimeError("Result receiver failed after accepting a caption")
+
+    model = SimpleNamespace(
+        transcribe=lambda *_args, **_kwargs: (
+            [SimpleNamespace(text="Hello")], SimpleNamespace(language="en"),
+        ),
+    )
+    worker = RecognitionWorker(
+        receive, lambda _warning: None, model_factory=lambda: model,
+        failure_callback=failures.append,
+    )
+    assert worker.submit(speech_segment())
+    assert worker.submit(speech_segment(start=2_000))
+    worker.start()
+    worker.stop()
+
+    assert attempts == [0, 2_000]
+    assert len(failures) == 1
+    assert "delivery" in failures[0].description.lower()
+    assert not failures[0].requires_stop
 
 

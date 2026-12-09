@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -21,7 +22,9 @@ from app import APP_NAME, APP_VERSION
 from app.audio.devices import AudioDevice
 from app.audio.loopback import OutputAudioDevice
 from app.audio.microphone import MicrophoneCaptureError
+from app.audio.pipeline import OriginalCaption
 from app.core.performance import PerformanceReport
+from app.core.session import CAPTION_VIEW_BATCH, MAX_CAPTION_VIEW_EVENTS
 from app.core.state import RuntimeState, WorkerFailure, WorkerStage
 from app.history.database import HistoryDatabase
 from app.main import create_application
@@ -1345,7 +1348,10 @@ def test_close_during_pause_keeps_one_capture_owner_until_cleanup() -> None:
         monitors.append(monitor)
         return monitor
 
-    window = MainWindow(device_provider=microphone_fixture, monitor_factory=factory)
+    history = HistoryDatabase(":memory:")
+    window = MainWindow(
+        device_provider=microphone_fixture, monitor_factory=factory, history_database=history,
+    )
     window.show()
     exits = []
     window.application_exit_requested.connect(lambda: exits.append(True))
@@ -1371,7 +1377,7 @@ def test_close_during_pause_keeps_one_capture_owner_until_cleanup() -> None:
         assert window._session.stop_operation is None
         assert monitors[0].stop_calls == 1
         assert exits == [True]
-        assert window._history.list_sessions()[0].status == "completed"
+        assert history.list_sessions()[0].status == "completed"
     finally:
         release_pause.set()
 
@@ -1633,6 +1639,73 @@ def test_history_maintenance_control_reports_healthy_database() -> None:
     information.assert_called_once()
     assert "healthy" in information.call_args.args[1].lower()
     assert window.statusBar().currentMessage() == "History database is healthy"
+    window.close()
+
+
+def test_window_close_releases_only_the_database_it_owns() -> None:
+    create_application(["live-caption-translation-test"])
+    owned = HistoryDatabase(":memory:")
+    borrowed = HistoryDatabase(":memory:")
+    with patch("app.ui.main_window.HistoryDatabase", return_value=owned):
+        window = MainWindow(device_provider=microphone_fixture)
+    other_window = MainWindow(device_provider=microphone_fixture, history_database=borrowed)
+
+    window.close()
+    other_window.close()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        owned.integrity_check()
+    assert borrowed.integrity_check() == ("ok",)
+    borrowed.close()
+
+
+def test_blocked_caption_view_catches_up_in_pages_from_committed_history() -> None:
+    create_application(["live-caption-translation-test"])
+    history = HistoryDatabase(":memory:")
+    window = MainWindow(
+        device_provider=microphone_fixture,
+        monitor_factory=FakeMicrophoneMonitor,
+        history_database=history,
+    )
+    start_capture(window)
+    session_id = window._session.history_session_id
+    count = MAX_CAPTION_VIEW_EVENTS + CAPTION_VIEW_BATCH + 1
+
+    def source_caption(index):
+        return RecognitionResult(
+            index * 16_000, (index + 1) * 16_000,
+            f"Caption {index}", "en", 0.99, 0.2, live_chunk_key=str(index),
+        )
+
+    def publish():
+        for index in range(count):
+            original = source_caption(index)
+            window._session.queue_caption(OriginalCaption(original, None))
+            window._session.queue_caption(TranslationResult(original, f"FR {index}", "fr", 0.1))
+
+    producer = Thread(target=publish)
+    producer.start()
+    producer.join(timeout=3)
+    assert not producer.is_alive()
+    assert window.caption_chat.messages == ()
+    assert len(history.get_messages(session_id)) == count
+    assert len(window._session._caption_view_events) <= MAX_CAPTION_VIEW_EVENTS
+
+    # A new caption published during the first page must appear after the restored rows.
+    with patch.object(history, "get_message_range", wraps=history.get_message_range) as pages:
+        window._drain_queued_captions()
+        window._drain_queued_captions()
+        assert len(window.caption_chat.messages) == CAPTION_VIEW_BATCH
+        newest = source_caption(count)
+        window._session.queue_caption(OriginalCaption(newest, None))
+        wait_until(lambda: len(window.caption_chat.messages) == count + 1)
+
+    assert pages.call_count >= 3
+    assert all(call.kwargs["limit"] == CAPTION_VIEW_BATCH for call in pages.call_args_list)
+    assert [bubble.original_text for bubble in window.caption_chat.messages] == [
+        f"Caption {index}" for index in range(count + 1)
+    ]
+    assert window.caption_chat.messages[count - 1].translated_text == f"FR {count - 1}"
+    assert f"Caption {count}" in window.caption_overlay.caption_label.text()
     window.close()
 
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import logging
-from queue import Empty, SimpleQueue
 import sqlite3
-from threading import Event, Thread
+from threading import Event, Lock, Thread
+from time import monotonic
 
 import numpy as np
 
@@ -28,6 +29,7 @@ from app.core.state import (
     RuntimeStateMachine,
     WorkerFailure,
     WorkerStage,
+    notify_worker,
 )
 from app.history.database import HistoryDatabase, HistoryEvent, local_timestamp
 from app.speakers.diarization import person_label
@@ -41,6 +43,10 @@ from app.translation.translator import LocalTranslator, TranslationResult, trans
 
 
 logger = logging.getLogger(__name__)
+DEVICE_WAIT_NOTICE_SECONDS = 5.0
+WORKER_WAIT_NOTICE_SECONDS = 30.0
+MAX_CAPTION_VIEW_EVENTS = 64
+CAPTION_VIEW_BATCH = 32
 CaptionResult = TranslationResult | OriginalCaption | CaptionSpeakerUpdate | AudioGap
 
 
@@ -88,6 +94,8 @@ class CaptureStart:
     error: MicrophoneCaptureError | None = None
     optional_failures: list[WorkerFailure] = field(default_factory=list)
     stop_request: StopRequest = field(default_factory=StopRequest)
+    cancelled_at: float | None = None
+    wait_notice_shown: bool = False
 
 
 @dataclass(slots=True)
@@ -96,6 +104,8 @@ class CaptureStop:
     request: StopRequest
     thread: Thread = field(init=False)
     error: MicrophoneCaptureError | None = None
+    started_at: float = field(default_factory=monotonic)
+    wait_notice_shown: bool = False
 
 
 @dataclass(slots=True)
@@ -135,6 +145,7 @@ class CaptureEnded:
     session_id: int | None
     error: MicrophoneCaptureError | None
     worker_failure: WorkerFailure | None
+    retry_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,17 +187,37 @@ class CaptionSpeakerChanged:
     session_person_id: int | None
 
 
+@dataclass(slots=True)
+class CaptionHistoryRefresh:
+    session_id: int
+    first_message_id: int | None = None
+    last_message_id: int | None = None
+    has_audio_gaps: bool = False
+
+    def include(self, event: CaptionViewEvent) -> None:
+        if isinstance(event, HistoryEvent):
+            self.has_audio_gaps = True
+            return
+        message_id = event.message_id
+        if message_id is not None:
+            self.first_message_id = min(self.first_message_id or message_id, message_id)
+            self.last_message_id = max(self.last_message_id or message_id, message_id)
+
+
+CaptionViewEvent = CaptionAdded | CaptionTranslated | CaptionSpeakerChanged | HistoryEvent
+
+
 SessionEvent = (
     CapturePreparing | CaptureStarted | CaptureStopping | CaptureEnded
-    | SessionNotice | CaptionAdded | CaptionTranslated | CaptionSpeakerChanged | HistoryEvent
+    | SessionNotice | CaptionViewEvent | CaptionHistoryRefresh
 )
 
 
 class SessionService:
     """Own capture state, worker lifetime, and writes for the active conversation.
 
-    Commands and event delivery use one caller thread. Worker callbacks only
-    queue results or request a handoff through the supplied notifications.
+    Commands and event delivery use one caller thread. Worker callbacks commit
+    results under the write lock and request a handoff for display.
     """
 
     def __init__(
@@ -206,9 +237,17 @@ class SessionService:
         self.capture: ActiveCapture | None = None
         self.start_operation: CaptureStart | None = None
         self.stop_operation: CaptureStop | None = None
+        self._cleanup_request: StopRequest | None = None
         self.history_session_id: int | None = None
         self.saved_translation: SavedTranslationRun | None = None
-        self._pending_captions: SimpleQueue[CaptionResult] = SimpleQueue()
+        self._caption_write_lock = Lock()
+        self._caption_view_lock = Lock()
+        self._caption_view_events: deque[CaptionViewEvent] = deque()
+        self._caption_refresh: CaptionHistoryRefresh | None = None
+        self._caption_notice: str | None = None
+        self._caption_save_failed = False
+        self._caption_unsaved_omitted = 0
+        self._caption_wake_pending = False
 
     @property
     def state(self) -> RuntimeState:
@@ -347,11 +386,13 @@ class SessionService:
     def request_stop(self, request: StopRequest | None = None, *, pause: bool = False) -> None:
         request = request or StopRequest()
         if self.start_operation is not None:
-            self.start_operation.cancelled.set()
             self.start_operation.stop_request.merge(request)
-            self._on_event(SessionNotice(
-                status="Cancelling audio preparation…", controls_changed=True
-            ))
+            if self.start_operation.cancelled_at is None:
+                self.start_operation.cancelled_at = monotonic()
+                self.start_operation.cancelled.set()
+                self._on_event(SessionNotice(
+                    status="Cancelling audio preparation…", controls_changed=True
+                ))
             return
         if self.stop_operation is not None:
             self.stop_operation.request.merge(request)
@@ -361,6 +402,10 @@ class SessionService:
         if capture is None or not self._runtime.can_transition(target):
             return
 
+        if self._cleanup_request is not None:
+            self._cleanup_request.merge(request)
+            request = self._cleanup_request
+            self._cleanup_request = None
         stop = CaptureStop(self.state, request)
         self._runtime.transition(target)
         stop.thread = Thread(
@@ -370,7 +415,11 @@ class SessionService:
             daemon=True,
         )
         self.stop_operation = stop
-        stop.thread.start()
+        try:
+            stop.thread.start()
+        except RuntimeError as error:
+            stop.error = MicrophoneCaptureError(f"Could not start audio cleanup. {error}")
+            logger.exception("Could not start the audio cleanup worker")
         self._on_event(CaptureStopping(capture, stop, pause))
 
     @staticmethod
@@ -385,14 +434,38 @@ class SessionService:
         except MicrophoneCaptureError as error:
             stop.error = error
             logger.exception("Audio capture did not %s cleanly", "pause" if pause else "stop")
+        except Exception as error:
+            stop.error = MicrophoneCaptureError(f"Audio cleanup failed. {error}")
+            logger.exception("Unexpected error during audio cleanup")
+
+    @property
+    def is_waiting_for_stop(self) -> bool:
+        return self.stop_operation is not None or (
+            self.start_operation is not None and self.start_operation.cancelled_at is not None
+        )
 
     def poll_stop(self) -> None:
         stop = self.stop_operation
-        if stop is None or stop.thread.is_alive():
+        if stop is None:
+            start = self.start_operation
+            if (
+                start is not None
+                and start.cancelled_at is not None
+                and not start.wait_notice_shown
+                and monotonic() - start.cancelled_at >= DEVICE_WAIT_NOTICE_SECONDS
+            ):
+                start.wait_notice_shown = True
+                message = "Still waiting for audio preparation to return before cleanup."
+                logger.warning(message)
+                self._on_event(SessionNotice(status=message, device=message))
             return
-        stop.thread.join(timeout=0)
         capture = self.capture
         assert capture is not None
+        if stop.thread.is_alive():
+            self._report_stop_wait(capture, stop)
+            return
+        if stop.thread.ident is not None:
+            stop.thread.join(timeout=0)
         pausing = self.state is RuntimeState.PAUSING
         request = stop.request
         error = request.error or stop.error
@@ -401,8 +474,10 @@ class SessionService:
             error = MicrophoneCaptureError(failure.description)
 
         # Stop joins every worker. Pause only joins capture and VAD.
-        self.drain_captions()
+        self.drain_captions(batch_size=None)
         self.stop_operation = None
+        logger.info("Audio %s finished after %.3fs",
+                    "pause" if pausing else "stop", monotonic() - stop.started_at)
         session_id = self.history_session_id
         if pausing:
             if error is None and session_id is not None:
@@ -426,6 +501,18 @@ class SessionService:
                 self.request_stop(request)
             return
 
+        if isinstance(capture.monitor, CaptureSource) and (
+            capture.monitor.is_running or capture.pipeline.has_running_workers
+        ):
+            error = error or MicrophoneCaptureError("Audio resources are still in use.")
+            request.error = error
+            self._cleanup_request = request
+            self._runtime.transition(RuntimeState.ERROR)
+            self._on_event(CaptureEnded(
+                capture, stop, False, session_id, error, failure, retry_required=True
+            ))
+            return
+
         if session_id is not None:
             try:
                 self._history.finish_session(
@@ -440,6 +527,20 @@ class SessionService:
         if failure is not None:
             logger.error("Session ended after a worker failure. %s", failure.description)
         self._on_event(CaptureEnded(capture, stop, False, session_id, error, failure))
+
+    def _report_stop_wait(self, capture: ActiveCapture, stop: CaptureStop) -> None:
+        if stop.wait_notice_shown:
+            return
+        releasing_device = getattr(capture.monitor, "is_releasing_device", False)
+        threshold = DEVICE_WAIT_NOTICE_SECONDS if releasing_device else WORKER_WAIT_NOTICE_SECONDS
+        if monotonic() - stop.started_at >= threshold:
+            stop.wait_notice_shown = True
+            message = (
+                "Still waiting for Windows to release the audio device."
+                if releasing_device else "Still waiting for caption workers to finish."
+            )
+            logger.warning(message)
+            self._on_event(SessionNotice(status=message, device=message))
 
     def skip_remaining(self) -> bool:
         capture = self.capture
@@ -472,7 +573,11 @@ class SessionService:
     def handle_worker_failure(
         self, monitor: CaptureSource, failure: WorkerFailure
     ) -> None:
-        if self.capture is None or monitor is not self.capture.monitor:
+        if (
+            self.capture is None
+            or monitor is not self.capture.monitor
+            or self._cleanup_request is not None
+        ):
             return
         if self.start_operation is not None:
             if not failure.requires_stop:
@@ -490,6 +595,9 @@ class SessionService:
             ))
         else:
             logger.warning("%s", failure.description)
+            if failure.stage is WorkerStage.RESULT_DELIVERY:
+                self._on_event(SessionNotice(status=failure.description))
+                return
             if self.stop_operation is None and fatal_failure is None:
                 fallback = (
                     "Original captions are still available."
@@ -525,34 +633,113 @@ class SessionService:
         return False
 
     def queue_caption(self, result: CaptionResult) -> None:
-        """Accept a worker result for handoff to the service's caller thread."""
-        self._pending_captions.put(result)
-        self._notify_captions_ready()
+        """Commit a worker result before handing a display update to the caller."""
+        try:
+            with self._caption_write_lock:
+                self._save_caption_result(result)
+        finally:
+            self._wake_caption_view()
 
-    def drain_captions(self) -> None:
-        """Save waiting results and publish updates in delivery order."""
-        while True:
-            try:
-                result = self._pending_captions.get_nowait()
-            except Empty:
+    def _wake_caption_view(self) -> None:
+        with self._caption_view_lock:
+            if self._caption_wake_pending or not (
+                self._caption_view_events or self._caption_refresh is not None
+                or self._caption_notice
+            ):
                 return
-            if isinstance(result, OriginalCaption):
-                recognition = result.recognition
-                target = (
-                    translation_target(recognition.language)
-                    if recognition.text.strip() and not (recognition.skipped or recognition.error)
-                    else None
-                )
-                self.handle_caption(
-                    TranslationResult(recognition, None, target, 0.0, speaker=result.speaker),
-                    translation_state="pending" if target else "none",
-                )
-            elif isinstance(result, CaptionSpeakerUpdate):
-                self._apply_live_speaker(result)
-            elif isinstance(result, AudioGap):
-                self._record_audio_gap(result)
+            self._caption_wake_pending = True
+        try:
+            self._notify_captions_ready()
+        except Exception:
+            with self._caption_view_lock:
+                self._caption_wake_pending = False
+            logger.exception("Could not notify the caption result consumer")
+
+    def _queue_caption_event(self, event: CaptionViewEvent) -> None:
+        unsaved = isinstance(event, CaptionAdded) and event.message_id is None
+        with self._caption_view_lock:
+            if len(self._caption_view_events) >= MAX_CAPTION_VIEW_EVENTS:
+                if self.history_session_id is not None:
+                    self._caption_refresh = self._caption_refresh or CaptionHistoryRefresh(
+                        self.history_session_id
+                    )
+                    kept = deque()
+                    for item in self._caption_view_events:
+                        if isinstance(item, CaptionAdded) and item.message_id is None:
+                            kept.append(item)
+                        else:
+                            self._caption_refresh.include(item)
+                    self._caption_view_events = kept
+            if unsaved and len(self._caption_view_events) >= MAX_CAPTION_VIEW_EVENTS:
+                self._caption_unsaved_omitted += 1
+                self._caption_notice = "Caption history save failed"
+                logger.error("An unsaved caption exceeded the display recovery buffer")
+            elif unsaved or self._caption_refresh is None:
+                self._caption_view_events.append(event)
             else:
-                self.handle_caption(result)
+                self._caption_refresh.include(event)
+
+    def _queue_caption_notice(self, message: str, *, save_failed: bool = False) -> None:
+        with self._caption_view_lock:
+            if save_failed or not self._caption_save_failed:
+                self._caption_notice = message
+                self._caption_save_failed = save_failed
+        capture = self.capture
+        if save_failed and capture is not None and isinstance(capture.monitor, CaptureSource):
+            capture.pipeline.report_worker_failure(WorkerFailure(WorkerStage.HISTORY, message))
+
+    def _present_caption_result(self, event: SessionEvent) -> None:
+        try:
+            self._on_event(event)
+        except Exception:
+            logger.exception("Could not display a saved caption result")
+            notify_worker(
+                self._on_event, SessionNotice(status="Caption display failed. Check saved history.")
+            )
+
+    def drain_captions(self, *, batch_size: int | None = CAPTION_VIEW_BATCH) -> bool:
+        """Display a batch of committed changes on the caller thread."""
+        with self._caption_view_lock:
+            refresh = self._caption_refresh
+            self._caption_refresh = None
+            size = len(self._caption_view_events)
+            count = size if batch_size is None else min(size, batch_size)
+            events = [self._caption_view_events.popleft() for _ in range(count)]
+            more = bool(self._caption_view_events)
+            self._caption_wake_pending = more
+            notice = self._caption_notice
+            omitted = self._caption_unsaved_omitted
+            self._caption_notice = None
+            self._caption_save_failed = False
+            self._caption_unsaved_omitted = 0
+        if refresh is not None:
+            self._present_caption_result(refresh)
+        for event in events:
+            self._present_caption_result(event)
+        if notice is not None:
+            if omitted:
+                notice += f". {omitted} unsaved captions could not be kept."
+            self._present_caption_result(SessionNotice(status=notice))
+        return more
+
+    def _save_caption_result(self, result: CaptionResult) -> None:
+        if isinstance(result, OriginalCaption):
+            recognition = result.recognition
+            target = (
+                translation_target(recognition.language)
+                if recognition.text.strip() and not (recognition.skipped or recognition.error)
+                else None
+            )
+            self._save_live_caption(
+                TranslationResult(recognition, None, target, 0.0, speaker=result.speaker),
+                translation_state="pending" if target else "none",
+            )
+        elif isinstance(result, CaptionSpeakerUpdate):
+            self._apply_live_speaker(result)
+        elif isinstance(result, AudioGap):
+            self._record_audio_gap(result)
+        else:
+            self._save_live_caption(result)
 
     def _record_audio_gap(self, gap: AudioGap) -> None:
         if self.history_session_id is None:
@@ -567,12 +754,12 @@ class SessionService:
             )
         except sqlite3.Error:
             logger.exception("Audio gap could not be saved to local history")
-            self._on_event(SessionNotice(status="Audio gap history save failed"))
+            self._queue_caption_notice("Audio gap history save failed", save_failed=True)
             return
         logger.info("Audio gap saved at %.3fs through %.3fs", start, end)
-        self._on_event(event)
+        self._queue_caption_event(event)
 
-    def handle_caption(
+    def _save_live_caption(
         self, result: TranslationResult, *, translation_state: str | None = None
     ) -> None:
         recognition = result.recognition
@@ -585,7 +772,7 @@ class SessionService:
             result, created_at, translation_state
         )
         original_text = recognition.text or "[no speech recognized]"
-        self._on_event(CaptionAdded(
+        self._queue_caption_event(CaptionAdded(
             original_text=original_text,
             source_language=recognition.language,
             translated_text=result.translated_text,
@@ -602,9 +789,9 @@ class SessionService:
         ))
 
         if recognition.skipped or recognition.error:
-            self._on_event(SessionNotice(status="Caption warning"))
+            self._queue_caption_notice("Caption warning")
         elif result.error:
-            self._on_event(SessionNotice(status="Translation warning"))
+            self._queue_caption_notice("Translation warning")
         logger.info(
             "Caption saved: source=%s, target=%s, original characters=%d, recognition=%.3fs",
             recognition.language or "unknown",
@@ -641,10 +828,10 @@ class SessionService:
                 return
         except sqlite3.Error:
             logger.exception("Translation could not be saved to local history")
-            self._on_event(SessionNotice(status="Translation history save failed"))
+            self._queue_caption_notice("Translation history save failed", save_failed=True)
             return
         warning = result.error is not None
-        self._on_event(CaptionTranslated(
+        self._queue_caption_event(CaptionTranslated(
             session_id, message_id, result.translated_text, state, warning
         ))
         logger.info(
@@ -668,8 +855,9 @@ class SessionService:
             )
         except sqlite3.Error:
             logger.exception("Caption speaker could not be saved to local history")
+            self._queue_caption_notice("Speaker history save failed", save_failed=True)
             return
-        self._on_event(CaptionSpeakerChanged(
+        self._queue_caption_event(CaptionSpeakerChanged(
             session_id, message_id, speaker_label, session_person_id
         ))
 
@@ -746,7 +934,7 @@ class SessionService:
             )
         except sqlite3.Error:
             logger.exception("Caption could not be saved to local history")
-            self._on_event(SessionNotice(status="Caption history save failed"))
+            self._queue_caption_notice("Caption history save failed", save_failed=True)
             message_id = None
         return speaker_label, session_person_id, message_id
 

@@ -164,7 +164,7 @@ def test_optional_worker_failure_preserves_captions(worker_session, stage):
         )
     )
     assert window.runtime_state is RuntimeState.LIVE
-    assert window.device_status.text().startswith(f"{stage.value} failed")
+    wait_until(lambda: window.device_status.text().startswith(f"{stage.value} failed"))
     [caption] = history.get_messages(session_id)
     assert caption.original_text == "Hello"
     if stage is WorkerStage.TRANSLATION:
@@ -464,6 +464,66 @@ def test_capture_sources_use_the_same_caption_lifecycle(worker_session, monkeypa
     assert message.translated_text == "Bonjour"
     assert history.get_session(session_id).status == "completed"
     assert not recognition.is_running
+
+
+def test_failed_device_close_keeps_capture_owned_until_retry(worker_session, monkeypatch):
+    window, monitor, history, _ = worker_session()
+    stream = monitor._stream
+    original_close = stream.close
+    attempts = []
+
+    def close():
+        attempts.append("close")
+        if len(attempts) == 1:
+            raise RuntimeError("Simulated device close failure")
+        original_close()
+
+    monkeypatch.setattr(stream, "close", close)
+    window.stop_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.ERROR)
+    assert window._session.capture.monitor is monitor
+    assert monitor.is_running
+    assert not monitor.pipeline.has_running_workers
+    assert not window.start_stop_button.isEnabled()
+    assert window.stop_button.text() == "Retry Stop"
+
+    window.stop_button.click()
+    wait_until(lambda: window._session.capture is None)
+    assert attempts == ["close", "close"]
+    assert not monitor.is_running
+    assert history.list_sessions()[0].status == "incomplete"
+    assert window.start_stop_button.isEnabled()
+
+
+def test_unexpected_error_during_stop_saves_incomplete_history(worker_session, monkeypatch):
+    window, monitor, history, _ = worker_session()
+    monkeypatch.setattr(monitor.pipeline, "log_capture_summary", fail)
+    window.stop_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.ERROR)
+    assert "Simulated worker failure" in window.device_status.text()
+    assert history.list_sessions()[0].status == "incomplete"
+    assert not monitor.is_running
+    assert not monitor.pipeline.has_running_workers
+
+
+def test_caption_storage_failure_stops_admission_and_keeps_the_unsaved_text(
+    worker_session, monkeypatch
+):
+    window, monitor, history, _ = worker_session()
+
+    def fail_write(**_kwargs):
+        raise sqlite3.OperationalError("Simulated full disk")
+
+    monkeypatch.setattr(history, "add_message", fail_write)
+    samples = np.ones(512, dtype=np.float32)
+    monitor.pipeline._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
+
+    wait_until(lambda: window.runtime_state is RuntimeState.ERROR)
+    assert history.list_sessions()[0].status == "incomplete"
+    assert "Caption history failed" in window.device_status.text()
+    [unsaved] = window.caption_chat.messages
+    assert unsaved.original_text == "Hello"
+    assert not monitor.is_running
 
 
 def test_audio_waits_for_required_models_and_history(worker_session):

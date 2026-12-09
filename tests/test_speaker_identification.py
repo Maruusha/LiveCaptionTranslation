@@ -17,6 +17,68 @@ def segment(start: int, value: float = 1.0) -> SpeechSegment:
     return SpeechSegment(samples, start, start + samples.size)
 
 
+def test_model_load_failure_during_admission_reports_each_chunk_once(monkeypatch) -> None:
+    admission_entered = Event()
+    model_failing = Event()
+    results = []
+    failures = []
+
+    def load_model():
+        assert admission_entered.wait(timeout=3)
+        model_failing.set()
+        raise RuntimeError("Simulated model load failure")
+
+    worker = SpeakerIdentificationWorker(
+        results.append, lambda _warning: None,
+        model_factory=load_model, failure_callback=failures.append,
+    )
+    enqueue = worker._queue.put_nowait
+
+    def pause_admission(chunk):
+        admission_entered.set()
+        assert model_failing.wait(timeout=3)
+        enqueue(chunk)
+
+    monkeypatch.setattr(worker._queue, "put_nowait", pause_admission)
+    worker.start()
+    assert worker.submit(segment(0))
+    worker.stop()
+    assert not worker.submit(segment(16_000))
+
+    assert [(item.start_sample, item.label) for item in results] == [
+        (0, "Unknown"), (16_000, "Unknown")
+    ]
+    assert worker.stats.queued_segments == 0
+    assert len(failures) == 1
+
+
+def test_speaker_callback_error_does_not_deliver_a_second_outcome() -> None:
+    attempts = []
+    failures = []
+
+    def receive(result):
+        attempts.append((result.start_sample, result.label))
+        if result.start_sample == 0:
+            raise RuntimeError("Result receiver failed after accepting a speaker")
+
+    worker = SpeakerIdentificationWorker(
+        receive, lambda _warning: None,
+        model_factory=lambda: SimpleNamespace(
+            dimension=2,
+            compute=lambda _samples: np.array([1.0, 0.0], dtype=np.float32),
+        ),
+        failure_callback=failures.append,
+    )
+    worker.start()
+    assert worker.submit(segment(0))
+    assert worker.submit(segment(16_000))
+    worker.stop()
+
+    assert attempts == [(0, "Person A"), (16_000, "Person A")]
+    assert len(failures) == 1
+    assert "delivery" in failures[0].description.lower()
+
+
 def test_worker_reuses_session_label_and_finds_remembered_person() -> None:
     embeddings = iter(
         (

@@ -68,11 +68,16 @@ class MicrophoneLevelMonitor:
         self._warning_callback = warning_callback
         self._stream: sd.InputStream | None = None
         self._audio_enabled = Event()
+        self._releasing_device = Event()
         self._active_sample_rate: int | None = None
 
     @property
     def is_running(self) -> bool:
         return self._stream is not None
+
+    @property
+    def is_releasing_device(self) -> bool:
+        return self._releasing_device.is_set()
 
     def is_active(self) -> bool:
         stream = self._stream
@@ -121,8 +126,11 @@ class MicrophoneLevelMonitor:
                 if stream is not None:
                     try:
                         stream.close()
-                    except Exception:
-                        pass
+                    except Exception as close_error:
+                        self._stream = stream
+                        raise MicrophoneCaptureError(
+                            "The microphone could not be released after a failed start."
+                        ) from close_error
                 continue
 
             self._stream = stream
@@ -173,21 +181,26 @@ class MicrophoneLevelMonitor:
     def _close_input_stream(self) -> Exception | None:
         self._audio_enabled.clear()
         stream = self._stream
-        self._stream = None
-        self.active_device_index = None
         self._active_sample_rate = None
         if stream is None:
             return None
 
         stop_error: Exception | None = None
+        self._releasing_device.set()
         try:
-            stream.stop()
-        except Exception as error:
-            stop_error = error
-        try:
-            stream.close()
-        except Exception as error:
-            stop_error = stop_error or error
+            try:
+                stream.stop()
+            except Exception as error:
+                stop_error = error
+            try:
+                stream.close()
+            except Exception as error:
+                stop_error = stop_error or error
+            else:
+                self._stream = None
+                self.active_device_index = None
+        finally:
+            self._releasing_device.clear()
         return stop_error
 
     def _handle_audio(self, input_data, _frames, time_info, status) -> None:

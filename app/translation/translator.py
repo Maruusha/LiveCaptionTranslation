@@ -11,13 +11,14 @@ from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Protocol
 
-from app.core.state import WorkerFailure, WorkerStage
+from app.core.state import WorkerFailure, WorkerStage, deliver_worker_result, notify_worker
 from app.speech.recognition import RecognitionResult
 from app.speakers.identification import SpeakerIdentification
 
 
 MODEL_ROOT = Path(__file__).resolve().parents[2] / "models" / "translation"
 SUPPORTED_LANGUAGES = {"en", "fr"}
+MAX_COMBINED_RESULT_WAITING = 32
 logger = logging.getLogger(__name__)
 
 
@@ -240,8 +241,11 @@ class TranslationWorker:
         sequence = None
         if recognition.live_chunk_key is None:
             with self._result_lock:
-                sequence = self._next_sequence
-                self._next_sequence += 1
+                if self._next_sequence - self._next_result_sequence < MAX_COMBINED_RESULT_WAITING:
+                    sequence = self._next_sequence
+                    self._next_sequence += 1
+                # When the ordered slots are full, deliver the original with its
+                # outcome as soon as possible. Keyed live updates always do this.
         if recognition.skipped or recognition.error or not recognition.text.strip():
             self._complete_result(
                 sequence,
@@ -280,7 +284,7 @@ class TranslationWorker:
                     pass
         if cancelled is None:
             message = "Translation is behind. One caption was saved to translate later."
-            self._warning_callback(message)
+            notify_worker(self._warning_callback, message)
             self._finish_untranslated(sequence, recognition, speaker, True, message)
         else:
             self._finish_untranslated(sequence, recognition, speaker, cancelled)
@@ -380,7 +384,8 @@ class TranslationWorker:
                     self._processing_seconds += processing_seconds
             except Exception as error:
                 processing_seconds = perf_counter() - started
-                self._failure_callback(
+                notify_worker(
+                    self._failure_callback,
                     WorkerFailure(
                         WorkerStage.TRANSLATION,
                         f"{source_language.upper()} → {target_language.upper()}. {error}",
@@ -405,12 +410,20 @@ class TranslationWorker:
     def _complete_result(self, sequence: int | None, result: TranslationResult) -> None:
         """Publish keyed updates directly and preserve order for combined captions."""
         if sequence is None:
-            self._result_callback(result)
+            self._deliver_result(result)
             return
         with self._result_lock:
             self._pending_results[sequence] = result
             while self._next_result_sequence in self._pending_results:
                 ready = self._pending_results.pop(self._next_result_sequence)
                 self._next_result_sequence += 1
-                self._result_callback(ready)
+                self._deliver_result(ready)
+
+    def _deliver_result(self, result: TranslationResult) -> None:
+        deliver_worker_result(
+            self._result_callback, result, self._failure_callback,
+            stage=WorkerStage.TRANSLATION,
+            start_sample=result.recognition.start_sample,
+            end_sample=result.recognition.end_sample,
+        )
 

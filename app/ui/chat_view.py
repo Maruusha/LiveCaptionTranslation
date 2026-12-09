@@ -213,6 +213,8 @@ class CaptionChatView(QScrollArea):
         message_id: int | None = None,
         translation_state: str = "none",
     ) -> CaptionMessageBubble:
+        if message_id is not None and message_id in self._bubbles_by_id:
+            return self._bubbles_by_id[message_id]
         scrollbar = self.verticalScrollBar()
         was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
         self._placeholder.hide()

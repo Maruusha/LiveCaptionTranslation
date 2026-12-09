@@ -1,6 +1,7 @@
 """Tests for Windows computer-output discovery and loopback capture."""
 
-from threading import Event
+from contextlib import contextmanager
+from threading import Event, get_ident
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.audio import loopback
 from app.audio.microphone import MicrophoneCaptureError
+from app.core import session
 from app.core.state import RuntimeState
 from app.main import create_application
 from app.ui.main_window import MainWindow
@@ -50,12 +52,22 @@ def test_output_device_errors_are_explained(monkeypatch) -> None:
 
 
 def test_loopback_capture_downmixes_stereo_into_shared_pipeline(monkeypatch) -> None:
+    com_events = []
+
+    @contextmanager
+    def capture_com():
+        com_events.append(("initialize", get_ident()))
+        yield
+        com_events.append(("uninitialize", get_ident()))
+
+    monkeypatch.setattr(loopback, "_capture_com", capture_com)
+
     class FakeRecorder:
         def __enter__(self):
             return self
 
         def __exit__(self, *_args) -> None:
-            return None
+            com_events.append(("recorder released", get_ident()))
 
         def record(self, numframes: int):
             sleep(0.005)
@@ -94,6 +106,11 @@ def test_loopback_capture_downmixes_stereo_into_shared_pipeline(monkeypatch) -> 
     assert levels
     assert monitor.pipeline.processing_worker.stats.input_frames > 0
     assert monitor.pipeline.performance_report is not None
+    thread_id = com_events[0][1]
+    assert thread_id != get_ident()
+    assert com_events == [
+        ("initialize", thread_id), ("recorder released", thread_id), ("uninitialize", thread_id)
+    ]
 
 
 @pytest.mark.parametrize("block_start", [True, False], ids=["startup", "read"])
@@ -184,6 +201,11 @@ def test_window_waits_for_loopback_release_before_retry(monkeypatch, block_start
         window._show_finishing_dialog_if_needed(pending_stop)
         assert window._finishing_dialog is not None
         assert "Releasing the audio device" in window._finishing_dialog.detail.text()
+
+        monkeypatch.setattr(session, "DEVICE_WAIT_NOTICE_SECONDS", 0.0)
+        window._poll_microphone_stop()
+        assert "Still waiting for Windows" in window._finishing_dialog.detail.text()
+        assert not window.start_stop_button.isEnabled()
 
         release.set()
         pending_stop.thread.join(timeout=2.0)

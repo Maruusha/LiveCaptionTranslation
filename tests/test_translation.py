@@ -1,7 +1,12 @@
+from dataclasses import replace
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
 from app.speech.recognition import RecognitionResult
 from app.speakers.identification import SpeakerIdentification
-from app.translation.translator import TranslationResult, TranslationWorker
-from threading import Event
+from app.translation.translator import MAX_COMBINED_RESULT_WAITING, TranslationResult, TranslationWorker
 
 
 def recognition(text: str, language: str | None) -> RecognitionResult:
@@ -13,6 +18,34 @@ def recognition(text: str, language: str | None) -> RecognitionResult:
         language_probability=0.99,
         processing_seconds=0.2,
     )
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+def test_translation_callback_error_leaves_later_captions_running(keyed) -> None:
+    attempts = []
+    failures = []
+
+    def receive(result):
+        attempts.append(result.recognition.text)
+        if result.recognition.text == "First":
+            raise RuntimeError("Result receiver failed")
+
+    worker = TranslationWorker(
+        receive, lambda _warning: None,
+        model_factory=lambda *_: SimpleNamespace(translate=lambda text: f"FR {text}"),
+        failure_callback=failures.append,
+    )
+    worker.start()
+    for text in ("First", "Second"):
+        caption = recognition(text, "en")
+        if keyed:
+            caption = replace(caption, live_chunk_key=text)
+        assert worker.submit(caption)
+    worker.stop()
+
+    assert attempts == ["First", "Second"]
+    assert len(failures) == 1
+    assert "delivery" in failures[0].description.lower()
 
 
 def test_translation_worker_translates_both_directions() -> None:
@@ -97,6 +130,34 @@ def test_translation_queue_reports_overload_without_losing_original_text() -> No
     assert [result.recognition.text for result in results] == ["First", "Second"]
     assert results[1].skipped
     assert "behind" in warnings[0]
+
+
+def test_legacy_translation_limits_ordered_results_during_a_stall() -> None:
+    entered = Event()
+    release = Event()
+    results = []
+
+    def translate(text):
+        entered.set()
+        assert release.wait(timeout=3)
+        return f"FR {text}"
+
+    worker = TranslationWorker(
+        results.append, lambda _warning: None,
+        model_factory=lambda *_: SimpleNamespace(translate=translate),
+        max_queued_captions=1,
+    )
+    worker.start()
+    try:
+        assert worker.submit(recognition("0", "en"))
+        assert entered.wait(timeout=3)
+        for index in range(1, 100):
+            worker.submit(recognition(str(index), "en"))
+        assert len(worker._pending_results) <= MAX_COMBINED_RESULT_WAITING
+    finally:
+        release.set()
+        worker.stop()
+    assert sorted(int(result.recognition.text) for result in results) == list(range(100))
 
 
 def test_pending_translation_can_be_cancelled_during_shutdown() -> None:

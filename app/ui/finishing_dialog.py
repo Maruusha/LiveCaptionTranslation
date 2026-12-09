@@ -140,6 +140,12 @@ class FinishingCaptionsDialog(QDialog):
         self.finish_now_button.setEnabled(False)
         self.translate_later_button.setEnabled(False)
 
+    def show_cleanup_wait(self, *, releasing_device: bool) -> None:
+        self.detail.setText(
+            "Still waiting for Windows to release the audio device."
+            if releasing_device else "Still waiting for caption workers to finish."
+        )
+
     def show_translations_deferred(self) -> None:
         self.translations_deferred = True
         self.message.setText(
