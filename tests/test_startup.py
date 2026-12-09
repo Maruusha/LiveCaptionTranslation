@@ -26,7 +26,7 @@ from app.audio.loopback import OutputAudioDevice
 from app.audio.microphone import MicrophoneCaptureError
 from app.audio.pipeline import OriginalCaption
 from app.core.performance import PerformanceReport
-from app.core.session import CAPTION_VIEW_BATCH, MAX_CAPTION_VIEW_EVENTS
+from app.core.session import CAPTION_VIEW_BATCH, MAX_CAPTION_VIEW_EVENTS, CaptionHistoryRefresh
 from app.core.state import RuntimeState, WorkerFailure, WorkerStage
 from app.history.database import HistoryDatabase
 from app.main import create_application
@@ -35,7 +35,7 @@ from app.speakers.identification import SpeakerIdentification
 from app.speech.vad import SpeechEvent, VoiceActivityStats
 from app.translation.translator import TranslationResult, TranslationStats
 from app.ui.history_sidebar import LIVE_ITEM_KEY
-from app.ui.main_window import HistoryInUseError, MainWindow
+from app.ui.main_window import HISTORY_PAGE_SIZE, HistoryInUseError, MainWindow
 from app.ui.caption_overlay import OverlayAppearance
 from app.ui.overlay_settings import MemorySettings
 
@@ -605,6 +605,7 @@ def test_stop_returns_to_visible_idle_window_without_requesting_exit() -> None:
     assert exit_requests == []
 
     window.close()
+    wait_until(lambda: bool(exit_requests))
     assert exit_requests == [True]
 
 
@@ -660,6 +661,7 @@ def test_detected_session_speaker_can_be_remembered_with_user_approval() -> None
         window.caption_chat.remember_requested.emit(message.session_person_id)
 
     assert history.list_person_profiles()[0].name == "Alice"
+    wait_until(lambda: window.caption_chat.messages[0].speaker_label.text() == "Alice")
     assert window.caption_chat.messages[0].speaker_label.text() == "Alice"
     assert window._remembered_speaker_profiles()[0].name == "Alice"
 
@@ -905,6 +907,7 @@ def test_saved_conversation_can_stay_open_while_live_caption_is_saved() -> None:
         monitor_factory=monitor_factory,
         history_database=history,
     )
+    wait_until(lambda: bool(window.caption_chat.messages))
     assert "Earlier message" in window.caption_chat.messages[0].message_label.text()
 
     start_capture(window)
@@ -912,6 +915,7 @@ def test_saved_conversation_can_stay_open_while_live_caption_is_saved() -> None:
     assert live_session_id is not None
     window.conversation_sidebar.select_session(old_session_id)
     assert window._viewing_history_session_id == old_session_id
+    wait_until(lambda: bool(window.caption_chat.messages))
 
     window.caption_received.emit(
         TranslationResult(
@@ -1323,7 +1327,7 @@ def test_window_close_waits_in_background_and_closes_automatically() -> None:
     assert dialog.finish_now_button.text() == "Skip queued captions"
 
     release_stop.set()
-    wait_until(lambda: window._session.stop_operation is None)
+    wait_until(lambda: window._close_completed)
     assert not window.isVisible()
 
 
@@ -1476,13 +1480,19 @@ def test_history_search_rename_delete_and_delete_all_controls() -> None:
         history_database=history,
     )
 
+    wait_until(lambda: not window._sidebar_pending)
     with patch.object(history, "list_sessions", wraps=history.list_sessions) as list_sessions:
-        window.conversation_sidebar.search_edit.setText("missing result")
-        list_sessions.assert_called_once_with("missing result")
+        for text in ("mis", "missing", "missing result"):
+            window.conversation_sidebar.search_edit.setText(text)
+        wait_until(lambda: window.conversation_sidebar.selected_key() is None)
+        assert [call.args for call in list_sessions.call_args_list if "only_id" not in call.kwargs] == [
+            ("missing result",)
+        ]
         assert window.conversation_sidebar.delete_all_button.isEnabled()
         list_sessions.reset_mock()
         window.conversation_sidebar.search_edit.setText("aiguille")
-        list_sessions.assert_called_once_with("aiguille")
+        wait_until(lambda: window.conversation_sidebar.selected_key() == first_id and bool(window.caption_chat.messages))
+        assert [call.args for call in list_sessions.call_args_list] == [("aiguille",)]
     visible_ids = {
         window.conversation_sidebar.list_widget.item(row).data(
             Qt.ItemDataRole.UserRole
@@ -1499,6 +1509,7 @@ def test_history_search_rename_delete_and_delete_all_controls() -> None:
     ):
         window.conversation_sidebar.rename_button.click()
     assert history.get_session(first_id).title == "Renamed lesson"
+    wait_until(lambda: "Renamed lesson" in window.chat_group.title())
     assert "Renamed lesson" in window.chat_group.title()
 
     with patch(
@@ -1507,6 +1518,7 @@ def test_history_search_rename_delete_and_delete_all_controls() -> None:
     ):
         window.conversation_sidebar.delete_button.click()
     assert history.get_session(first_id) is None
+    wait_until(lambda: not window.caption_chat.messages)
     assert window.caption_chat.messages == ()
 
     with patch(
@@ -1555,6 +1567,7 @@ def test_manual_conversation_refresh_preserves_selection_and_reloads_content() -
         history_database=history,
     )
     window.show()
+    wait_until(lambda: not window._sidebar_pending)
     window.conversation_sidebar.select_session(session_id)
     wait_until(
         lambda: window.caption_chat.verticalScrollBar().maximum() > 0
@@ -1572,6 +1585,7 @@ def test_manual_conversation_refresh_preserves_selection_and_reloads_content() -
     wait_until(
         lambda: conversation_scrollbar.value() == conversation_position
         and sidebar_scrollbar.value() == sidebar_position
+        and "Externally updated title" in window.chat_group.title()
     )
 
     assert window.conversation_sidebar.selected_key() == session_id
@@ -1622,6 +1636,7 @@ def test_reopened_history_shows_audio_gap_separately_from_pause_and_resume() -> 
         device_provider=microphone_fixture,
         history_database=history,
     )
+    wait_until(lambda: len(window.caption_chat.findChildren(QLabel, "conversationEvent")) == 3)
     event_texts = [
         label.text()
         for label in window.caption_chat.findChildren(QLabel, "conversationEvent")
@@ -1660,6 +1675,7 @@ def test_window_close_releases_only_the_database_it_owns() -> None:
 
     window.close()
     other_window.close()
+    wait_until(lambda: window._close_completed and other_window._close_completed)
     with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
         owned.integrity_check()
     assert borrowed.integrity_check() == ("ok",)
@@ -1701,6 +1717,7 @@ def test_history_recovery_respects_the_lock_from_another_process(tmp_path, monke
     window = MainWindow(device_provider=microphone_fixture)
     assert window._history.get_session(interrupted).status == "incomplete"
     window.close()
+    wait_until(lambda: window._close_completed)
     reopened = MainWindow(device_provider=microphone_fixture)
     reopened.close()
 
@@ -1715,7 +1732,7 @@ def test_blocked_caption_view_catches_up_in_pages_from_committed_history() -> No
     )
     start_capture(window)
     session_id = window._session.history_session_id
-    count = MAX_CAPTION_VIEW_EVENTS + CAPTION_VIEW_BATCH + 1
+    count = MAX_CAPTION_VIEW_EVENTS * 2 + CAPTION_VIEW_BATCH + 1
 
     def source_caption(index):
         return RecognitionResult(
@@ -1740,8 +1757,7 @@ def test_blocked_caption_view_catches_up_in_pages_from_committed_history() -> No
     # A new caption published during the first page must appear after the restored rows.
     with patch.object(history, "get_message_range", wraps=history.get_message_range) as pages:
         window._drain_queued_captions()
-        window._drain_queued_captions()
-        assert len(window.caption_chat.messages) == CAPTION_VIEW_BATCH
+        wait_until(lambda: len(window.caption_chat.messages) >= CAPTION_VIEW_BATCH)
         newest = source_caption(count)
         window._session.queue_caption(OriginalCaption(newest, None))
         wait_until(lambda: len(window.caption_chat.messages) == count + 1)
@@ -1754,6 +1770,102 @@ def test_blocked_caption_view_catches_up_in_pages_from_committed_history() -> No
     assert window.caption_chat.messages[count - 1].translated_text == f"FR {count - 1}"
     assert f"Caption {count}" in window.caption_overlay.caption_label.text()
     window.close()
+
+
+def test_large_conversation_pages_and_updates_only_visible_changed_captions() -> None:
+    create_application(["large-history-test"])
+    with closing(HistoryDatabase(":memory:")) as history:
+        session_id = history.create_session(
+            title="Large conversation", audio_source="microphone", language_mode="automatic",
+            preferred_source_language=None, target_language=None,
+        )
+        message_ids = []
+        for index in range(10_000):
+            message_ids.append(history.add_message(
+                session_id=session_id, speaker_label="Microphone", start_offset_seconds=index,
+                end_offset_seconds=index + 1, source_language="en", language_confidence=0.9,
+                original_text=f"Caption {index}", target_language="fr", translated_text=None,
+                translation_state="pending", created_at="2026-12-01T00:00:00+00:00",
+            ))
+        history.finish_session(session_id)
+        window = MainWindow(device_provider=microphone_fixture, history_database=history)
+        window.show()
+        try:
+            wait_until(lambda: window.caption_chat.verticalScrollBar().maximum() > 0
+                       and window.caption_chat.is_at_bottom()
+                       and len(window.caption_chat.visible_message_ids()) < HISTORY_PAGE_SIZE)
+            assert len(window.caption_chat.messages) == HISTORY_PAGE_SIZE
+            assert window.caption_chat.messages[0].original_text == f"Caption {10_000 - HISTORY_PAGE_SIZE}"
+            visible_id = message_ids[-1]
+            old_id = message_ids[-HISTORY_PAGE_SIZE]
+            assert visible_id in window.caption_chat.visible_message_ids()
+            assert old_id not in window.caption_chat.visible_message_ids()
+            event = CaptionHistoryRefresh(session_id)
+            for message_id in (message_ids[0], old_id, visible_id):
+                history.update_caption_translation(
+                    session_id, message_id, state="complete", translated_text=f"FR {message_id}",
+                )
+                event.changes.add(message_id)
+
+            with patch.object(history, "get_messages_by_spans", wraps=history.get_messages_by_spans) as reads:
+                window._present_session_event(event)
+                wait_until(lambda: window.caption_chat.messages[-1].translated_text == f"FR {visible_id}")
+                reads.assert_called_once_with(session_id, ((visible_id, visible_id),))
+                assert window.caption_chat.messages[0].translated_text is None
+                scrollbar = window.caption_chat.verticalScrollBar()
+                scrollbar.setValue(0)
+                wait_until(lambda: len(window.caption_chat.messages) == 2 * HISTORY_PAGE_SIZE
+                           and window.caption_chat.messages[HISTORY_PAGE_SIZE].translated_text == f"FR {old_id}")
+                assert scrollbar.value() > 0
+                assert reads.call_args.args[1] == ((old_id, old_id),)
+        finally:
+            window.close()
+            wait_until(lambda: window._close_completed)
+
+
+def test_slow_history_page_cannot_replace_new_selection_and_pages_are_cached() -> None:
+    create_application(["history-selection-test"])
+    with closing(HistoryDatabase(":memory:")) as history:
+        def make_conversation(title):
+            session_id = history.create_session(
+                title=title, audio_source="microphone", language_mode="automatic",
+                preferred_source_language=None, target_language=None,
+            )
+            history.add_message(
+                session_id=session_id, speaker_label="Microphone", start_offset_seconds=0,
+                end_offset_seconds=1, source_language="en", language_confidence=0.9,
+                original_text=title, target_language=None, translated_text=None,
+            )
+            history.finish_session(session_id)
+            return session_id
+
+        older = make_conversation("Earlier")
+        newer = make_conversation("Recent")
+        entered, release = Event(), Event()
+        read_page = history.get_timeline_page
+
+        def delayed_page(session_id, **kwargs):
+            if session_id == older:
+                entered.set()
+                assert release.wait(5)
+            return read_page(session_id, **kwargs)
+
+        window = MainWindow(device_provider=microphone_fixture, history_database=history)
+        try:
+            wait_until(lambda: bool(window.caption_chat.messages))
+            with patch.object(history, "get_timeline_page", side_effect=delayed_page) as reads:
+                window.conversation_sidebar.select_session(older)
+                assert entered.wait(3)
+                window.conversation_sidebar.select_session(newer)
+                assert window.caption_chat.messages[0].original_text == "Recent"
+                release.set()
+                wait_until(lambda: window._history_reader._active is None)
+                assert window.caption_chat.messages[0].original_text == "Recent"
+                reads.assert_called_once()
+        finally:
+            release.set()
+            window.close()
+            wait_until(lambda: window._close_completed)
 
 
 def test_backfilled_caption_uses_audio_order_in_chat_and_keeps_latest_overlay() -> None:

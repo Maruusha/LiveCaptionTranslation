@@ -249,7 +249,8 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
     finally:
         release_recognition.set()
         release_translation.set()
-    assert window.close()
+    window.close()
+    wait_until(lambda: window._close_completed)
     history.close()
 
     calls = []
@@ -275,6 +276,7 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
         )
         try:
             button = replay.finish_pending_translations_button
+            wait_until(button.isEnabled)
             assert button.text() == "Finish pending translate captions"
             assert button.isEnabled()
             before = replay.caption_chat.messages
@@ -585,7 +587,9 @@ def test_caption_storage_failure_stops_admission_and_keeps_the_unsaved_text(
 
     monkeypatch.setattr(history, "add_message", add_message)
     window.retry_history_button.click()
-    wait_until(lambda: window._session.history_retry is None)
+    wait_until(lambda: window._session.history_retry is None
+               and bool(window.caption_chat.messages)
+               and window.caption_chat.messages[0].translated_text == "Bonjour")
     [bubble] = window.caption_chat.messages
     [stored] = history.get_messages(saved_session.id)
     assert bubble.findChild(QLabel, "captionSaveStatus") is None
@@ -636,7 +640,7 @@ def test_close_can_discard_unsaved_history_explicitly(worker_session, monkeypatc
     assert not window._close_completed
     dialog = window._unsaved_close_dialog
     next(button for button in dialog.buttons() if button.text() == "Discard").click()
-    assert window._close_completed
+    wait_until(lambda: window._close_completed)
 
 
 def test_audio_waits_for_required_models_and_history(worker_session):

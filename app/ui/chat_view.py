@@ -178,12 +178,14 @@ class CaptionChatView(QScrollArea):
         self._display_mode = "both"
         self._loading = False
         self._scroll_target: int | None = None
+        self._scroll_anchor: tuple[QWidget, int] | None = None
         self._reload_pending = False
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._apply_pending_scroll)
         self._bubbles_by_id: dict[int | str, CaptionMessageBubble] = {}
-        self._rows: list[tuple[tuple[float, int], QWidget, CaptionMessageBubble | None]] = []
+        self._event_ids: set[int] = set()
+        self._rows: list[tuple[tuple[float, int, int], QWidget, CaptionMessageBubble | None]] = []
         self._content = QWidget()
         self._content.setObjectName("captionChatContent")
         self._content.setStyleSheet(
@@ -241,6 +243,7 @@ class CaptionChatView(QScrollArea):
             unsaved=save_key is not None,
         )
         bubble.set_display_mode(self._display_mode)
+        bubble.setProperty("historyMessageId", message_id)
         bubble.remember_requested.connect(self.remember_requested.emit)
 
         row = QWidget()
@@ -249,7 +252,7 @@ class CaptionChatView(QScrollArea):
         row_layout.addWidget(bubble)
         row_layout.addStretch()
         time = datetime.now().timestamp() if timeline_time is None else timeline_time
-        self._insert_timeline_row((time, 1), row, bubble)
+        self._insert_timeline_row((time, 1, message_id or 0), row, bubble)
         if bubble_key is not None:
             self._bubbles_by_id[bubble_key] = bubble
 
@@ -282,10 +285,15 @@ class CaptionChatView(QScrollArea):
             bubble.session_person_id = session_person_id
 
     def add_event(
-        self, text: str, timestamp: str = "", *, timeline_key: tuple[float, int] | None = None
-    ) -> QLabel:
+        self, text: str, timestamp: str = "", *, timeline_key: tuple[float, int] | None = None,
+        event_id: int | None = None,
+    ) -> QLabel | None:
         """Add a centered saved-session event such as Pause or Resume."""
 
+        if event_id is not None:
+            if event_id in self._event_ids:
+                return None
+            self._event_ids.add(event_id)
         scrollbar = self.verticalScrollBar()
         was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
         self._placeholder.hide()
@@ -297,14 +305,15 @@ class CaptionChatView(QScrollArea):
             "color: #667781; background: #f0f2f5; border-radius: 9px; "
             "padding: 4px 10px;"
         )
-        self._insert_timeline_row(timeline_key or (datetime.now().timestamp(), 2), label)
+        time, priority = timeline_key or (datetime.now().timestamp(), 2)
+        self._insert_timeline_row((time, priority, event_id or 0), label)
         self._layout.setAlignment(label, Qt.AlignmentFlag.AlignHCenter)
         if was_at_bottom and not self._loading:
             self._schedule_scroll_to_bottom()
         return label
 
     def _insert_timeline_row(
-        self, key: tuple[float, int], row: QWidget, bubble: CaptionMessageBubble | None = None
+        self, key: tuple[float, int, int], row: QWidget, bubble: CaptionMessageBubble | None = None
     ) -> None:
         index = len(self._rows)
         if self._rows and self._rows[-1][0] > key:
@@ -314,6 +323,7 @@ class CaptionChatView(QScrollArea):
 
     def _schedule_scroll_to_bottom(self) -> None:
         self._scroll_target = None
+        self._scroll_anchor = None
         self._scroll_timer.start(0)
 
     def begin_reload(self) -> None:
@@ -321,10 +331,19 @@ class CaptionChatView(QScrollArea):
         self._loading = True
         self.clear_messages()
 
-    def finish_reload(self, scroll_position: int | None = None) -> None:
+    def begin_insert(self) -> None:
+        self._loading = True
+        self._scroll_timer.stop()
+
+    def cancel_auto_scroll(self) -> None:
+        if not self._reload_pending:
+            self._scroll_timer.stop()
+
+    def finish_reload(self, scroll_position: int | None = None, *, anchor=None) -> None:
         self._loading = False
         self._reload_pending = True
         self._scroll_target = scroll_position
+        self._scroll_anchor = anchor
         self._scroll_timer.start(0)
 
     def _apply_pending_scroll(self) -> None:
@@ -333,6 +352,12 @@ class CaptionChatView(QScrollArea):
             self._layout.activate()
             self._content.adjustSize()
         scrollbar = self.verticalScrollBar()
+        anchor, self._scroll_anchor = self._scroll_anchor, None
+        if anchor is not None:
+            row, offset = anchor
+            if isValid(row) and row.isVisibleTo(self._content):
+                scrollbar.setValue(row.y() + offset)
+                return
         scrollbar.setValue(
             scrollbar.maximum() if self._scroll_target is None else self._scroll_target
         )
@@ -348,13 +373,61 @@ class CaptionChatView(QScrollArea):
     def clear_messages(self) -> None:
         self._scroll_timer.stop()
         self._reload_pending = False
+        self._scroll_anchor = None
         for _, row, _ in self._rows:
             self._layout.removeWidget(row)
             row.hide()
             row.deleteLater()
         self._rows.clear()
         self._bubbles_by_id.clear()
+        self._event_ids.clear()
         self._placeholder.show()
+
+    def _visible_row_index(self) -> int:
+        top = self.verticalScrollBar().value()
+        return bisect_right(self._rows, top - 1, key=lambda entry: entry[1].geometry().bottom())
+
+    def visible_message_ids(self) -> tuple[int, ...]:
+        bottom = self.verticalScrollBar().value() + self.viewport().height()
+        index = self._visible_row_index()
+        visible = []
+        while index < len(self._rows):
+            _, row, bubble = self._rows[index]
+            if row.y() >= bottom:
+                break
+            message_id = bubble.property("historyMessageId") if bubble is not None else None
+            if message_id is not None:
+                visible.append(message_id)
+            index += 1
+        return tuple(visible)
+
+    def reading_anchor(self):
+        index = self._visible_row_index()
+        if index < len(self._rows):
+            row = self._rows[index][1]
+            return row, self.verticalScrollBar().value() - row.y()
+        return None
+
+    def discard_saved_drafts(self, pending_keys: set[str]) -> None:
+        for key in tuple(self._bubbles_by_id):
+            if isinstance(key, str) and key not in pending_keys:
+                bubble = self._bubbles_by_id.pop(key)
+                row = bubble.parentWidget()
+                self._rows = [entry for entry in self._rows if entry[1] is not row]
+                self._layout.removeWidget(row)
+                row.hide()
+                row.deleteLater()
+
+    def has_message(self, message_id: int) -> bool:
+        return message_id in self._bubbles_by_id
+
+    def message_id_bounds(self) -> tuple[int, int] | None:
+        ids = [key for key in self._bubbles_by_id if isinstance(key, int)]
+        return (min(ids), max(ids)) if ids else None
+
+    def is_at_bottom(self) -> bool:
+        bar = self.verticalScrollBar()
+        return bar.value() >= bar.maximum() - 4
 
     def scroll_to_bottom(self) -> None:
         """Move the conversation view to its newest message."""

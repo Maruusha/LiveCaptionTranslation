@@ -1,5 +1,6 @@
 """Main desktop window for the application shell."""
 
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
 import logging
@@ -59,6 +60,7 @@ from app.core.session import (
     CaptureStarted,
     CaptureStop,
     CaptureStopping,
+    ChangedMessageIds,
     SavedTranslationRun,
     SessionEvent,
     SessionNotice,
@@ -67,7 +69,8 @@ from app.core.session import (
 )
 from app.core.state import CaptureControls, RuntimeState, WorkerFailure
 from app.history.database import (
-    HistoryDatabase, HistoryEvent, HistoryMessage, configured_history_path,
+    HistoryDatabase, HistoryEvent, HistoryMessage, HistorySession, TimelineKey, TimelinePage,
+    configured_history_path,
 )
 from app.speech.recognition import RecognitionStats
 from app.speakers.diarization import person_index
@@ -88,6 +91,7 @@ from app.ui.caption_overlay import CaptionOverlay
 from app.ui.chat_view import CaptionChatView
 from app.ui.finishing_dialog import FinishingCaptionsDialog
 from app.ui.history_sidebar import ConversationSidebar, LIVE_ITEM_KEY
+from app.ui.history_reader import HistoryReader
 from app.ui.overlay_settings import (
     OverlaySettingsDialog,
     SettingsBackend,
@@ -130,6 +134,10 @@ LoopbackMonitorFactory = Callable[
 ]
 
 logger = logging.getLogger(__name__)
+HISTORY_PAGE_SIZE = 64
+HISTORY_PAGE_CACHE_SIZE = 12
+SIDEBAR_PAGE_SIZE = 80
+HISTORY_SEARCH_DELAY_MS = 250
 
 
 class HistoryInUseError(RuntimeError):
@@ -205,8 +213,32 @@ class MainWindow(QMainWindow):
         self._showing_live_conversation = False
         self._live_has_audio_gaps = False
         self._overlay_caption_time: float | None = None
-        self._caption_history_to_render: CaptionHistoryRefresh | None = None
+        self._history_reader = HistoryReader(self._history, self)
+        self._waiting_for_history_close = False
+        self._history_reader.idle.connect(self._finish_close_after_history)
+        self._timeline_session_id: int | None = None
+        self._timeline_pending = False
+        self._older_timeline: TimelineKey | None = None
+        self._timeline_cache: OrderedDict[tuple[int, TimelineKey | None], TimelinePage] = OrderedDict()
+        self._view_revision = 0
+        self._sidebar_revision = 0
+        self._sidebar_rows: list[HistorySession] = []
+        self._sidebar_before: tuple[str, int] | None = None
+        self._sidebar_pending = False
+        self._sidebar_has_saved_sessions = False
+        self._caption_refreshes: dict[int, CaptionHistoryRefresh] = {}
+        self._checked_caption_ids: dict[int, set[int]] = {}
+        self._caption_refresh_timer = QTimer(self)
+        self._caption_refresh_timer.setSingleShot(True)
+        self._caption_refresh_timer.timeout.connect(self._read_changed_captions)
+        self._caption_updates_pending = False
+        self._caption_updates_revision = 0
+        self._overlay_session_id: int | None = None
         self._history_search_text = ""
+        self._history_search_timer = QTimer(self)
+        self._history_search_timer.setSingleShot(True)
+        self._history_search_timer.setInterval(HISTORY_SEARCH_DELAY_MS)
+        self._history_search_timer.timeout.connect(self._run_conversation_search)
         self._device_provider = device_provider or list_input_devices
         self._refresh_device_provider = device_provider or refresh_input_devices
         self._monitor_factory = monitor_factory or MicrophoneLevelMonitor
@@ -486,6 +518,8 @@ class MainWindow(QMainWindow):
         )
 
         self.caption_chat = CaptionChatView()
+        self.caption_chat.verticalScrollBar().valueChanged.connect(self._chat_position_changed)
+        self.caption_chat.verticalScrollBar().rangeChanged.connect(self._schedule_visible_caption_refresh)
         self.caption_chat.remember_requested.connect(self._remember_speaker)
         self.caption_overlay = CaptionOverlay(self)
         self.caption_overlay.apply_appearance(
@@ -562,6 +596,7 @@ class MainWindow(QMainWindow):
         chat_layout.addWidget(self.caption_chat, stretch=1)
 
         self.conversation_sidebar = ConversationSidebar()
+        self.conversation_sidebar.list_widget.verticalScrollBar().valueChanged.connect(self._load_older_sidebar)
         self.conversation_sidebar.live_selected.connect(
             self._show_live_conversation
         )
@@ -755,39 +790,103 @@ class MainWindow(QMainWindow):
         self.speech_status.setText(f"Speech detection: {status}")
 
     def _refresh_conversation_sidebar(
-        self,
-        selected_key: str | int | None = None,
+        self, selected_key: str | int | None = None, *,
+        reload_selected: bool = False, sidebar_position: int | None = None,
     ) -> None:
-        if selected_key is None:
-            selected_key = self.conversation_sidebar.selected_key()
-        active_session_id = self._session.history_session_id
-        sessions = [
-            session for session in self._history.list_sessions(self._history_search_text)
-            if session.id != active_session_id
-        ]
-        has_saved_sessions = any(
-            session.status in {"completed", "incomplete"} for session in sessions
+        self._history_search_timer.stop()
+        self._sidebar_revision += 1
+        self._sidebar_before = None
+        self._request_sidebar_page(
+            self.conversation_sidebar.selected_key() if selected_key is None else selected_key,
+            reload_selected=reload_selected, sidebar_position=sidebar_position,
         )
-        if self._history_search_text and not has_saved_sessions:
-            has_saved_sessions = self._history.has_closed_sessions(excluding=active_session_id)
+
+    def _request_sidebar_page(
+        self, selected: str | int | None, *, older: bool = False,
+        reload_selected: bool = False, sidebar_position: int | None = None,
+    ) -> None:
+        before = self._sidebar_before if older else None
+        search = self._history_search_text
+        active_id = self._session.history_session_id
+        selection_at_request = self._viewing_history_session_id
+        revision = self._sidebar_revision
+        limit = max(SIDEBAR_PAGE_SIZE, len(self._sidebar_rows)) if reload_selected else SIDEBAR_PAGE_SIZE
+        self._sidebar_pending = True
+
+        def query(history):
+            rows = history.list_sessions(
+                search, before=before, limit=limit + 1, excluding=active_id,
+            )
+            next_page = None
+            if len(rows) > limit:
+                rows.pop()
+                next_page = (rows[-1].started_at, rows[-1].id)
+            pinned = []
+            if not older and isinstance(selected, int) and all(row.id != selected for row in rows):
+                pinned = history.list_sessions(search, only_id=selected, excluding=active_id)
+            has_saved = any(row.status in {"completed", "incomplete"} for row in rows + pinned)
+            if not has_saved and (search or next_page):
+                has_saved = history.has_closed_sessions(excluding=active_id)
+            return rows, pinned, next_page, has_saved
+
+        def ready(result):
+            try:
+                if revision != self._sidebar_revision:
+                    return
+                if result is None:
+                    self.statusBar().showMessage("Could not load conversations. Try Refresh.")
+                    return
+                rows, pinned, self._sidebar_before, has_saved = result
+                if older:
+                    sessions = {row.id: row for row in self._sidebar_rows}
+                    sessions.update((row.id, row) for row in rows)
+                    self._sidebar_rows = sorted(
+                        sessions.values(), key=lambda row: (row.started_at, row.id), reverse=True
+                    )
+                    has_saved = has_saved or self._sidebar_has_saved_sessions
+                else:
+                    self._sidebar_rows = rows + pinned
+                self._sidebar_has_saved_sessions = has_saved
+                current = self.conversation_sidebar.selected_key()
+                preferred = current if selection_at_request != self._viewing_history_session_id else selected
+                self._render_sidebar_rows(preferred)
+                if sidebar_position is not None:
+                    self.conversation_sidebar.list_widget.verticalScrollBar().setValue(sidebar_position)
+                self._sync_sidebar_selection(reload_selected and current == preferred)
+            finally:
+                self._sidebar_pending = False
+
+        self._history_reader.request("sidebar", query, ready)
+
+    def _render_sidebar_rows(self, selected: str | int | None) -> None:
+        active_id = self._session.history_session_id
         self.conversation_sidebar.set_sessions(
-            sessions,
-            show_live=self._session.history_session_id is not None,
-            live_status=(
-                "Paused"
-                if self.runtime_state
-                in {RuntimeState.PAUSING, RuntimeState.PAUSED}
-                else "Listening now"
-            ),
-            selected_key=selected_key,
-            has_saved_sessions=has_saved_sessions,
+            [row for row in self._sidebar_rows if row.id != active_id],
+            show_live=active_id is not None,
+            live_status=("Paused" if self.runtime_state in
+                         {RuntimeState.PAUSING, RuntimeState.PAUSED} else "Listening now"),
+            selected_key=selected,
+            has_saved_sessions=self._sidebar_has_saved_sessions,
         )
-        if self._viewing_history_session_id is None:
-            current_key = self.conversation_sidebar.selected_key()
-            if current_key == LIVE_ITEM_KEY:
-                self._show_live_conversation()
-            elif isinstance(current_key, int):
-                self._show_saved_conversation(current_key)
+
+    def _load_older_sidebar(self, position: int) -> None:
+        bar = self.conversation_sidebar.list_widget.verticalScrollBar()
+        if self._sidebar_before is not None and not self._sidebar_pending and position == bar.maximum():
+            self._request_sidebar_page(
+                self.conversation_sidebar.selected_key(), older=True, sidebar_position=position,
+            )
+
+    def _sync_sidebar_selection(self, reload_selected: bool) -> None:
+        selected = self.conversation_sidebar.selected_key()
+        if selected == LIVE_ITEM_KEY and self._showing_live_conversation:
+            if reload_selected:
+                self._show_live_conversation(scroll_position=self.caption_chat.verticalScrollBar().value())
+        elif isinstance(selected, int) and selected == self._viewing_history_session_id:
+            self._set_saved_conversation_title(selected)
+            if reload_selected:
+                self._load_history_messages(selected, scroll_position=self.caption_chat.verticalScrollBar().value())
+        else:
+            self._show_selected_conversation()
 
     def _show_live_conversation(self, *, scroll_position: int | None = None) -> None:
         session_id = self._session.history_session_id
@@ -802,70 +901,129 @@ class MainWindow(QMainWindow):
         )
         self._load_history_messages(session_id, scroll_position=scroll_position)
 
+    def _set_saved_conversation_title(self, session_id: int) -> None:
+        for session in self._sidebar_rows:
+            if session.id == session_id:
+                self.chat_group.setTitle(f"{session.title} · {session.status.capitalize()}")
+                return
+
     def _show_saved_conversation(
         self, session_id: int, *, scroll_position: int | None = None
     ) -> None:
-        session = self._history.get_session(session_id)
-        if session is None:
-            return
         self._showing_live_conversation = False
         self._viewing_history_session_id = session_id
-        status = session.status.capitalize()
-        self.chat_group.setTitle(f"{session.title} · {status}")
+        self._set_saved_conversation_title(session_id)
         self._load_history_messages(session_id, scroll_position=scroll_position)
+
+    def _invalidate_history_pages(self, session_id: int | None) -> None:
+        if session_id == self._viewing_history_session_id:
+            self._view_revision += 1
+        for key in tuple(self._timeline_cache):
+            if key[0] == session_id:
+                del self._timeline_cache[key]
 
     def _load_history_messages(
         self, session_id: int, *, scroll_position: int | None = None
     ) -> None:
-        self.caption_chat.begin_reload()
-        timeline: list[
-            tuple[float, int, int, HistoryMessage | HistoryEvent | CaptionAdded]
-        ] = []
-        unsaved = {
-            caption.save_key: caption for caption in self._session.unsaved_captions(session_id)
-        }
-        for message in self._history.get_messages(session_id):
-            unsaved.pop(message.live_chunk_key, None)
-            timeline.append(
-                (
-                    self._history_sort_time(message.capture_started_at or message.created_at),
-                    1,
-                    message.id,
-                    message,
-                )
-            )
-        for event in self._history.get_events(session_id):
-            if event.event_type not in {"pause", "resume", "audio_gap"}:
-                continue
-            timeline.append(
-                (
-                    self._history_sort_time(event.occurred_at),
-                    0 if event.event_type == "resume" else 2,
-                    event.id,
-                    event,
-                )
-            )
-        for index, caption in enumerate(unsaved.values()):
-            timeline.append((
-                self._history_sort_time(caption.capture_started_at or caption.created_at),
-                1, index, caption,
-            ))
-        timeline.sort(key=lambda item: item[:3])
-        for occurred_at, priority, _item_id, item in timeline:
-            if isinstance(item, HistoryEvent):
-                self.caption_chat.add_event(
-                    self._history_event_label(item),
-                    self._history_message_time(item.occurred_at),
-                    timeline_key=(occurred_at, priority),
-                )
-            elif isinstance(item, HistoryMessage):
-                self._append_history_message(item)
+        replacing = self._timeline_session_id != session_id
+        if replacing:
+            self.caption_chat.clear_messages()
+            self._older_timeline = None
+            self._timeline_session_id = session_id
+        else:
+            bounds = self.caption_chat.message_id_bounds()
+            if bounds is not None:
+                self._refresh_live_captions_from_history(CaptionHistoryRefresh(
+                    session_id, changes=ChangedMessageIds(*bounds, exact=None)
+                ))
             else:
-                self._present_caption(item, history_reload=True)
-        self.caption_chat.finish_reload(scroll_position)
-        self._render_saved_translation_button()
+                self._invalidate_history_pages(session_id)
+        self._read_timeline_page(
+            session_id, before=None, scroll_position=scroll_position, replacing=replacing,
+        )
 
-    def _append_history_message(self, message: HistoryMessage) -> None:
+    def _read_timeline_page(
+        self, session_id: int, *, before: TimelineKey | None,
+        replacing: bool = False, scroll_position: int | None = None,
+    ) -> None:
+        key = (session_id, before)
+        revision = self._view_revision
+        self._timeline_pending = True
+        limit = HISTORY_PAGE_SIZE
+        self._history_reader.cancel("timeline")
+
+        def ready(page: TimelinePage | None) -> None:
+            if session_id != self._viewing_history_session_id:
+                self._timeline_pending = False
+                return
+            if page is None:
+                self._timeline_pending = False
+                self.statusBar().showMessage("Could not load captions. Try Refresh.")
+                return
+            fresh = revision == self._view_revision
+            if fresh:
+                self._timeline_cache[key] = page
+                self._timeline_cache.move_to_end(key)
+                if len(self._timeline_cache) > HISTORY_PAGE_CACHE_SIZE:
+                    self._timeline_cache.popitem(last=False)
+            bar = self.caption_chat.verticalScrollBar()
+            preserve = before is not None or scroll_position is not None or not self.caption_chat.is_at_bottom()
+            anchor = self.caption_chat.reading_anchor() if preserve and not replacing else None
+            self.caption_chat.begin_insert()
+            unsaved = {
+                caption.save_key: caption for caption in self._session.unsaved_captions(session_id)
+            }
+            fetched = set()
+            self.caption_chat.discard_saved_drafts(set(unsaved))
+            for (timestamp, priority, entry_id), entry in page.entries:
+                if isinstance(entry, HistoryEvent):
+                    self.caption_chat.add_event(
+                        self._history_event_label(entry), self._history_message_time(timestamp),
+                        timeline_key=(self._history_sort_time(timestamp), priority), event_id=entry_id,
+                    )
+                else:
+                    fetched.add(entry.id)
+                    unsaved.pop(entry.live_chunk_key, None)
+                    if fresh or not self.caption_chat.has_message(entry.id):
+                        self._append_history_message(entry)
+                    if not fresh:
+                        self._mark_caption_dirty(session_id, entry.id)
+            pending = self._caption_refreshes.get(session_id)
+            if fresh and pending is not None:
+                pending.changes.discard_exact(fetched)
+                pending.added.discard_exact(fetched)
+                if pending.changes.exact is None:
+                    self._checked_caption_ids.setdefault(session_id, set()).update(fetched)
+            for caption in unsaved.values():
+                self._present_caption(caption, history_reload=True)
+            if replacing or before is not None or self._older_timeline is None:
+                self._older_timeline = page.older
+            self.caption_chat.finish_reload(
+                None if replacing else (scroll_position if scroll_position is not None else bar.value()),
+                anchor=anchor,
+            )
+            self._timeline_pending = False
+            self._render_saved_translation_button()
+            self._schedule_visible_caption_refresh()
+
+        cached = self._timeline_cache.get(key)
+        if cached is not None:
+            ready(cached)
+        else:
+            self._history_reader.request(
+                "timeline", lambda history: history.get_timeline_page(session_id, before=before, limit=limit), ready,
+            )
+
+    def _chat_position_changed(self, position: int) -> None:
+        self._schedule_visible_caption_refresh()
+        if (
+            position == 0 and not self._timeline_pending
+            and self._older_timeline is not None and self._viewing_history_session_id is not None
+        ):
+            self.caption_chat.cancel_auto_scroll()
+            self._read_timeline_page(self._viewing_history_session_id, before=self._older_timeline)
+
+    def _append_history_message(self, message: HistoryMessage, *, refresh: bool = True) -> None:
         bubble = self.caption_chat.add_message(
             original_text=message.original_text,
             source_language=message.source_language,
@@ -879,6 +1037,8 @@ class MainWindow(QMainWindow):
             translation_state=message.translation_state,
             timeline_time=self._history_sort_time(message.capture_started_at or message.created_at),
         )
+        if not refresh:
+            return
         if (
             bubble.translated_text != message.translated_text
             or bubble.translation_state != message.translation_state
@@ -937,6 +1097,7 @@ class MainWindow(QMainWindow):
         self._session.finish_history_retry()
         session_id = self._viewing_history_session_id
         if saved:
+            self._timeline_cache.clear()
             position = self.caption_chat.verticalScrollBar().value()
             self._refresh_conversation_sidebar(self.conversation_sidebar.selected_key())
             if session_id is not None:
@@ -996,27 +1157,20 @@ class MainWindow(QMainWindow):
 
     def _search_conversations(self, search_text: str) -> None:
         self._history_search_text = search_text.strip()
-        selected_key = self.conversation_sidebar.selected_key()
-        self._refresh_conversation_sidebar(selected_key)
-        self._show_selected_conversation()
+        self._sidebar_revision += 1
+        self._sidebar_before = None
+        self._history_reader.cancel("sidebar")
+        self._history_search_timer.start()
+
+    def _run_conversation_search(self) -> None:
+        self._refresh_conversation_sidebar()
 
     def _refresh_conversations_by_user(self) -> None:
-        """Reload the selected conversation and sidebar on request."""
-        selected_key = self.conversation_sidebar.selected_key()
-        conversation_scrollbar = self.caption_chat.verticalScrollBar()
-        conversation_position = conversation_scrollbar.value()
-        sidebar_position = (
-            self.conversation_sidebar.list_widget.verticalScrollBar().value()
-        )
+        self._history_search_timer.stop()
         self._drain_queued_captions()
-        self._refresh_conversation_sidebar(selected_key)
-        self._show_selected_conversation(scroll_position=conversation_position)
-        QTimer.singleShot(
-            0,
-            self,
-            lambda: self.conversation_sidebar.list_widget.verticalScrollBar().setValue(
-                sidebar_position
-            ),
+        self._refresh_conversation_sidebar(
+            reload_selected=True,
+            sidebar_position=self.conversation_sidebar.list_widget.verticalScrollBar().value(),
         )
         logger.info("Conversation history refreshed manually")
 
@@ -1030,6 +1184,10 @@ class MainWindow(QMainWindow):
             self._showing_live_conversation = False
             self._viewing_history_session_id = None
             self.chat_group.setTitle("Conversation history")
+            self._history_reader.cancel("timeline")
+            self._timeline_pending = False
+            self._timeline_session_id = None
+            self._older_timeline = None
             self.caption_chat.clear_messages()
             self._render_saved_translation_button()
 
@@ -1077,6 +1235,7 @@ class MainWindow(QMainWindow):
         except (sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Delete failed", str(error))
             return
+        self._invalidate_history_pages(session_id)
         self._session.discard_pending_history({session_id})
         self._render_history_retry()
         if self._viewing_history_session_id == session_id:
@@ -1086,7 +1245,6 @@ class MainWindow(QMainWindow):
             LIVE_ITEM_KEY if self._session.history_session_id is not None else None
         )
         self._refresh_conversation_sidebar(preferred_key)
-        self._show_selected_conversation()
         logger.info("Conversation %d deleted", session_id)
         self.statusBar().showMessage("Conversation deleted")
 
@@ -1113,6 +1271,7 @@ class MainWindow(QMainWindow):
         except sqlite3.Error as error:
             QMessageBox.warning(self, "Delete failed", str(error))
             return
+        self._timeline_cache.clear()
         self._session.discard_pending_history(closed)
         self._render_history_retry()
         if (
@@ -1125,7 +1284,6 @@ class MainWindow(QMainWindow):
             LIVE_ITEM_KEY if self._session.history_session_id is not None else None
         )
         self._refresh_conversation_sidebar(preferred_key)
-        self._show_selected_conversation()
         logger.info("Deleted %d saved conversation(s)", deleted)
         self.statusBar().showMessage(f"Deleted {deleted} conversation(s)")
 
@@ -1494,6 +1652,7 @@ class MainWindow(QMainWindow):
                 if self._session.is_waiting_for_stop:
                     self._stop_poll_timer.start()
         elif isinstance(event, CaptionAdded):
+            self._invalidate_history_pages(self._session.history_session_id)
             self._present_caption(event)
         elif isinstance(event, CaptionHistoryRefresh):
             self._refresh_live_captions_from_history(event)
@@ -1505,6 +1664,7 @@ class MainWindow(QMainWindow):
                 event.message_id, event.text, event.state, event.warning
             )
         elif isinstance(event, CaptionSpeakerChanged):
+            self._invalidate_history_pages(event.session_id)
             if self._viewing_history_session_id == event.session_id:
                 self.caption_chat.update_speaker(
                     event.message_id, event.label, event.session_person_id
@@ -1530,7 +1690,14 @@ class MainWindow(QMainWindow):
         capture = event.capture
         self._showing_live_conversation = True
         self._viewing_history_session_id = self._session.history_session_id
+        self._overlay_session_id = self._viewing_history_session_id
+        if not event.resumed:
+            self._history_reader.cancel("timeline")
+            self._timeline_session_id = self._viewing_history_session_id
+            self._timeline_pending = False
+            self._older_timeline = None
         self.chat_group.setTitle("Live conversation")
+        self._render_sidebar_rows(LIVE_ITEM_KEY)
         self._refresh_conversation_sidebar(LIVE_ITEM_KEY)
         self._render_capture_controls()
         self.device_status.setText(f"Listening to {capture.device.name}. Audio is not saved.")
@@ -1727,6 +1894,10 @@ class MainWindow(QMainWindow):
                 session = self._history.get_session(event.session_id)
                 if session is not None:
                     self.chat_group.setTitle(f"{session.title} · {session.status.capitalize()}")
+                    if not self._history_search_text:
+                        self._sidebar_rows.insert(0, session)
+                        self._sidebar_has_saved_sessions = True
+                        self._render_sidebar_rows(event.session_id)
                 if self._live_has_audio_gaps:
                     self._load_history_messages(
                         event.session_id,
@@ -1818,11 +1989,7 @@ class MainWindow(QMainWindow):
         )
 
     def _drain_queued_captions(self) -> None:
-        if self._close_completed:
-            return
-        self._render_caption_history_page()
-        more = self._caption_history_to_render is not None or self._session.drain_captions()
-        if more:
+        if not self._close_completed and self._session.drain_captions():
             QTimer.singleShot(0, self, self._drain_queued_captions)
 
     def _show_caption(self, result: TranslationResult) -> None:
@@ -1830,65 +1997,154 @@ class MainWindow(QMainWindow):
         self._drain_queued_captions()
 
     def _refresh_live_captions_from_history(self, event: CaptionHistoryRefresh) -> None:
-        if (
-            self._viewing_history_session_id == event.session_id
-            and event.first_message_id is not None
-        ):
-            pending = self._caption_history_to_render
-            if pending is not None and pending.session_id == event.session_id:
-                assert pending.first_message_id is not None and pending.last_message_id is not None
-                assert event.last_message_id is not None
-                event.first_message_id = min(event.first_message_id, pending.first_message_id)
-                event.last_message_id = max(event.last_message_id, pending.last_message_id)
-            self._caption_history_to_render = event
-            QTimer.singleShot(0, self, self._drain_queued_captions)
-        if self._session.history_session_id != event.session_id:
-            return
-        if event.has_audio_gaps:
+        self._invalidate_history_pages(event.session_id)
+        pending = self._caption_refreshes.setdefault(event.session_id, CaptionHistoryRefresh(event.session_id))
+        pending.changes.merge(event.changes)
+        pending.added.merge(event.added)
+        self._checked_caption_ids.pop(event.session_id, None)
+        self._caption_updates_revision += 1
+        if event.has_audio_gaps and self._session.history_session_id == event.session_id:
             self._live_has_audio_gaps = True
             self.statusBar().showMessage("Audio gaps recorded in conversation history")
-        message = self._history.get_latest_message(event.session_id)
-        if message is not None:
-            caption_time = self._history_sort_time(message.capture_started_at or message.created_at)
-            if self._overlay_caption_time is not None and caption_time < self._overlay_caption_time:
-                return
-            self._overlay_caption_time = caption_time
-            self.caption_overlay.set_message(
-                original_text=message.original_text,
-                source_language=message.source_language,
-                translated_text=message.translated_text,
-                target_language=message.target_language,
-                speaker=message.speaker_label,
-                timestamp=self._history_message_time(message.capture_started_at or message.created_at),
-                warning=message.warning,
-                message_id=message.id,
-                translation_state=message.translation_state,
-            )
+        self._schedule_visible_caption_refresh()
 
-    def _render_caption_history_page(self) -> None:
-        pending = self._caption_history_to_render
+    def _mark_caption_dirty(self, session_id: int, message_id: int) -> None:
+        pending = self._caption_refreshes.setdefault(session_id, CaptionHistoryRefresh(session_id))
+        pending.changes.add(message_id)
+        self._checked_caption_ids.setdefault(session_id, set()).discard(message_id)
+        self._caption_updates_revision += 1
+
+    def _schedule_visible_caption_refresh(self, *_scroll_range) -> None:
+        if self._caption_refreshes and not self._caption_updates_pending:
+            self._caption_refresh_timer.start(0)
+
+    @staticmethod
+    def _message_spans(ids: set[int]) -> tuple[tuple[int, int], ...]:
+        spans = []
+        for message_id in sorted(ids):
+            if spans and message_id == spans[-1][1] + 1:
+                spans[-1] = (spans[-1][0], message_id)
+            else:
+                spans.append((message_id, message_id))
+        return tuple(spans)
+
+    def _read_changed_captions(self) -> None:
+        if self._caption_updates_pending or self._waiting_for_history_close:
+            return
+        selected = self._viewing_history_session_id
+        overlay_session = self._overlay_session_id
+        for session_id in tuple(self._caption_refreshes):
+            if session_id not in {selected, overlay_session}:
+                del self._caption_refreshes[session_id]
+                self._checked_caption_ids.pop(session_id, None)
+        if selected is not None and self._read_caption_changes(selected):
+            return
+        if overlay_session is not None and overlay_session != selected:
+            self._read_caption_changes(overlay_session)
+
+    def _read_caption_changes(self, session_id: int) -> bool:
+        pending = self._caption_refreshes.get(session_id)
         if pending is None:
-            return
-        if pending.session_id != self._viewing_history_session_id:
-            self._caption_history_to_render = None
-            return
-        first, last = pending.first_message_id, pending.last_message_id
-        assert first is not None and last is not None
-        try:
-            messages = self._history.get_message_range(
-                pending.session_id, first, last, limit=CAPTION_VIEW_BATCH
-            )
-        except sqlite3.Error:
-            logger.exception("Could not load committed captions")
-            self.statusBar().showMessage("Could not load saved captions. Refresh the conversation to retry.")
-            self._caption_history_to_render = None
-            return
-        for message in messages:
-            self._append_history_message(message)
-        if len(messages) == CAPTION_VIEW_BATCH and messages[-1].id < last:
-            pending.first_message_id = messages[-1].id + 1
-        else:
-            self._caption_history_to_render = None
+            return False
+        relevant = list(self.caption_chat.visible_message_ids()) if session_id == self._viewing_history_session_id else []
+        overlay_id = self.caption_overlay.message_id
+        if overlay_id is not None and session_id == self._overlay_session_id:
+            relevant.insert(0, overlay_id)
+        checked = self._checked_caption_ids.setdefault(session_id, set())
+        visible = {message_id for message_id in relevant if pending.changes.contains(message_id)
+                   and message_id not in checked}
+        visible = set(sorted(visible)[:CAPTION_VIEW_BATCH])
+        added = pending.added
+        # Visible edits come first. New originals also need a row even when off screen.
+        exact = set()
+        dense = None
+        if not visible:
+            if added.exact is not None:
+                exact = set(sorted(added.exact)[:CAPTION_VIEW_BATCH])
+            elif added.first is not None and added.last is not None:
+                dense = (added.first, added.last)
+        if not (visible or exact or dense):
+            if pending.changes.first is None and added.first is None:
+                del self._caption_refreshes[session_id]
+                self._checked_caption_ids.pop(session_id, None)
+            return False
+        spans = self._message_spans(visible | exact)
+        revision = self._caption_updates_revision
+        view_revision = self._view_revision
+        self._caption_updates_pending = True
+
+        def query(history):
+            if dense is not None:
+                return history.get_message_range(session_id, *dense, limit=CAPTION_VIEW_BATCH)
+            return history.get_messages_by_spans(session_id, spans)
+
+        def ready(messages: list[HistoryMessage] | None) -> None:
+            self._caption_updates_pending = False
+            if messages is None:
+                self.statusBar().showMessage("Could not load caption updates. Try Refresh.")
+                return
+            current = session_id == self._viewing_history_session_id
+            display_fresh = view_revision == self._view_revision
+            unchanged = revision == self._caption_updates_revision
+            anchor = None
+            if current and not self.caption_chat.is_at_bottom():
+                anchor = self.caption_chat.reading_anchor()
+            if anchor is not None:
+                self.caption_chat.begin_insert()
+            for message in messages:
+                existing = current and self.caption_chat.has_message(message.id)
+                is_new = added.contains(message.id)
+                if current and (
+                    (existing and display_fresh) or
+                    (is_new and self._in_loaded_timeline(message))
+                ):
+                    self._append_history_message(message, refresh=display_fresh)
+                if session_id == self._overlay_session_id and display_fresh:
+                    self._show_history_message_on_overlay(message)
+            if anchor is not None:
+                self.caption_chat.finish_reload(anchor=anchor)
+            if unchanged and (display_fresh or not current):
+                processed = visible | exact | {message.id for message in messages}
+                if pending.changes.exact is not None:
+                    pending.changes.discard_exact(processed)
+                else:
+                    if len(checked) > HISTORY_PAGE_SIZE * 8:
+                        checked.intersection_update(relevant)
+                    checked.update(processed)
+                if added.exact is not None:
+                    added.discard_exact(processed)
+                elif dense is not None:
+                    if len(messages) < CAPTION_VIEW_BATCH or messages[-1].id >= dense[1]:
+                        pending.added = ChangedMessageIds()
+                    else:
+                        added.first = messages[-1].id + 1
+            self._schedule_visible_caption_refresh()
+
+        self._history_reader.request("caption updates", query, ready)
+        return True
+
+    def _in_loaded_timeline(self, message: HistoryMessage) -> bool:
+        return (
+            self._older_timeline is None
+            or (message.capture_started_at or message.created_at, 1, message.id) >= self._older_timeline
+        )
+
+    def _show_history_message_on_overlay(self, message: HistoryMessage) -> None:
+        caption_time = self._history_sort_time(message.capture_started_at or message.created_at)
+        if self._overlay_caption_time is not None:
+            if caption_time < self._overlay_caption_time:
+                return
+            current_id = self.caption_overlay.message_id
+            if caption_time == self._overlay_caption_time and current_id is not None and message.id < current_id:
+                return
+        self._overlay_caption_time = caption_time
+        self.caption_overlay.set_message(
+            original_text=message.original_text, source_language=message.source_language,
+            translated_text=message.translated_text, target_language=message.target_language,
+            speaker=message.speaker_label,
+            timestamp=self._history_message_time(message.capture_started_at or message.created_at),
+            warning=message.warning, message_id=message.id, translation_state=message.translation_state,
+        )
 
     def _present_caption(self, event: CaptionAdded, *, history_reload: bool = False) -> None:
         caption_time = self._history_sort_time(event.capture_started_at or event.created_at)
@@ -1903,7 +2159,11 @@ class MainWindow(QMainWindow):
             message_id=event.message_id,
             translation_state=event.translation_state,
         )
-        if self._showing_live_conversation or history_reload:
+        loaded = (
+            self._older_timeline is None or event.message_id is None
+            or (event.capture_started_at or event.created_at, 1, event.message_id) >= self._older_timeline
+        )
+        if (self._showing_live_conversation and loaded) or history_reload:
             self.caption_chat.add_message(
                 **message, session_person_id=event.session_person_id, save_key=event.save_key,
                 timeline_time=caption_time,
@@ -1925,6 +2185,7 @@ class MainWindow(QMainWindow):
     def _update_visible_translation(
         self, session_id: int, message_id: int, text: str | None, state: str, warning: bool
     ) -> None:
+        self._invalidate_history_pages(session_id)
         if self._viewing_history_session_id == session_id:
             self.caption_chat.update_translation(message_id, text, state, warning)
 
@@ -1946,6 +2207,7 @@ class MainWindow(QMainWindow):
         except (sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Remember speaker failed", str(error))
             return
+        self._timeline_cache.clear()
         if self._viewing_history_session_id == session_person.session_id:
             self._load_history_messages(session_person.session_id)
         self._refresh_conversation_sidebar(
@@ -1967,6 +2229,7 @@ class MainWindow(QMainWindow):
         self._drain_queued_captions()
         dialog = RememberedPeopleDialog(self._history, self)
         dialog.exec()
+        self._timeline_cache.clear()
         capture = self._session.capture
         speaker_worker = getattr(capture.pipeline, "speaker_worker", None) if capture else None
         if speaker_worker is not None:
@@ -2450,18 +2713,21 @@ class MainWindow(QMainWindow):
                     self._render_capture_controls()
             elif clicked is discard:
                 self._discard_history_on_close = True
-                try:
-                    self.close()
-                finally:
-                    self._discard_history_on_close = False
+                self.close()
 
         self._unsaved_close_dialog = dialog
         dialog.finished.connect(finish)
         dialog.open()
 
+    def _finish_close_after_history(self) -> None:
+        if self._waiting_for_history_close:
+            self._waiting_for_history_close = False
+            self.setEnabled(True)
+            self.close()
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Release audio asynchronously before allowing the window to close."""
-        if self._close_completed:
+        if getattr(self, "_close_completed", True):
             super().closeEvent(event)
             return
         if self._session.history_retry is not None:
@@ -2484,11 +2750,21 @@ class MainWindow(QMainWindow):
             self._confirm_unsaved_history_close(pending)
             return
         self._save_interface_settings()
+        if not self._history_reader.stop():
+            self._waiting_for_history_close = True
+            self.setEnabled(False)
+            self.statusBar().showMessage("Waiting for history to finish loading…")
+            event.ignore()
+            return
+        self._history_search_timer.stop()
+        self._caption_refresh_timer.stop()
         if self._owns_history:
             try:
                 self._history.close()
             except sqlite3.Error:
                 logger.exception("Could not close the caption history database")
+                self._history_reader.resume()
+                self._discard_history_on_close = False
                 self.statusBar().showMessage("Could not close caption history. Try Close again.")
                 event.ignore()
                 return

@@ -53,6 +53,32 @@ def test_session_and_messages_are_saved_and_listed() -> None:
     assert messages[0].speaker_label == "Computer audio"
 
 
+def test_timeline_cursor_preserves_ties_and_capture_order_across_pages(tmp_path):
+    database = HistoryDatabase(tmp_path / "timeline.sqlite3")
+    try:
+        session_id = create_session(database)
+        database.pause_session(session_id, occurred_at="2026-12-01T10:00:02+00:00")
+        database.resume_session(session_id, occurred_at="2026-12-01T10:00:03+00:00")
+        for offset in (3, 0, 3, 1):
+            database.add_message(
+                session_id=session_id, speaker_label="Microphone", start_offset_seconds=offset,
+                end_offset_seconds=offset + 1, source_language="en", language_confidence=0.9,
+                original_text=str(offset), target_language=None, translated_text=None,
+                capture_started_at=f"2026-12-01T10:00:0{offset}+00:00",
+            )
+        with database.reader() as reader:
+            assert reader is not database
+            latest = reader.get_timeline_page(session_id, limit=2)
+            previous = reader.get_timeline_page(session_id, before=latest.older, limit=2)
+            earliest = reader.get_timeline_page(session_id, before=previous.older, limit=2)
+        ordered = [getattr(row, "event_type", None) or row.original_text
+                   for _, row in earliest.entries + previous.entries + latest.entries]
+        assert ordered == ["0", "1", "pause", "resume", "3", "3"]
+        assert earliest.older is None
+    finally:
+        database.close()
+
+
 @pytest.mark.parametrize("speaker_arrives_late", [False, True])
 def test_caption_and_speaker_save_roll_back_together_and_replay_once(speaker_arrives_late):
     database = HistoryDatabase(":memory:")

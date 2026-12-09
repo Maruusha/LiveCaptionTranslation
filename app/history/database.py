@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
@@ -22,6 +24,11 @@ _SESSION_SUMMARY_SELECT = """
            (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) AS message_count
     FROM sessions
 """
+
+_MESSAGE_TIME = "COALESCE(capture_started_at, created_at)"
+_EVENT_PRIORITY = "CASE WHEN event_type = 'resume' THEN 0 ELSE 2 END"
+_TIMELINE_EVENTS = "event_type IN ('pause', 'resume', 'audio_gap')"
+TimelineKey = tuple[str, int, int]
 
 
 def local_timestamp() -> str:
@@ -80,6 +87,12 @@ class HistoryEvent:
     ended_at: str | None = None
     start_offset_seconds: float | None = None
     end_offset_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TimelinePage:
+    entries: tuple[tuple[TimelineKey, HistoryMessage | HistoryEvent], ...]
+    older: TimelineKey | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +173,13 @@ class HistoryDatabase:
             self._connection.row_factory = sqlite3.Row
             self._connection.execute("PRAGMA foreign_keys = ON")
             self._initialize_schema()
+            self._connection.executescript(f"""
+                CREATE INDEX IF NOT EXISTS messages_timeline_index
+                ON messages(session_id, {_MESSAGE_TIME}, id);
+                CREATE INDEX IF NOT EXISTS session_events_timeline_index
+                ON session_events(session_id, occurred_at, {_EVENT_PRIORITY}, id)
+                WHERE {_TIMELINE_EVENTS};
+            """)
             if self.path != ":memory:":
                 self._connection.execute("PRAGMA journal_mode = WAL")
                 self._connection.execute("PRAGMA synchronous = NORMAL")
@@ -171,6 +191,24 @@ class HistoryDatabase:
     def close(self) -> None:
         with self._lock:
             self._connection.close()
+
+    @contextmanager
+    def reader(self) -> Iterator[HistoryDatabase]:
+        """A separate SQLite reader lets on-disk searches overlap live writes."""
+        if self.path in {"", ":memory:"}:
+            yield self
+            return
+        read_only = object.__new__(HistoryDatabase)
+        read_only.path = self.path
+        read_only._lock = RLock()
+        read_only._connection = sqlite3.connect(
+            Path(self.path).resolve().as_uri() + "?mode=ro", uri=True
+        )
+        read_only._connection.row_factory = sqlite3.Row
+        try:
+            yield read_only
+        finally:
+            read_only.close()
 
     def _initialize_schema(self) -> None:
         objects = self._connection.execute(
@@ -680,10 +718,13 @@ class HistoryDatabase:
             ).fetchone()
         return self._message_from_row(row) if row is not None else None
 
-    def list_sessions(self, search_text: str = "") -> list[HistorySession]:
+    def list_sessions(
+        self, search_text: str = "", *, before: tuple[str, int] | None = None,
+        limit: int = -1, only_id: int | None = None, excluding: int | None = None,
+    ) -> list[HistorySession]:
         search_text = search_text.strip()
         where_clause = ""
-        parameters: tuple[str, ...] = ()
+        parameters: tuple[str | int, ...] = ()
         if search_text:
             escaped_like = (
                 search_text.replace("\\", "\\\\")
@@ -723,10 +764,21 @@ class HistoryDatabase:
                 """
                 like_value = f"%{escaped_like}%"
                 parameters = (like_value, like_value, like_value)
+        filters = [f"({where_clause.strip().removeprefix('WHERE').strip()})"] if where_clause else []
+        if before is not None:
+            filters.append("(started_at, id) < (?, ?)")
+            parameters += before
+        if only_id is not None:
+            filters.append("id = ?")
+            parameters += (only_id,)
+        if excluding is not None:
+            filters.append("id <> ?")
+            parameters += (excluding,)
+        where_clause = "WHERE " + " AND ".join(filters) if filters else ""
         with self._lock:
             rows = self._connection.execute(
-                f"{_SESSION_SUMMARY_SELECT} {where_clause} ORDER BY started_at DESC, id DESC",
-                parameters,
+                f"{_SESSION_SUMMARY_SELECT} {where_clause} ORDER BY started_at DESC, id DESC LIMIT ?",
+                (*parameters, limit),
             ).fetchall()
         return [self._session_from_row(row) for row in rows]
 
@@ -796,6 +848,58 @@ class HistoryDatabase:
                 ORDER BY id
                 """,
                 (session_id,),
+            ).fetchall()
+        return [self._message_from_row(row) for row in rows]
+
+    def get_timeline_page(
+        self, session_id: int, *, before: TimelineKey | None = None, limit: int = 64
+    ) -> TimelinePage:
+        if limit < 1:
+            raise ValueError("Timeline page size must be positive.")
+        entries = []
+        with self._lock:
+            for table, timestamp, priority, event_filter, decode in (
+                ("messages", _MESSAGE_TIME, "1", "", self._message_from_row),
+                ("session_events", "occurred_at", _EVENT_PRIORITY,
+                 f"AND {_TIMELINE_EVENTS}", self._event_from_row),
+            ):
+                order = f"{timestamp} DESC, id DESC"
+                if event_filter:
+                    order = f"{timestamp} DESC, {priority} DESC, id DESC"
+                bound = ""
+                parameters: tuple = (session_id,)
+                if before is not None:
+                    bound = f"AND {timestamp} <= ? AND ({timestamp}, {priority}, id) < (?, ?, ?)"
+                    parameters += (before[0], *before)
+                rows = self._connection.execute(
+                    f"""SELECT *, {timestamp} AS timeline_time, {priority} AS timeline_priority
+                        FROM {table} WHERE session_id = ? {event_filter} {bound}
+                        ORDER BY {order} LIMIT ?""",
+                    (*parameters, limit + 1),
+                ).fetchall()
+                entries.extend(
+                    ((row["timeline_time"], row["timeline_priority"], row["id"]), decode(row))
+                    for row in rows
+                )
+        entries.sort(key=lambda entry: entry[0], reverse=True)
+        older = entries[limit - 1][0] if len(entries) > limit else None
+        return TimelinePage(tuple(reversed(entries[:limit])), older)
+
+    def get_messages_by_spans(
+        self, session_id: int, spans: tuple[tuple[int, int], ...]
+    ) -> list[HistoryMessage]:
+        if not spans:
+            return []
+        ranges = ", ".join("(?, ?)" for _ in spans)
+        parameters = tuple(endpoint for span in spans for endpoint in span)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""WITH changed(first_id, last_id) AS (VALUES {ranges})
+                    SELECT messages.* FROM changed CROSS JOIN messages
+                    WHERE messages.session_id = ?
+                      AND messages.id BETWEEN changed.first_id AND changed.last_id
+                    ORDER BY messages.id""",
+                (*parameters, session_id),
             ).fetchall()
         return [self._message_from_row(row) for row in rows]
 
@@ -1461,8 +1565,11 @@ class HistoryDatabase:
                 """,
                 (session_id,),
             ).fetchall()
-        return [
-            HistoryEvent(
+        return [self._event_from_row(row) for row in rows]
+
+    @staticmethod
+    def _event_from_row(row: sqlite3.Row) -> HistoryEvent:
+        return HistoryEvent(
                 id=int(row["id"]),
                 session_id=int(row["session_id"]),
                 event_type=str(row["event_type"]),
@@ -1470,9 +1577,7 @@ class HistoryDatabase:
                 ended_at=row["ended_at"],
                 start_offset_seconds=row["start_offset_seconds"],
                 end_offset_seconds=row["end_offset_seconds"],
-            )
-            for row in rows
-        ]
+        )
 
     def integrity_check(self) -> tuple[str, ...]:
         """Run SQLite's lightweight consistency check without changing data."""

@@ -7,7 +7,7 @@
 | 1 | Carry the originating session through worker callbacks (Q3). | Delay a speaker result across Stop/Start and confirm it cannot change the new conversation. |
 | 2 | Measure sound-end to visible original (O1) during real playback and overload. | Record median and p95 delay with the 60-second catch-up policy, plus deferred audio and skipped seconds. |
 | 3 | Let independent history retries finish (D13). | One invalid record leaves only that record and its dependent updates pending. |
-| 4 | Page large timelines (D6, U1) and refresh sparse caption updates efficiently (U9). | Search and scroll through 10,000 captions while updates arrive. Record rows read, p95 UI delay and whether the same message stays in view. |
+| 4 | Limit the widgets kept for very long chats (U1). | Scroll through 10,000 captions and record widget count, peak memory and p95 UI delay. Check that the same caption stays in view while pages load. |
 
 Run real microphone and computer-audio checks alongside each relevant change. The Windows computer-audio Start crash remains open. Use one Whisper worker on this PC. [Product stages](PLAN.md) · [Measurements and baselines](TODO_improvement-metrics.md)
 
@@ -400,16 +400,15 @@ Sources: database repository, history/display integration. SQLite remains a good
 
 ### D5. Move slow history work off the GUI thread — P1 / M
 
-- **Partly implemented through Q1.** Live caption callbacks and the saved-translation worker use a shared, locked SQLite connection. Search, full conversation loads and maintenance run on the GUI thread. Backup is a synchronous repository API.
+- **Partly implemented through Q1, D6 and U9.** Live caption callbacks and saved translation use a shared writer. Search, conversation pages and caption recovery use a background reader. Maintenance runs on the GUI thread. Backup is a synchronous repository API.
 - **Ways:** A) a dedicated database worker owning its connection; B) one writer and short-lived/read-only reader connections; C) asynchronous repository API with cancellable paged requests.
 - **Recommend:** A with C-shaped commands, then B if measured contention warrants it. Preserve save-before-success acknowledgements. A cancelled search must not overwrite a newer selection. Test a slow disk/large history while audio results arrive.
 
-### D6. Page queries and debounce search — P1 / M
+### D6. Page queries and debounce search — Implemented A and C
 
-- **Measurement.** With 300 synthetic conversations and 3,000 captions, finding one matching conversation took a median 1.00 ms for database and Python work, down from 3.49 ms. Opening and rendering the chat still need their own measurement. [Benchmark setup](TODO_improvement-metrics.md#filtered-history-search)
-- **Observed.** Opening a conversation loads its full timeline. Sidebar search loads summaries for matching sessions. If the results contain no closed conversation, a short existence query keeps Delete all available when other saved conversations exist. Each keystroke can still trigger a query and a full rebuild of the selected chat. Saved translation already fetches pending or failed messages in pages of 32 ordered by message ID.
-- **Ways:** A) short search debounce plus indexed keyset pagination; B) session summary fields maintained transactionally; C) incremental models with background queries and cached pages.
-- **Recommend:** A+C before denormalizing counts. Measure query plans using representative data, not only one session with 2,000 messages. Test many sessions, 10,000+ messages, punctuation, accents, non-Latin text and concurrent arrivals; keep all saved records accessible.
+- The sidebar waits 250 ms after typing stops, then reads up to 80 conversations in the background. Scrolling to the end loads the next page. Search checks all saved caption text, including captions whose pages have yet to load.
+- Opening a conversation reads the latest 64 captions and timeline events. Scrolling up loads older pages and keeps the same caption in view. The app caches up to 12 recent pages and invalidates affected pages when history changes. A delayed result cannot replace a newer selection.
+- SQLite uses indexes for the session and timeline cursors. The separate on-disk read connection lets browsing and live saves proceed independently. Transactional summary fields (B) remain an option if the sidebar needs further tuning. [Database queries](app/history/database.py) · [Background reader](app/ui/history_reader.py)
 
 ### D7. Store event time separately from processing time — P1 / M
 
@@ -458,19 +457,19 @@ Sources: all files under app/ui, especially chat view, sidebar, overlay and fini
 
 ### U1. Render only the message rows that are needed — P1 / L
 
-- **Observed:** each caption creates a frame, labels, layout and row widget. Every saved message is rebuilt when a conversation is loaded; display-mode changes visit all bubbles.
+- **Current.** D6 creates widgets as pages load. Each loaded caption keeps its frame, labels and layout until you switch conversations. Display-mode changes visit every loaded bubble.
 - **Ways:** A) page a limited widget window; B) `QListView` with a `QAbstractListModel` and painted delegates; C) Qt Quick/QML ListView with item reuse.
 - **Recommend:** B for the current Widgets app. Preserve selectable text, wrapping, context menus, keyboard access and variable row heights. Validate 10,000-message browsing, memory and p95 scrolling latency. [Qt model/view](https://doc.qt.io/qt-6/model-view-programming.html), [QML ListView](https://doc.qt.io/qt-6/qml-qtquick-listview.html)
 
 ### U2. Preserve the reader's position by message identity — P1 / M
 
-- **Current:** manual Refresh preserves pixel positions, and auto-follow occurs near the bottom. Renaming/remembering and other reloads do not consistently preserve the same reading anchor.
+- **Current.** Paging and live history refresh keep a visible row and its pixel offset while inserting or updating rows. Auto-follow works near the bottom. Preserving the same position after switching conversations or changing text size remains open.
 - **Ways:** A) preserve first visible message ID plus pixel offset; B) incremental row updates rather than full reloads; C) per-conversation scroll/unread state.
 - **Recommend:** A+B. Test refresh while new rows arrive, changing font/display mode, speaker renaming, switching conversations and loading older pages. Keep To bottom, and optionally show a new-message count instead of moving a user who is reading earlier text.
 
 ### U3. Bound work per GUI update — P1 / M
 
-- **Partly implemented through Q1.** The GUI applies live results in batches of 32 and can replay committed messages in pages if its display buffer fills. Stop drains the final notifications. Full history loads and ordinary widget layout still need separate performance work.
+- **Partly implemented through Q1, D6 and U9.** The GUI applies live results in batches of 32. The reader pages saved discussions and prioritizes visible changes during recovery. Stop drains the final notifications. Measure the layout cost when many pages are open and consider a per-update time budget.
 - **Ways:** A) batch by a small time/row budget then reschedule; B) persist results in a worker and notify the UI of changed IDs; C) coalesce redundant wake-up signals.
 - **Recommend:** A+C first, B with D5. Final Stop must still acknowledge all accepted results, not discard the tail because a batch limit was reached. Test a burst of hundreds of results while clicking Pause, Refresh and Close.
 
@@ -504,12 +503,12 @@ Sources: all files under app/ui, especially chat view, sidebar, overlay and fini
 - **Ways:** A) export saved original/translation as text/Markdown; B) versioned user edits and speaker reassignment; C) SRT/VTT export once capture timing/gaps are trustworthy.
 - **Recommend:** A before B/C when scheduled. Retain original machine text and an edit marker; decide whether editing original text triggers retranslation. Exports must not silently replace unsupported-language text or use model-completion timestamps as subtitle timing. Test round trips and deletion boundaries.
 
-### U9. Reload only the changed caption ranges — P2 / M
+### U9. Reload only the changed caption ranges — Implemented A, B and C
 
-When the display queue fills, the service remembers the smallest and largest changed message IDs. If two late updates are far apart, the UI can read every intervening caption in pages of 32. The page size limits work per call while the total number of reads can still grow with conversation length. Result delivery · History rendering
-
-- **Ways.** A) keep a bounded set of changed IDs and merge adjacent IDs into ranges. B) update visible rows first and mark other pages for reload when opened. Retain the current range fallback for dense bursts.
-- **Verify.** Overflow the display queue with updates clustered near the first and last captions of a 10,000-message chat. Compare rows read and UI delay, then verify every updated bubble, the overlay and the scroll position.
+- **A.** When the display queue fills, the service keeps up to 128 distinct changed message IDs. It groups adjacent IDs before querying SQLite.
+- **B.** The app refreshes visible captions and the overlay first. Off-screen rows refresh when they come into view. Pages read later use the saved data. Refresh preserves the reading position.
+- **C.** If changes exceed the ID limit, the app keeps the affected range. New captions can be recovered in batches of 32. Existing captions in the range refresh as they come into view.
+- A 10,000-caption test verifies that widely spaced changes do not cause the app to fetch the intervening captions. A separate test checks batch recovery and order when the display queue fills. Widget reuse for pages already browsed is tracked under U1. [Result delivery](app/core/session.py) · [History rendering](app/ui/main_window.py)
 
 ## 13. Configuration, installation and dependencies
 
@@ -770,7 +769,7 @@ R1–R4, R7 and R8 A+B are implemented and covered by automated tests. Slices 1 
 | 6\. Controller/adapters extraction | R5 B and R6 A implemented. C4/C5 remain. | Existing tests preserved | Capture lifecycle can be tested without a window and both audio sources share a caption pipeline |
 | 7\. Earlier useful text | M3, D2 and saved translation implemented. Continue with T2 and Q3. | Stable IDs/storage | Original appears independently and translation and speaker results update the same saved bubble |
 | 8\. Speaker quality | S1–S10, V6, X4 | Replay harness and model identity | Known/unknown, mixed/overlapping and cross-session tests meet agreed error thresholds |
-| 9\. History/UI scale | D5/D6, U1–U3/U5/U9 | Controller/storage boundaries | Large histories stay responsive and refresh keeps the reading anchor |
+| 9\. History/UI scale | D6 A+C and U9 implemented. Continue with D5 and U1–U3/U5 | Controller/storage boundaries | Large histories stay responsive and refresh keeps the reading anchor |
 | 10\. Polish and reproducibility | U4/U6/U7, C1–C3, X5/X6, H1–H4 | Earlier slices | Fresh local setup, CI, docs and display/accessibility checks pass |
 | 11\. Architecture experiments | Options 2–8, one at a time | Baseline/measurement contracts | Written keep/reject decision based on evidence; old path still usable |
 | 12\. Deferred product work | Export/editing, full redesign, packaging, future languages/scaling | Explicit user approval and stability gates | Dedicated acceptance criteria; no surprise scope expansion |

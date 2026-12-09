@@ -193,10 +193,45 @@ class CaptionSpeakerChanged:
 
 
 @dataclass(slots=True)
+class ChangedMessageIds:
+    first: int | None = None
+    last: int | None = None
+    exact: set[int] | None = field(default_factory=set)
+
+    def add(self, message_id: int) -> None:
+        self.first = message_id if self.first is None else min(self.first, message_id)
+        self.last = message_id if self.last is None else max(self.last, message_id)
+        if self.exact is not None:
+            self.exact.add(message_id)
+            if len(self.exact) > MAX_CAPTION_VIEW_EVENTS * 2:
+                self.exact = None
+
+    def merge(self, other: ChangedMessageIds) -> None:
+        if other.exact is not None:
+            for message_id in other.exact:
+                self.add(message_id)
+        elif other.first is not None and other.last is not None:
+            self.exact = None
+            self.add(other.first)
+            self.add(other.last)
+
+    def contains(self, message_id: int) -> bool:
+        if self.exact is not None:
+            return message_id in self.exact
+        return self.first is not None and self.last is not None and self.first <= message_id <= self.last
+
+    def discard_exact(self, ids: set[int]) -> None:
+        if self.exact is not None:
+            self.exact.difference_update(ids)
+            self.first = min(self.exact, default=None)
+            self.last = max(self.exact, default=None)
+
+
+@dataclass(slots=True)
 class CaptionHistoryRefresh:
     session_id: int
-    first_message_id: int | None = None
-    last_message_id: int | None = None
+    changes: ChangedMessageIds = field(default_factory=ChangedMessageIds)
+    added: ChangedMessageIds = field(default_factory=ChangedMessageIds)
     has_audio_gaps: bool = False
 
     def include(self, event: CaptionViewEvent) -> None:
@@ -205,8 +240,9 @@ class CaptionHistoryRefresh:
             return
         message_id = event.message_id
         if message_id is not None:
-            self.first_message_id = min(self.first_message_id or message_id, message_id)
-            self.last_message_id = max(self.last_message_id or message_id, message_id)
+            self.changes.add(message_id)
+            if isinstance(event, CaptionAdded):
+                self.added.add(message_id)
 
 
 CaptionViewEvent = CaptionAdded | CaptionTranslated | CaptionSpeakerChanged | HistoryEvent

@@ -87,6 +87,7 @@ Microphone OR selected computer output
 
 - Tables: sessions, session_events, messages, session_persons, session_voice_signatures, persons, person_voice_signatures. History stores caption and gap ranges in session seconds and UTC, and displays local time. Pause, Resume and dropped audio have separate events.
 - FTS5 searches caption/translation text alongside title search. Closed-session deletion cascades through session data. Approved signatures survive conversation deletion with null provenance; delete-all preserves active sessions.
+- History search waits briefly after typing. The sidebar and chat load pages in the background. Scroll up in a conversation for older captions and timeline events. When live updates build up, visible changes refresh first and newly saved captions are recovered in bounded batches.
 - Fresh databases start at schema v5 with foreign keys, indexes, and FTS5. Startup checks the version of existing history and opens compatible files. Maintenance checks, optimizes, and vacuums healthy databases.
 - Log to terminal and logs/application.log: four files total (current + three backups), 2 MiB each, about 8 MiB total. Native crash tracing follows the current log across rotation. Include lifecycle, device changes, manual refresh, drops, warnings, timings. Never log raw audio, caption text, signatures, or secrets.
 - Simple stats cover wall duration, average process CPU, memory/change/process peak, VAD timing, queues, captions, translations, speakers. CPU above 100% reflects multiple cores; peak memory belongs to the entire process.
