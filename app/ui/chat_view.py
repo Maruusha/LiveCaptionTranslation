@@ -194,13 +194,14 @@ class CaptionChatView(QScrollArea):
         self._layout = QVBoxLayout(self._content)
         self._layout.setContentsMargins(14, 14, 14, 14)
         self._layout.setSpacing(10)
-        self._layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self._placeholder = QLabel("Completed captions will appear here.")
         self._placeholder.setObjectName("captionChatPlaceholder")
         self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._placeholder.setStyleSheet("color: #667781; padding: 24px;")
         self._layout.addWidget(self._placeholder)
+        # Keep short chats at the top without constraining the wrapped height of long chats.
+        self._layout.addStretch()
         self.setWidget(self._content)
 
     @property
@@ -236,7 +237,7 @@ class CaptionChatView(QScrollArea):
             source_language=source_language,
             translated_text=translated_text,
             target_language=target_language,
-            timestamp=timestamp or datetime.now().strftime("%H:%M"),
+            timestamp=timestamp or datetime.now().strftime("%H:%M:%S"),
             warning=warning,
             session_person_id=session_person_id,
             translation_state=translation_state,
@@ -407,6 +408,10 @@ class CaptionChatView(QScrollArea):
             row = self._rows[index][1]
             return row, self.verticalScrollBar().value() - row.y()
         return None
+
+    def message_anchor(self, message_id: int):
+        bubble = self._bubbles_by_id.get(message_id)
+        return (bubble.parentWidget(), 0) if bubble is not None else None
 
     def discard_saved_drafts(self, pending_keys: set[str]) -> None:
         for key in tuple(self._bubbles_by_id):

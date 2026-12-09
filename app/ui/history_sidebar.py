@@ -17,10 +17,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.history.database import HistorySession
+from app.history.database import HistorySession, MessageMatch
 
 
 LIVE_ITEM_KEY = "live"
+MESSAGE_MATCH_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+def message_result_item(match: MessageMatch, *, show_title: bool) -> QListWidgetItem:
+    try:
+        timestamp = datetime.fromisoformat(match.timestamp).astimezone().strftime("%d %b %Y %H:%M:%S")
+    except ValueError:
+        timestamp = match.timestamp
+    snippet = " ".join(match.snippet.split())
+    preview = f"{snippet[:117]}…" if len(snippet) > 120 else snippet
+    heading = f"{match.title}  ·  {timestamp}" if show_title else timestamp
+    item = QListWidgetItem(f"{heading}\n{preview}")
+    item.setToolTip(snippet)
+    item.setData(MESSAGE_MATCH_ROLE, match)
+    return item
 
 
 class ConversationSidebar(QWidget):
@@ -29,11 +44,12 @@ class ConversationSidebar(QWidget):
     live_selected = Signal()
     session_selected = Signal(int)
     search_changed = Signal(str)
+    message_selected = Signal(object)
     rename_requested = Signal(int)
     delete_requested = Signal(int)
     delete_all_requested = Signal()
     maintenance_requested = Signal()
-    refresh_requested = Signal()
+    hide_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -48,19 +64,18 @@ class ConversationSidebar(QWidget):
         heading_font.setPointSize(14)
         heading_font.setBold(True)
         heading.setFont(heading_font)
-        self.refresh_button = QPushButton("Refresh")
-        self.refresh_button.setObjectName("refreshConversationsButton")
-        self.refresh_button.setToolTip("Reload saved conversations")
-        self.refresh_button.clicked.connect(self.refresh_requested.emit)
+        self.hide_button = QPushButton("Hide")
+        self.hide_button.setObjectName("hideConversationsButton")
+        self.hide_button.setAccessibleName("Hide conversations")
+        self.hide_button.setToolTip("Hide conversations")
+        self.hide_button.clicked.connect(self.hide_requested.emit)
         heading_layout = QHBoxLayout()
-        heading_layout.setContentsMargins(0, 0, 0, 0)
-        heading_layout.addWidget(heading)
-        heading_layout.addStretch()
-        heading_layout.addWidget(self.refresh_button)
+        heading_layout.addWidget(heading, stretch=1)
+        heading_layout.addWidget(self.hide_button)
 
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("conversationSearch")
-        self.search_edit.setPlaceholderText("Search conversations")
+        self.search_edit.setPlaceholderText("Search conversations and messages")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self.search_changed.emit)
 
@@ -89,6 +104,8 @@ class ConversationSidebar(QWidget):
             "}"
         )
         self.list_widget.currentItemChanged.connect(self._selection_changed)
+        self.list_widget.itemClicked.connect(self._open_message)
+        self.list_widget.itemActivated.connect(self._open_message)
         self.list_widget.setContextMenuPolicy(
             Qt.ContextMenuPolicy.CustomContextMenu
         )
@@ -144,6 +161,7 @@ class ConversationSidebar(QWidget):
         live_status: str = "Listening now",
         selected_key: str | int | None = None,
         has_saved_sessions: bool | None = None,
+        matches: list[MessageMatch] | None = None,
     ) -> None:
         self._loading = True
         self.list_widget.clear()
@@ -152,16 +170,13 @@ class ConversationSidebar(QWidget):
             live_item.setData(Qt.ItemDataRole.UserRole, LIVE_ITEM_KEY)
             self.list_widget.addItem(live_item)
 
+        if matches is not None and sessions:
+            self._add_heading("Conversations")
         previous_group = ""
         for session in sessions:
             group = self._date_group(session.started_at)
-            if group != previous_group:
-                group_item = QListWidgetItem(group)
-                group_item.setFlags(Qt.ItemFlag.NoItemFlags)
-                group_font = group_item.font()
-                group_font.setBold(True)
-                group_item.setFont(group_font)
-                self.list_widget.addItem(group_item)
+            if matches is None and group != previous_group:
+                self._add_heading(group)
                 previous_group = group
             status = session.status.capitalize()
             preview = " ".join(session.preview.split())
@@ -176,7 +191,14 @@ class ConversationSidebar(QWidget):
             item.setToolTip(session.title)
             self.list_widget.addItem(item)
 
-        self._select_key(selected_key)
+        if matches:
+            self._add_heading("Messages")
+            for match in matches:
+                self.list_widget.addItem(message_result_item(match, show_title=True))
+        elif matches is not None and not sessions and not show_live:
+            self._add_heading("No matches")
+
+        self._select_key(selected_key, fallback=matches is None)
         self._loading = False
         self.delete_all_button.setEnabled(
             bool(sessions)
@@ -192,18 +214,32 @@ class ConversationSidebar(QWidget):
     def select_session(self, session_id: int) -> None:
         self._select_key(session_id)
 
-    def _select_key(self, key: str | int | None) -> None:
+    def _add_heading(self, text: str) -> None:
+        item = QListWidgetItem(text)
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+        self.list_widget.addItem(item)
+
+    def _open_message(self, item: QListWidgetItem) -> None:
+        match = item.data(MESSAGE_MATCH_ROLE)
+        if isinstance(match, MessageMatch):
+            self.message_selected.emit(match)
+
+    def _select_key(self, key: str | int | None, *, fallback: bool = True) -> None:
         if key is not None:
             for row in range(self.list_widget.count()):
                 item = self.list_widget.item(row)
                 if item.data(Qt.ItemDataRole.UserRole) == key:
                     self.list_widget.setCurrentItem(item)
                     return
-        for row in range(self.list_widget.count()):
-            item = self.list_widget.item(row)
-            if item.data(Qt.ItemDataRole.UserRole) is not None:
-                self.list_widget.setCurrentItem(item)
-                return
+        if fallback:
+            for row in range(self.list_widget.count()):
+                item = self.list_widget.item(row)
+                if item.data(Qt.ItemDataRole.UserRole) is not None:
+                    self.list_widget.setCurrentItem(item)
+                    return
 
     def _selection_changed(
         self,

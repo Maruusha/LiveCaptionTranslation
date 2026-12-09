@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
+import logging
 from pathlib import Path
 from threading import Condition, Event, Thread
 from time import monotonic, perf_counter
@@ -26,6 +27,13 @@ CATCH_UP_AFTER_SECONDS = 60.0
 MAX_DEFERRED_SECONDS = 120
 MAX_DEFERRED_BYTES = 8 * 1024 * 1024
 MAX_DEFERRED_SEGMENTS = 32
+LANGUAGE_LOCK_CHUNKS = 5
+LANGUAGE_RECHECK_CHUNKS = 5
+LANGUAGE_RETRY_FAILURES = 3
+LANGUAGE_LOCK_MIN_PROBABILITY = 0.90
+WEAK_TRANSCRIPTION_LOG_PROB = -1.0
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +52,112 @@ class WhisperLikeModel(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class _Transcription:
+    text: str
+    language: str | None
+    language_probability: float | None = None
+    weak: bool = False
+    error: str | None = None
+
+    @property
+    def confident_language(self) -> str | None:
+        if self.text and not self.weak and (self.language_probability or 0) >= LANGUAGE_LOCK_MIN_PROBABILITY:
+            return self.language
+        return None
+
+
+def _transcribe(model: WhisperLikeModel, segment: SpeechSegment, language: str | None) -> _Transcription:
+    try:
+        parts, info = model.transcribe(
+            segment.samples,
+            task="transcribe",
+            language=language,
+            beam_size=1,
+            vad_filter=False,
+            condition_on_previous_text=False,
+            word_timestamps=False,
+        )
+        words = []
+        scores = []
+        for part in parts:
+            text = part.text.strip()
+            if text:
+                words.append(text)
+                score = getattr(part, "avg_logprob", None)
+                if score is not None:
+                    scores.append(score)
+        weak = sum(scores) < WEAK_TRANSCRIPTION_LOG_PROB * len(scores)
+        return _Transcription(
+            " ".join(words), language or getattr(info, "language", None),
+            getattr(info, "language_probability", None), weak,
+        )
+    except Exception as error:
+        return _Transcription("", language, error=str(error))
+
+
+class _AutomaticLanguage:
+    """Use a stable French or English language between detection checks."""
+
+    def __init__(self) -> None:
+        self.locked_language: str | None = None
+        self._candidate: str | None = None
+        self._streak = 0
+        self._chunks_since_check = 0
+        self._weak_streak = 0
+
+    def reset(self, reason: str) -> None:
+        if self.locked_language is not None:
+            logger.info("Automatic language released %s: %s", self.locked_language, reason)
+        self.locked_language = self._candidate = None
+        self._streak = self._chunks_since_check = self._weak_streak = 0
+
+    def _observe_detection(self, result: _Transcription) -> None:
+        if not result.text and result.error is None:
+            return  # Empty Whisper output can be silence.
+        language = result.confident_language
+        if language not in {"fr", "en"}:
+            self._candidate = None
+            self._streak = 0
+            return
+        self._streak = self._streak + 1 if language == self._candidate else 1
+        self._candidate = language
+        if self._streak == LANGUAGE_LOCK_CHUNKS:
+            self.locked_language = language
+            logger.info("Automatic language locked to %s after %d chunks", language, self._streak)
+
+    def transcribe(self, model: WhisperLikeModel, segment: SpeechSegment) -> _Transcription:
+        if self.locked_language is None:
+            result = _transcribe(model, segment, None)
+            self._observe_detection(result)
+            return result
+
+        self._chunks_since_check += 1
+        recheck = self._chunks_since_check == LANGUAGE_RECHECK_CHUNKS
+        if recheck:
+            self._chunks_since_check = 0
+            result = _transcribe(model, segment, None)
+            detected = result.confident_language
+            if detected is not None and detected != self.locked_language:
+                self.reset(f"language check detected {detected}")
+                self._observe_detection(result)
+                return result
+        else:
+            # Whisper reports 1.0 for a supplied language without detecting it.
+            result = replace(_transcribe(model, segment, self.locked_language), language_probability=None)
+
+        if result.weak or result.error is not None:
+            self._weak_streak += 1
+        elif result.text:
+            self._weak_streak = 0
+        if self._weak_streak == LANGUAGE_RETRY_FAILURES:
+            self.reset("three weak captions in a row")
+            if not recheck:
+                result = _transcribe(model, segment, None)
+            self._observe_detection(result)
+        return result
+
+
+@dataclass(frozen=True, slots=True)
 class RecognitionResult:
     """Final text or a visible failure for one completed speech chunk."""
 
@@ -59,6 +173,7 @@ class RecognitionResult:
     capture_origin: datetime | None = None
     unadmitted: bool = False
     chunk_count: int = 1
+    completed_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +361,7 @@ class RecognitionWorker:
             self._failed_segments += 1
             self._record_rejection(job.sequence, self._overload_result(segment))
 
-    def _next_job(self) -> tuple[int, SpeechSegment] | None:
+    def _next_job(self) -> tuple[int, SpeechSegment, bool] | None:
         with self._condition:
             self._condition.wait_for(
                 lambda: not self._delivering
@@ -256,14 +371,14 @@ class RecognitionWorker:
                 self._start_catch_up(monotonic())
                 job = self._live_jobs.popleft()
                 self._prefer_latest = False
-                return job.sequence, job.segment
+                return job.sequence, job.segment, False
             if self._deferred_jobs:
                 segment = self._deferred_jobs.popleft()
                 self._deferred_samples -= segment.samples.size
                 self._deferred_bytes -= segment.samples.nbytes
                 sequence = self._next_sequence
                 self._next_sequence += 1
-                return sequence, segment
+                return sequence, segment, True
             return None
 
     def _overload_result(self, segment: SpeechSegment) -> RecognitionResult:
@@ -367,61 +482,50 @@ class RecognitionWorker:
             return
 
         self._model_ready.set()
+        automatic = _AutomaticLanguage() if self._language is None else None
+        previous_sequence: int | None = None
         while True:
             job = self._next_job()
             if job is None:
                 break
-            sequence, segment = job
+            sequence, segment, deferred = job
 
             started = perf_counter()
             with self._condition:
                 self._active_started_at = started
             try:
-                parts, info = model.transcribe(
-                    segment.samples,
-                    task="transcribe",
-                    language=self._language,
-                    beam_size=1,
-                    vad_filter=False,
-                    condition_on_previous_text=False,
-                    word_timestamps=False,
-                )
-                text = " ".join(
-                    part.text.strip() for part in parts if part.text.strip()
-                ).strip()
+                if automatic is not None and not deferred:
+                    if previous_sequence is not None and sequence != previous_sequence + 1:
+                        automatic.reset("skipped or deferred audio")
+                    transcription = automatic.transcribe(model, segment)
+                else:
+                    transcription = _transcribe(model, segment, self._language)
+                previous_sequence = sequence
                 processing_seconds = perf_counter() - started
+                error = transcription.error
+                if error is not None:
+                    notify_worker(self._warning_callback, f"Speech recognition failed: {error}")
                 result = RecognitionResult(
                     start_sample=segment.start_sample,
                     end_sample=segment.end_sample,
-                    text=text,
-                    language=self._language or getattr(info, "language", None),
-                    language_probability=getattr(info, "language_probability", None),
+                    text=transcription.text if error is None else "[caption unavailable]",
+                    language=transcription.language,
+                    language_probability=transcription.language_probability,
                     processing_seconds=processing_seconds,
+                    error=error,
                     capture_origin=segment.capture_origin,
+                    completed_at=(
+                        datetime.now(timezone.utc).isoformat(timespec="microseconds")
+                        if transcription.text else None
+                    ),
                 )
-                with self._condition:
-                    self._completed_segments += 1
-                    self._processing_seconds += processing_seconds
-            except Exception as error:
-                processing_seconds = perf_counter() - started
-                notify_worker(self._warning_callback, f"Speech recognition failed: {error}")
-                result = RecognitionResult(
-                    start_sample=segment.start_sample,
-                    end_sample=segment.end_sample,
-                    text="[caption unavailable]",
-                    language=self._language,
-                    language_probability=None,
-                    processing_seconds=processing_seconds,
-                    error=str(error),
-                    capture_origin=segment.capture_origin,
-                )
-                with self._condition:
-                    self._failed_segments += 1
-                    self._processing_seconds += processing_seconds
             finally:
                 with self._condition:
                     self._active_started_at = None
             with self._condition:
+                self._completed_segments += int(error is None)
+                self._failed_segments += int(error is not None)
+                self._processing_seconds += processing_seconds
                 self._pending_results[sequence] = result
             self._deliver_ready_results()
 

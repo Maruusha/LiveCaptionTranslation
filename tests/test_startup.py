@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Thread
@@ -31,10 +32,10 @@ from app.core.state import RuntimeState, WorkerFailure, WorkerStage
 from app.history.database import HistoryDatabase
 from app.main import create_application
 from app.speech.recognition import RecognitionResult, RecognitionStats
-from app.speakers.identification import SpeakerIdentification
+from app.speakers.identification import SpeakerIdentification, SpeakerIdentificationStats
 from app.speech.vad import SpeechEvent, VoiceActivityStats
 from app.translation.translator import TranslationResult, TranslationStats
-from app.ui.history_sidebar import LIVE_ITEM_KEY
+from app.ui.history_sidebar import LIVE_ITEM_KEY, MESSAGE_MATCH_ROLE
 from app.ui.main_window import HISTORY_PAGE_SIZE, HistoryInUseError, MainWindow
 from app.ui.caption_overlay import OverlayAppearance
 from app.ui.overlay_settings import MemorySettings
@@ -209,8 +210,8 @@ def test_main_window_starts_ready() -> None:
     assert window.to_bottom_button.text() == "To bottom"
     assert window.overlay_toggle_button.text() == "Show overlay"
     assert window.overlay_settings_button.text() == "Overlay settings"
-    assert window.sidebar_toggle_button.text() == "Hide conversations"
-    assert window.sidebar_toggle_button.isChecked()
+    assert window.conversation_sidebar.hide_button.accessibleName() == "Hide conversations"
+    assert window.show_conversations_button.isHidden()
     assert not window.caption_overlay.isVisible()
     assert window.runtime_state is RuntimeState.IDLE
 
@@ -238,13 +239,91 @@ def test_main_window_starts_ready() -> None:
     window.overlay_toggle_button.click()
     assert not window.caption_overlay.isVisible()
 
-    window.sidebar_toggle_button.click()
+    window.conversation_sidebar.hide_button.click()
     assert window.conversation_sidebar.isHidden()
-    assert window.sidebar_toggle_button.text() == "Show conversations"
-    window.sidebar_toggle_button.click()
+    assert window.show_conversations_button.text() == "Show conversations"
+    assert window.show_conversations_button.isVisible()
+    assert window.chat_group.isAncestorOf(window.show_conversations_button)
+    window.show_conversations_button.click()
     assert not window.conversation_sidebar.isHidden()
-    assert window.sidebar_toggle_button.text() == "Hide conversations"
+    assert window.conversation_sidebar.hide_button.isVisible()
+    assert window.show_conversations_button.isHidden()
 
+    window.close()
+
+
+def test_compact_saved_conversation_does_not_overlap_capture_controls() -> None:
+    create_application(["live-caption-translation-test"])
+    with closing(HistoryDatabase(":memory:")) as history:
+        session_id = history.create_session(
+            title="Computer audio 09 Dec 19:24", audio_source="computer_audio",
+            language_mode="fr", preferred_source_language="fr", target_language="en",
+        )
+        history.finish_session(session_id, status="incomplete")
+        window = MainWindow(
+            device_provider=microphone_fixture,
+            output_device_provider=output_fixture,
+            history_database=history,
+        )
+        window.computer_audio_source_button.click()
+        window.resize(window.minimumSize())
+        window.show()
+        wait_until(lambda: window._viewing_history_session_id == session_id)
+        window.device_status.setText(
+            "Computer audio capture failed because the selected output device was disconnected. "
+            "Select an active output device and retry."
+        )
+        QApplication.processEvents()
+        QApplication.processEvents()
+
+        audio_panel = window.microphone_group
+        audio_bottom = audio_panel.mapTo(window, QPoint(0, audio_panel.height())).y()
+        performance_panel = window._performance_details.parentWidget()
+        performance_bottom = performance_panel.mapTo(window, QPoint(0, performance_panel.height())).y()
+        chat_top = window.conversation_splitter.mapTo(window, QPoint()).y()
+        start_button = window.start_stop_button
+        button_bottom = start_button.mapTo(audio_panel, QPoint(0, start_button.height() - 1)).y()
+        assert max(audio_bottom, performance_bottom) < chat_top
+        assert button_bottom <= audio_panel.contentsRect().bottom()
+
+        window_scroll = window.centralWidget()
+        scrollbar = window_scroll.verticalScrollBar()
+        assert scrollbar.maximum() > 0
+        scrollbar.setValue(scrollbar.maximum())
+        assert window_scroll.viewport().rect().contains(
+            window.caption_chat.mapTo(window_scroll.viewport(), window.caption_chat.rect().bottomLeft())
+        )
+        window.resize(1350, 1000)
+        wait_until(lambda: scrollbar.maximum() == 0)
+        window.close()
+        wait_until(lambda: window._close_completed)
+
+
+def test_performance_stats_fit_or_scroll_to_the_last_line() -> None:
+    create_application(["live-caption-translation-test"])
+    window = MainWindow(device_provider=microphone_fixture)
+    window.resize(window.minimumSize())
+    window.show()
+    window._show_performance_report(
+        PerformanceReport(577, 260.9, 112_000_000, 1_068_000_000, 1_639_000_000),
+        VoiceActivityStats(6.22, 17_859, 571.5, 24.11, 33, 32, 73, 1),
+        RecognitionStats(1, 1, 0.6, 71, 0, 511.5, deferred_segments=22, deferred_audio_seconds=90.2),
+        TranslationStats(0, 0, 0.0, 69, 0, 0, 17.03),
+        SpeakerIdentificationStats(2, 1, 0.5, 55, 14, 0, 1.0, 24.44),
+    )
+    details = window._performance_details
+    summary = window.performance_summary
+    scrollbar = details.verticalScrollBar()
+    wait_until(lambda: scrollbar.maximum() > 0)
+    assert summary.height() >= summary.heightForWidth(summary.width())
+    scrollbar.setValue(scrollbar.maximum())
+    assert details.viewport().rect().contains(
+        summary.mapTo(details.viewport(), summary.rect().bottomLeft())
+    )
+
+    window.resize(1350, 1000)
+    wait_until(lambda: scrollbar.maximum() == 0)
+    assert summary.height() >= summary.heightForWidth(summary.width())
     window.close()
 
 
@@ -292,7 +371,12 @@ def test_main_interface_choices_persist_between_windows() -> None:
     window.speech_sensitivity_slider.setValue(8)
     window.speaker_identification_checkbox.setChecked(True)
     window.speaker_match_slider.setValue(7)
-    window.sidebar_toggle_button.setChecked(False)
+    window.show()
+    QApplication.processEvents()
+    total_width = window.conversation_splitter.width()
+    window.conversation_splitter.setSizes([300, total_width - 300])
+    sidebar_width = window.conversation_splitter.sizes()[0]
+    window.conversation_sidebar.hide_button.click()
     window.close()
 
     restored = MainWindow(
@@ -311,7 +395,12 @@ def test_main_interface_choices_persist_between_windows() -> None:
     assert restored.speaker_match_slider.value() == 7
     assert restored.speaker_match_slider.isEnabled()
     assert restored.conversation_sidebar.isHidden()
-    assert restored.sidebar_toggle_button.text() == "Show conversations"
+    assert not restored.show_conversations_button.isHidden()
+    restored.show()
+    QApplication.processEvents()
+    restored.show_conversations_button.click()
+    assert abs(restored.conversation_splitter.sizes()[0] - sidebar_width) <= 2
+    assert restored.conversation_sidebar.hide_button.isVisible()
     restored.close()
 
 
@@ -449,6 +538,15 @@ def test_microphone_controls_start_update_and_stop() -> None:
     )
     assert "Completed speech chunks: 1" in window.speech_turn_status.text()
     assert "Last turn: 1.2s" in window.speech_turn_status.text()
+    monitors[0].recognition_stats = replace(
+        monitors[0].recognition_stats, queued_segments=3, active_segments=1, deferred_segments=2,
+    )
+    monitors[0].translation_stats = replace(
+        monitors[0].translation_stats, queued_captions=2, active_captions=1,
+    )
+    window._update_performance_stats()
+    assert window.caption_queue_status.text() == "Caption queue: 3 waiting  ·  1 processing"
+    assert window.translation_queue_status.text() == "Translation queue: 2 waiting  ·  1 processing"
 
     window.caption_received.emit(
         TranslationResult(
@@ -497,6 +595,8 @@ def test_microphone_controls_start_update_and_stop() -> None:
     assert "Audio chunks: 2" in window.performance_summary.text()
     assert "Recognition: 2 completed" in window.performance_summary.text()
     assert "Translation: 2 completed" in window.performance_summary.text()
+    assert window.caption_queue_status.text() == "Caption queue: 0 waiting  ·  0 processing"
+    assert window.translation_queue_status.text() == "Translation queue: 0 waiting  ·  0 processing"
 
     window.close()
 
@@ -1274,6 +1374,11 @@ def test_slow_stop_shows_caption_progress_without_blocking_the_window() -> None:
     assert dialog is not None
     assert "3 captions remaining" in dialog.detail.text()
     assert "about 9 seconds" in dialog.detail.text()
+    assert window.caption_queue_status.text() == "Caption queue: 2 waiting  ·  1 processing"
+    monitors[0].translation_stats = replace(
+        monitors[0].translation_stats, queued_captions=1, active_captions=1,
+    )
+    wait_until(lambda: window.translation_queue_status.text() == "Translation queue: 1 waiting  ·  1 processing")
 
     dialog.finish_now_button.click()
     assert monitors[0].cancelled
@@ -1455,7 +1560,7 @@ def test_history_search_rename_delete_and_delete_all_controls() -> None:
         preferred_source_language=None,
         target_language=None,
     )
-    history.add_message(
+    first_message = history.add_message(
         session_id=first_id,
         speaker_label="Microphone",
         start_offset_seconds=0.0,
@@ -1466,6 +1571,12 @@ def test_history_search_rename_delete_and_delete_all_controls() -> None:
         target_language="fr",
         translated_text="Aiguille unique",
     )
+    for offset in range(1, HISTORY_PAGE_SIZE + 6):
+        latest_message = history.add_message(
+            session_id=first_id, speaker_label="Microphone", start_offset_seconds=offset,
+            end_offset_seconds=offset + 1, source_language="en", language_confidence=0.9,
+            original_text=f"Later caption {offset}", target_language=None, translated_text=None,
+        )
     history.finish_session(first_id)
     second_id = history.create_session(
         title="Second conversation",
@@ -1474,34 +1585,70 @@ def test_history_search_rename_delete_and_delete_all_controls() -> None:
         preferred_source_language=None,
         target_language=None,
     )
+    history.add_message(
+        session_id=second_id, speaker_label="Speaker", start_offset_seconds=0,
+        end_offset_seconds=1, source_language="fr", language_confidence=0.9,
+        original_text="Aiguille de couture", target_language=None, translated_text=None,
+    )
     history.finish_session(second_id)
     window = MainWindow(
         device_provider=microphone_fixture,
         history_database=history,
     )
 
-    wait_until(lambda: not window._sidebar_pending)
+    window.show()
+    wait_until(lambda: not window._sidebar_pending and not window._timeline_pending)
+    sidebar = window.conversation_sidebar
     with patch.object(history, "list_sessions", wraps=history.list_sessions) as list_sessions:
         for text in ("mis", "missing", "missing result"):
-            window.conversation_sidebar.search_edit.setText(text)
-        wait_until(lambda: window.conversation_sidebar.selected_key() is None)
+            sidebar.search_edit.setText(text)
+        wait_until(lambda: sidebar.selected_key() is None)
         assert [call.args for call in list_sessions.call_args_list if "only_id" not in call.kwargs] == [
             ("missing result",)
         ]
-        assert window.conversation_sidebar.delete_all_button.isEnabled()
+        assert sidebar.delete_all_button.isEnabled()
+        assert window._viewing_history_session_id == second_id
         list_sessions.reset_mock()
-        window.conversation_sidebar.search_edit.setText("aiguille")
-        wait_until(lambda: window.conversation_sidebar.selected_key() == first_id and bool(window.caption_chat.messages))
-        assert [call.args for call in list_sessions.call_args_list] == [("aiguille",)]
-    visible_ids = {
-        window.conversation_sidebar.list_widget.item(row).data(
-            Qt.ItemDataRole.UserRole
-        )
-        for row in range(window.conversation_sidebar.list_widget.count())
-    }
-    assert first_id in visible_ids
-    assert second_id not in visible_ids
+        sidebar.search_edit.setText("aiguille")
+        wait_until(lambda: len(window._sidebar_matches) == 2)
+        assert [call.args for call in list_sessions.call_args_list if "only_id" not in call.kwargs] == [("aiguille",)]
+    matches = [sidebar.list_widget.item(i) for i in range(sidebar.list_widget.count())]
+    lesson_match = next(
+        item for item in matches
+        if item.data(MESSAGE_MATCH_ROLE) and item.data(MESSAGE_MATCH_ROLE).session_id == first_id
+    )
+    assert "Aiguille unique" in lesson_match.text()
+
+    window.search_chat_button.click()
+    window.chat_search_edit.setText("aiguille")
+    wait_until(lambda: window.chat_search_results.count() == 1)
+    assert "Aiguille de couture" in window.chat_search_results.item(0).text()
+    entered, release = Event(), Event()
+    search_messages = history.search_messages
+
+    def delayed_search(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return search_messages(*args, **kwargs)
+
+    with patch.object(history, "search_messages", side_effect=delayed_search):
+        try:
+            window.chat_search_edit.setText("aiguille unique")
+            wait_until(entered.is_set)
+            sidebar.list_widget.itemClicked.emit(lesson_match)
+        finally:
+            release.set()
+    wait_until(lambda: not window._timeline_pending and window.caption_chat.has_message(first_message))
+    assert window.chat_search_edit.text() == ""
+    assert window.chat_search_results.count() == 0
+    assert not window.search_chat_button.isChecked()
     assert "Find this caption" in window.caption_chat.messages[0].message_label.text()
+    assert not window.caption_chat.has_message(latest_message)
+    window.to_bottom_button.click()
+    wait_until(lambda: not window._timeline_pending and window.caption_chat.has_message(latest_message))
+
+    sidebar.search_edit.clear()
+    wait_until(lambda: sidebar.selected_key() == first_id)
 
     with patch(
         "app.ui.main_window.QInputDialog.getText",
@@ -1518,8 +1665,8 @@ def test_history_search_rename_delete_and_delete_all_controls() -> None:
     ):
         window.conversation_sidebar.delete_button.click()
     assert history.get_session(first_id) is None
-    wait_until(lambda: not window.caption_chat.messages)
-    assert window.caption_chat.messages == ()
+    wait_until(lambda: window._viewing_history_session_id == second_id and not window._timeline_pending)
+    assert not window.caption_chat.has_message(first_message)
 
     with patch(
         "app.ui.main_window.QMessageBox.question",
@@ -1581,7 +1728,9 @@ def test_manual_conversation_refresh_preserves_selection_and_reloads_content() -
     sidebar_scrollbar.setValue(sidebar_position)
 
     history.rename_session(session_id, "Externally updated title")
-    window.conversation_sidebar.refresh_button.click()
+    assert window.refresh_chat_button.text() == "Refresh chat"
+    assert window.chat_group.isAncestorOf(window.refresh_chat_button)
+    window.refresh_chat_button.click()
     wait_until(
         lambda: conversation_scrollbar.value() == conversation_position
         and sidebar_scrollbar.value() == sidebar_position
@@ -1645,6 +1794,14 @@ def test_reopened_history_shows_audio_gap_separately_from_pause_and_resume() -> 
     assert [text.split("  ·  ")[0] for text in event_texts] == [
         "Audio gap (2.00 s)", "Paused", "Resumed",
     ]
+    assert [text.rsplit("  ·  ", 1)[1] for text in event_texts] == [
+        datetime(2026, 12, 1, 0, 0, second, tzinfo=timezone.utc)
+        .astimezone().strftime("%H:%M:%S")
+        for second in (1, 4, 10)
+    ]
+    assert window.caption_chat.messages[0].time_label.text() == (
+        datetime(2026, 12, 1, tzinfo=timezone.utc).astimezone().strftime("%H:%M:%S")
+    )
     assert window.caption_chat._layout.itemAt(1).widget().objectName() != "conversationEvent"
     window.close()
 

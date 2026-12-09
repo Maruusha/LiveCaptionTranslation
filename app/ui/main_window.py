@@ -8,22 +8,28 @@ from pathlib import Path
 import sqlite3
 
 import numpy as np
-from PySide6.QtCore import QLockFile, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QFont, QStandardItemModel
+from PySide6.QtCore import QLockFile, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QFont, QResizeEvent, QStandardItemModel
 from PySide6.QtMultimedia import QMediaDevices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QInputDialog,
+    QLineEdit,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QVBoxLayout,
@@ -69,7 +75,7 @@ from app.core.session import (
 )
 from app.core.state import CaptureControls, RuntimeState, WorkerFailure
 from app.history.database import (
-    HistoryDatabase, HistoryEvent, HistoryMessage, HistorySession, TimelineKey, TimelinePage,
+    HistoryDatabase, HistoryEvent, HistoryMessage, HistorySession, MessageMatch, TimelineKey, TimelinePage,
     configured_history_path,
 )
 from app.speech.recognition import RecognitionStats
@@ -90,7 +96,9 @@ from app.translation.translator import TranslationResult, TranslationStats
 from app.ui.caption_overlay import CaptionOverlay
 from app.ui.chat_view import CaptionChatView
 from app.ui.finishing_dialog import FinishingCaptionsDialog
-from app.ui.history_sidebar import ConversationSidebar, LIVE_ITEM_KEY
+from app.ui.history_sidebar import (
+    ConversationSidebar, LIVE_ITEM_KEY, MESSAGE_MATCH_ROLE, message_result_item,
+)
 from app.ui.history_reader import HistoryReader
 from app.ui.overlay_settings import (
     OverlaySettingsDialog,
@@ -142,6 +150,37 @@ HISTORY_SEARCH_DELAY_MS = 250
 
 class HistoryInUseError(RuntimeError):
     """Another application instance owns the history database."""
+
+
+class _PerformanceDetails(QScrollArea):
+    """Reserve room for wrapped stats and scroll when the window is too short."""
+
+    def __init__(self, summary: QLabel) -> None:
+        super().__init__()
+        self._summary = summary
+        summary.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.setWidget(summary)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setMinimumHeight(summary.fontMetrics().height())
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        # Reserve scrollbar width so an extra wrapped line can fit as the panel grows.
+        width = self.maximumViewportSize().width() - self.verticalScrollBar().sizeHint().width()
+        hint.setHeight(self._summary.heightForWidth(max(1, width)))
+        return hint
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.updateGeometry()
+
+    def set_summary(self, text: str) -> None:
+        if self._summary.text() != text:
+            self._summary.setText(text)
+            self.updateGeometry()
 
 
 class MainWindow(QMainWindow):
@@ -219,11 +258,14 @@ class MainWindow(QMainWindow):
         self._timeline_session_id: int | None = None
         self._timeline_pending = False
         self._older_timeline: TimelineKey | None = None
+        self._newer_timeline: TimelineKey | None = None
         self._timeline_cache: OrderedDict[tuple[int, TimelineKey | None], TimelinePage] = OrderedDict()
         self._view_revision = 0
         self._sidebar_revision = 0
         self._sidebar_rows: list[HistorySession] = []
         self._sidebar_before: tuple[str, int] | None = None
+        self._sidebar_matches: list[MessageMatch] = []
+        self._sidebar_match_before: TimelineKey | None = None
         self._sidebar_pending = False
         self._sidebar_has_saved_sessions = False
         self._caption_refreshes: dict[int, CaptionHistoryRefresh] = {}
@@ -239,6 +281,11 @@ class MainWindow(QMainWindow):
         self._history_search_timer.setSingleShot(True)
         self._history_search_timer.setInterval(HISTORY_SEARCH_DELAY_MS)
         self._history_search_timer.timeout.connect(self._run_conversation_search)
+        self._chat_search_before: TimelineKey | None = None
+        self._chat_search_timer = QTimer(self)
+        self._chat_search_timer.setSingleShot(True)
+        self._chat_search_timer.setInterval(HISTORY_SEARCH_DELAY_MS)
+        self._chat_search_timer.timeout.connect(self._run_chat_search)
         self._device_provider = device_provider or list_input_devices
         self._refresh_device_provider = device_provider or refresh_input_devices
         self._monitor_factory = monitor_factory or MicrophoneLevelMonitor
@@ -366,12 +413,25 @@ class MainWindow(QMainWindow):
 
         self.speech_turn_status = QLabel("Completed speech chunks: 0")
         self.speech_turn_status.setObjectName("speechTurnStatus")
+        self.caption_queue_status = QLabel()
+        self.caption_queue_status.setObjectName("captionQueueStatus")
+        self.caption_queue_status.setToolTip(
+            "Speech chunks waiting for Whisper, including older chunks kept for later."
+        )
+        self.translation_queue_status = QLabel()
+        self.translation_queue_status.setObjectName("translationQueueStatus")
+        self.translation_queue_status.setToolTip("Captions waiting for live translation.")
+        self._show_processing_queues()
 
         self.language_selector = QComboBox()
         self.language_selector.setObjectName("speechLanguageSelector")
         self.language_selector.addItem("Automatic", userData=None)
         self.language_selector.addItem("French", userData="fr")
         self.language_selector.addItem("English", userData="en")
+        self.language_selector.setToolTip(
+            "Automatic uses French or English after five confident detections in a row "
+            "and checks the language again regularly."
+        )
 
         self.caption_view_selector = QComboBox()
         self.caption_view_selector.setObjectName("captionViewSelector")
@@ -511,6 +571,8 @@ class MainWindow(QMainWindow):
         speech_summary_layout.addStretch()
         speech_summary_layout.addWidget(self.speech_turn_status)
         microphone_layout.addLayout(speech_summary_layout)
+        microphone_layout.addWidget(self.caption_queue_status)
+        microphone_layout.addWidget(self.translation_queue_status)
         microphone_layout.addLayout(live_control_layout)
         self.microphone_group.setLayout(microphone_layout)
         self.microphone_group.setMinimumHeight(
@@ -541,9 +603,6 @@ class MainWindow(QMainWindow):
         self.overlay_settings_button = QPushButton("Overlay settings")
         self.overlay_settings_button.setObjectName("overlaySettingsButton")
         self.overlay_settings_button.clicked.connect(self._open_overlay_settings)
-        self.clear_captions_button = QPushButton("Clear screen")
-        self.clear_captions_button.setObjectName("clearCaptionsButton")
-        self.clear_captions_button.clicked.connect(self._clear_caption_screen)
         self.remembered_people_button = QPushButton("Remembered people")
         self.remembered_people_button.setObjectName("rememberedPeopleButton")
         self.remembered_people_button.clicked.connect(
@@ -551,27 +610,36 @@ class MainWindow(QMainWindow):
         )
         self.to_bottom_button = QPushButton("To bottom")
         self.to_bottom_button.setObjectName("toBottomButton")
-        self.to_bottom_button.clicked.connect(self.caption_chat.scroll_to_bottom)
-        self.sidebar_toggle_button = QPushButton("Hide conversations")
-        self.sidebar_toggle_button.setObjectName("sidebarToggleButton")
-        self.sidebar_toggle_button.setCheckable(True)
-        self.sidebar_toggle_button.setChecked(True)
-        self.sidebar_toggle_button.toggled.connect(
-            self._set_conversation_sidebar_visible
+        self.to_bottom_button.clicked.connect(self._show_latest_captions)
+        self.refresh_chat_button = QPushButton("Refresh chat")
+        self.refresh_chat_button.setObjectName("refreshChatButton")
+        self.refresh_chat_button.setToolTip(
+            "Reload this chat and update the conversation list"
         )
+        self.refresh_chat_button.clicked.connect(self._refresh_conversations_by_user)
+        self.show_conversations_button = QPushButton("Show conversations")
+        self.show_conversations_button.setObjectName("showConversationsButton")
+        self.show_conversations_button.clicked.connect(
+            lambda: self._set_conversation_sidebar_visible(True)
+        )
+        self.show_conversations_button.hide()
 
         chat_actions = QHBoxLayout()
+        chat_actions.addWidget(self.show_conversations_button)
         chat_actions.addWidget(self.overlay_toggle_button)
         chat_actions.addWidget(self.overlay_settings_button)
-        chat_actions.addWidget(self.sidebar_toggle_button)
         chat_actions.addWidget(self.remembered_people_button)
         chat_actions.addStretch()
+        chat_actions.addWidget(self.refresh_chat_button)
         chat_actions.addWidget(self.to_bottom_button)
-        chat_actions.addWidget(self.clear_captions_button)
 
         self.chat_group = QGroupBox("Live conversation")
         chat_layout = QVBoxLayout(self.chat_group)
         chat_layout.addLayout(chat_actions)
+        self.search_chat_button = QPushButton("Search this chat")
+        self.search_chat_button.setCheckable(True)
+        self.search_chat_button.setEnabled(False)
+        self.search_chat_button.toggled.connect(self._toggle_chat_search)
         self.finish_pending_translations_button = QPushButton(
             "Finish pending translate captions"
         )
@@ -582,9 +650,32 @@ class MainWindow(QMainWindow):
             self._start_saved_translation
         )
         self.finish_pending_translations_button.hide()
-        chat_layout.addWidget(
-            self.finish_pending_translations_button, alignment=Qt.AlignmentFlag.AlignLeft
-        )
+        chat_tools = QHBoxLayout()
+        chat_tools.addWidget(self.search_chat_button)
+        chat_tools.addWidget(self.finish_pending_translations_button)
+        chat_tools.addStretch()
+        chat_layout.addLayout(chat_tools)
+        self._chat_search_panel = QWidget()
+        search_layout = QVBoxLayout(self._chat_search_panel)
+        search_layout.setContentsMargins(0, 0, 0, 0)
+        self.chat_search_edit = QLineEdit()
+        self.chat_search_edit.setPlaceholderText("Search captions and translations in this chat")
+        self.chat_search_edit.setClearButtonEnabled(True)
+        self.chat_search_edit.textChanged.connect(self._chat_search_changed)
+        self.chat_search_results = QListWidget()
+        self.chat_search_results.setWordWrap(True)
+        self.chat_search_results.setMaximumHeight(150)
+        self.chat_search_results.hide()
+        self.chat_search_results.itemClicked.connect(self._open_chat_search_item)
+        self.chat_search_results.itemActivated.connect(self._open_chat_search_item)
+        self._chat_search_more = QPushButton("More results")
+        self._chat_search_more.clicked.connect(lambda: self._run_chat_search(more=True))
+        self._chat_search_more.hide()
+        search_layout.addWidget(self.chat_search_edit)
+        search_layout.addWidget(self.chat_search_results)
+        search_layout.addWidget(self._chat_search_more, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._chat_search_panel.hide()
+        chat_layout.addWidget(self._chat_search_panel)
         self.history_save_status = QLabel()
         self.history_save_status.setWordWrap(True)
         self.history_save_status.hide()
@@ -596,6 +687,10 @@ class MainWindow(QMainWindow):
         chat_layout.addWidget(self.caption_chat, stretch=1)
 
         self.conversation_sidebar = ConversationSidebar()
+        self.conversation_sidebar.message_selected.connect(self._open_message_match)
+        self.conversation_sidebar.hide_requested.connect(
+            lambda: self._set_conversation_sidebar_visible(False)
+        )
         self.conversation_sidebar.list_widget.verticalScrollBar().valueChanged.connect(self._load_older_sidebar)
         self.conversation_sidebar.live_selected.connect(
             self._show_live_conversation
@@ -618,10 +713,6 @@ class MainWindow(QMainWindow):
         self.conversation_sidebar.maintenance_requested.connect(
             self._maintain_history_database
         )
-        self.conversation_sidebar.refresh_requested.connect(
-            self._refresh_conversations_by_user
-        )
-
         self.conversation_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.conversation_splitter.setObjectName("conversationSplitter")
         self.conversation_splitter.setChildrenCollapsible(False)
@@ -647,6 +738,7 @@ class MainWindow(QMainWindow):
         self.performance_summary = QLabel("No capture measured yet.")
         self.performance_summary.setObjectName("performanceSummary")
         self.performance_summary.setWordWrap(True)
+        self._performance_details = _PerformanceDetails(self.performance_summary)
 
         performance_selector_layout = QHBoxLayout()
         performance_selector_layout.addWidget(QLabel("View:"))
@@ -662,7 +754,7 @@ class MainWindow(QMainWindow):
         performance_layout.addWidget(self.speaker_identification_checkbox)
         performance_layout.addLayout(speaker_match_layout)
         performance_layout.addLayout(performance_selector_layout)
-        performance_layout.addWidget(self.performance_summary)
+        performance_layout.addWidget(self._performance_details)
         performance_layout.addStretch()
         performance_group.setLayout(performance_layout)
 
@@ -695,10 +787,20 @@ class MainWindow(QMainWindow):
         layout.addSpacing(4)
         layout.addLayout(panels_layout)
         layout.addWidget(self.conversation_splitter, stretch=1)
+        layout.setSizeConstraints(
+            QLayout.SizeConstraint.SetNoConstraint, QLayout.SizeConstraint.SetMinimumSize
+        )
 
         content = QWidget()
+        content.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         content.setLayout(layout)
-        self.setCentralWidget(content)
+        window_scroll = QScrollArea()
+        window_scroll.setObjectName("mainContentScrollArea")
+        window_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        window_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        window_scroll.setWidgetResizable(True)
+        window_scroll.setWidget(content)
+        self.setCentralWidget(window_scroll)
 
         self.refresh_microphones()
         self._restore_interface_settings()
@@ -796,8 +898,13 @@ class MainWindow(QMainWindow):
         self._history_search_timer.stop()
         self._sidebar_revision += 1
         self._sidebar_before = None
+        self._sidebar_match_before = None
+        if selected_key is None:
+            selected_key = self.conversation_sidebar.selected_key()
+            if selected_key is None:
+                selected_key = LIVE_ITEM_KEY if self._showing_live_conversation else self._viewing_history_session_id
         self._request_sidebar_page(
-            self.conversation_sidebar.selected_key() if selected_key is None else selected_key,
+            selected_key,
             reload_selected=reload_selected, sidebar_position=sidebar_position,
         )
 
@@ -806,6 +913,7 @@ class MainWindow(QMainWindow):
         reload_selected: bool = False, sidebar_position: int | None = None,
     ) -> None:
         before = self._sidebar_before if older else None
+        match_before = self._sidebar_match_before if older else None
         search = self._history_search_text
         active_id = self._session.history_session_id
         selection_at_request = self._viewing_history_session_id
@@ -815,19 +923,26 @@ class MainWindow(QMainWindow):
 
         def query(history):
             rows = history.list_sessions(
-                search, before=before, limit=limit + 1, excluding=active_id,
-            )
+                search, before=before, limit=limit + 1, excluding=active_id, titles_only=True,
+            ) if not older or before is not None else []
             next_page = None
             if len(rows) > limit:
                 rows.pop()
                 next_page = (rows[-1].started_at, rows[-1].id)
             pinned = []
             if not older and isinstance(selected, int) and all(row.id != selected for row in rows):
-                pinned = history.list_sessions(search, only_id=selected, excluding=active_id)
+                pinned = history.list_sessions(search, only_id=selected, excluding=active_id, titles_only=True)
             has_saved = any(row.status in {"completed", "incomplete"} for row in rows + pinned)
             if not has_saved and (search or next_page):
                 has_saved = history.has_closed_sessions(excluding=active_id)
-            return rows, pinned, next_page, has_saved
+            matches = history.search_messages(search, before=match_before, limit=SIDEBAR_PAGE_SIZE + 1) if (
+                search and (not older or match_before is not None)
+            ) else []
+            next_match = None
+            if len(matches) > SIDEBAR_PAGE_SIZE:
+                matches.pop()
+                next_match = matches[-1].key
+            return rows, pinned, next_page, has_saved, matches, next_match
 
         def ready(result):
             try:
@@ -836,7 +951,7 @@ class MainWindow(QMainWindow):
                 if result is None:
                     self.statusBar().showMessage("Could not load conversations. Try Refresh.")
                     return
-                rows, pinned, self._sidebar_before, has_saved = result
+                rows, pinned, self._sidebar_before, has_saved, matches, self._sidebar_match_before = result
                 if older:
                     sessions = {row.id: row for row in self._sidebar_rows}
                     sessions.update((row.id, row) for row in rows)
@@ -844,15 +959,29 @@ class MainWindow(QMainWindow):
                         sessions.values(), key=lambda row: (row.started_at, row.id), reverse=True
                     )
                     has_saved = has_saved or self._sidebar_has_saved_sessions
+                    self._sidebar_matches.extend(matches)
                 else:
                     self._sidebar_rows = rows + pinned
+                    self._sidebar_matches = matches
                 self._sidebar_has_saved_sessions = has_saved
                 current = self.conversation_sidebar.selected_key()
                 preferred = current if selection_at_request != self._viewing_history_session_id else selected
                 self._render_sidebar_rows(preferred)
                 if sidebar_position is not None:
                     self.conversation_sidebar.list_widget.verticalScrollBar().setValue(sidebar_position)
-                self._sync_sidebar_selection(reload_selected and current == preferred)
+                if search:
+                    if self._viewing_history_session_id is None and self._timeline_session_id is not None:
+                        if active_id is not None:
+                            self._show_live_conversation()
+                        else:
+                            self._show_selected_conversation()
+                    elif reload_selected and self._viewing_history_session_id is not None:
+                        self._load_history_messages(
+                            self._viewing_history_session_id,
+                            scroll_position=self.caption_chat.verticalScrollBar().value(),
+                        )
+                else:
+                    self._sync_sidebar_selection(reload_selected and current == preferred)
             finally:
                 self._sidebar_pending = False
 
@@ -860,18 +989,23 @@ class MainWindow(QMainWindow):
 
     def _render_sidebar_rows(self, selected: str | int | None) -> None:
         active_id = self._session.history_session_id
+        searching = bool(self._history_search_text)
         self.conversation_sidebar.set_sessions(
             [row for row in self._sidebar_rows if row.id != active_id],
-            show_live=active_id is not None,
+            show_live=active_id is not None and not searching,
             live_status=("Paused" if self.runtime_state in
                          {RuntimeState.PAUSING, RuntimeState.PAUSED} else "Listening now"),
             selected_key=selected,
             has_saved_sessions=self._sidebar_has_saved_sessions,
+            matches=self._sidebar_matches if searching else None,
         )
 
     def _load_older_sidebar(self, position: int) -> None:
         bar = self.conversation_sidebar.list_widget.verticalScrollBar()
-        if self._sidebar_before is not None and not self._sidebar_pending and position == bar.maximum():
+        if (
+            (self._sidebar_before is not None or self._sidebar_match_before is not None)
+            and not self._sidebar_pending and position == bar.maximum()
+        ):
             self._request_sidebar_page(
                 self.conversation_sidebar.selected_key(), older=True, sidebar_position=position,
             )
@@ -923,12 +1057,17 @@ class MainWindow(QMainWindow):
                 del self._timeline_cache[key]
 
     def _load_history_messages(
-        self, session_id: int, *, scroll_position: int | None = None
+        self, session_id: int, *, scroll_position: int | None = None, latest: bool = False,
     ) -> None:
-        replacing = self._timeline_session_id != session_id
+        changed_chat = self._timeline_session_id != session_id
+        if changed_chat:
+            self._reset_chat_search()
+        self.search_chat_button.setEnabled(True)
+        replacing = changed_chat or latest
         if replacing:
             self.caption_chat.clear_messages()
             self._older_timeline = None
+            self._newer_timeline = None
             self._timeline_session_id = session_id
         else:
             bounds = self.caption_chat.message_id_bounds()
@@ -938,6 +1077,8 @@ class MainWindow(QMainWindow):
                 ))
             else:
                 self._invalidate_history_pages(session_id)
+            if self._newer_timeline is not None:
+                return
         self._read_timeline_page(
             session_id, before=None, scroll_position=scroll_position, replacing=replacing,
         )
@@ -945,8 +1086,10 @@ class MainWindow(QMainWindow):
     def _read_timeline_page(
         self, session_id: int, *, before: TimelineKey | None,
         replacing: bool = False, scroll_position: int | None = None,
+        after: TimelineKey | None = None, match: MessageMatch | None = None,
     ) -> None:
         key = (session_id, before)
+        cacheable = after is None and match is None
         revision = self._view_revision
         self._timeline_pending = True
         limit = HISTORY_PAGE_SIZE
@@ -961,15 +1104,18 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Could not load captions. Try Refresh.")
                 return
             fresh = revision == self._view_revision
-            if fresh:
+            if fresh and cacheable:
                 self._timeline_cache[key] = page
                 self._timeline_cache.move_to_end(key)
                 if len(self._timeline_cache) > HISTORY_PAGE_CACHE_SIZE:
                     self._timeline_cache.popitem(last=False)
             bar = self.caption_chat.verticalScrollBar()
-            preserve = before is not None or scroll_position is not None or not self.caption_chat.is_at_bottom()
+            preserve = before is not None or after is not None or scroll_position is not None or not self.caption_chat.is_at_bottom()
             anchor = self.caption_chat.reading_anchor() if preserve and not replacing else None
-            self.caption_chat.begin_insert()
+            if match is not None:
+                self.caption_chat.begin_reload()
+            else:
+                self.caption_chat.begin_insert()
             unsaved = {
                 caption.save_key: caption for caption in self._session.unsaved_captions(session_id)
             }
@@ -994,10 +1140,17 @@ class MainWindow(QMainWindow):
                 pending.added.discard_exact(fetched)
                 if pending.changes.exact is None:
                     self._checked_caption_ids.setdefault(session_id, set()).update(fetched)
-            for caption in unsaved.values():
-                self._present_caption(caption, history_reload=True)
-            if replacing or before is not None or self._older_timeline is None:
+            if replacing or before is not None:
                 self._older_timeline = page.older
+            if replacing or after is not None:
+                self._newer_timeline = page.newer
+            if self._newer_timeline is None:
+                for caption in unsaved.values():
+                    self._present_caption(caption, history_reload=True)
+            if match is not None:
+                anchor = self.caption_chat.message_anchor(match.message_id)
+                if anchor is None:
+                    self.statusBar().showMessage("That message is no longer available.")
             self.caption_chat.finish_reload(
                 None if replacing else (scroll_position if scroll_position is not None else bar.value()),
                 anchor=anchor,
@@ -1006,22 +1159,34 @@ class MainWindow(QMainWindow):
             self._render_saved_translation_button()
             self._schedule_visible_caption_refresh()
 
-        cached = self._timeline_cache.get(key)
+        cached = self._timeline_cache.get(key) if cacheable else None
         if cached is not None:
             ready(cached)
         else:
-            self._history_reader.request(
-                "timeline", lambda history: history.get_timeline_page(session_id, before=before, limit=limit), ready,
-            )
+            def query(history):
+                if match is not None:
+                    return history.get_timeline_context(match, limit=limit)
+                return history.get_timeline_page(session_id, before=before, after=after, limit=limit)
+
+            self._history_reader.request("timeline", query, ready)
 
     def _chat_position_changed(self, position: int) -> None:
         self._schedule_visible_caption_refresh()
-        if (
-            position == 0 and not self._timeline_pending
-            and self._older_timeline is not None and self._viewing_history_session_id is not None
-        ):
+        session_id = self._viewing_history_session_id
+        if self._timeline_pending or session_id is None:
+            return
+        if position == 0 and self._older_timeline is not None:
             self.caption_chat.cancel_auto_scroll()
-            self._read_timeline_page(self._viewing_history_session_id, before=self._older_timeline)
+            self._read_timeline_page(session_id, before=self._older_timeline)
+        elif self._newer_timeline is not None and position == self.caption_chat.verticalScrollBar().maximum():
+            self._read_timeline_page(session_id, before=None, after=self._newer_timeline)
+
+    def _show_latest_captions(self) -> None:
+        session_id = self._viewing_history_session_id
+        if session_id is not None and self._newer_timeline is not None:
+            self._load_history_messages(session_id, latest=True)
+        else:
+            self.caption_chat.scroll_to_bottom()
 
     def _append_history_message(self, message: HistoryMessage, *, refresh: bool = True) -> None:
         bubble = self.caption_chat.add_message(
@@ -1144,7 +1309,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _history_message_time(timestamp: str) -> str:
         try:
-            return datetime.fromisoformat(timestamp).astimezone().strftime("%H:%M")
+            return datetime.fromisoformat(timestamp).astimezone().strftime("%H:%M:%S")
         except ValueError:
             return timestamp
 
@@ -1159,11 +1324,94 @@ class MainWindow(QMainWindow):
         self._history_search_text = search_text.strip()
         self._sidebar_revision += 1
         self._sidebar_before = None
+        self._sidebar_match_before = None
         self._history_reader.cancel("sidebar")
         self._history_search_timer.start()
 
     def _run_conversation_search(self) -> None:
         self._refresh_conversation_sidebar()
+
+    def _toggle_chat_search(self, opened: bool) -> None:
+        self._chat_search_panel.setVisible(opened)
+        if opened:
+            self.chat_search_edit.setFocus()
+            self._chat_search_changed(self.chat_search_edit.text())
+        else:
+            self._chat_search_timer.stop()
+            self._history_reader.cancel("chat search")
+
+    def _reset_chat_search(self) -> None:
+        self.search_chat_button.setChecked(False)
+        self.chat_search_edit.clear()
+
+    def _chat_search_changed(self, text: str) -> None:
+        self._chat_search_timer.stop()
+        self._history_reader.cancel("chat search")
+        self._chat_search_before = None
+        self.chat_search_results.clear()
+        self.chat_search_results.hide()
+        self._chat_search_more.hide()
+        if text.strip() and self.search_chat_button.isChecked():
+            self._chat_search_timer.start()
+
+    def _run_chat_search(self, *, more: bool = False) -> None:
+        session_id = self._viewing_history_session_id
+        text = self.chat_search_edit.text().strip()
+        before = self._chat_search_before if more else None
+        if session_id is None or not text or (more and before is None):
+            return
+        self._chat_search_more.setEnabled(False)
+
+        def ready(matches: list[MessageMatch] | None) -> None:
+            if session_id != self._viewing_history_session_id:
+                return
+            if matches is None:
+                self.statusBar().showMessage("Could not search this chat.")
+                self._chat_search_more.setEnabled(True)
+                return
+            self._chat_search_before = None
+            if len(matches) > HISTORY_PAGE_SIZE:
+                matches.pop()
+                self._chat_search_before = matches[-1].key
+            if not more:
+                self.chat_search_results.clear()
+                if not matches:
+                    self.chat_search_results.addItem("No matching messages")
+                    self.chat_search_results.item(0).setFlags(Qt.ItemFlag.NoItemFlags)
+            for match in matches:
+                self.chat_search_results.addItem(message_result_item(match, show_title=False))
+            self.chat_search_results.show()
+            self._chat_search_more.setVisible(self._chat_search_before is not None)
+            self._chat_search_more.setEnabled(True)
+
+        self._history_reader.request(
+            "chat search", lambda history: history.search_messages(
+                text, session_id=session_id, before=before, limit=HISTORY_PAGE_SIZE + 1,
+            ), ready,
+        )
+
+    def _open_chat_search_item(self, item) -> None:
+        match = item.data(MESSAGE_MATCH_ROLE)
+        if isinstance(match, MessageMatch):
+            self._open_message_match(match)
+
+    def _open_message_match(self, match: MessageMatch) -> None:
+        session_id = match.session_id
+        if self._viewing_history_session_id != session_id:
+            self._reset_chat_search()
+            self.caption_chat.clear_messages()
+            self._older_timeline = None
+            self._newer_timeline = None
+        self.search_chat_button.setChecked(False)
+        self.search_chat_button.setEnabled(True)
+        self._showing_live_conversation = self._session.history_session_id == session_id
+        self._viewing_history_session_id = session_id
+        self._timeline_session_id = session_id
+        self.chat_group.setTitle("Live conversation" if self._showing_live_conversation else match.title)
+        if not self._showing_live_conversation:
+            self._set_saved_conversation_title(session_id)
+        self._render_saved_translation_button()
+        self._read_timeline_page(session_id, before=None, replacing=True, match=match)
 
     def _refresh_conversations_by_user(self) -> None:
         self._history_search_timer.stop()
@@ -1172,6 +1420,8 @@ class MainWindow(QMainWindow):
             reload_selected=True,
             sidebar_position=self.conversation_sidebar.list_widget.verticalScrollBar().value(),
         )
+        if self.search_chat_button.isChecked():
+            self._chat_search_changed(self.chat_search_edit.text())
         logger.info("Conversation history refreshed manually")
 
     def _show_selected_conversation(self, *, scroll_position: int | None = None) -> None:
@@ -1188,6 +1438,9 @@ class MainWindow(QMainWindow):
             self._timeline_pending = False
             self._timeline_session_id = None
             self._older_timeline = None
+            self._newer_timeline = None
+            self._reset_chat_search()
+            self.search_chat_button.setEnabled(False)
             self.caption_chat.clear_messages()
             self._render_saved_translation_button()
 
@@ -1691,11 +1944,14 @@ class MainWindow(QMainWindow):
         self._showing_live_conversation = True
         self._viewing_history_session_id = self._session.history_session_id
         self._overlay_session_id = self._viewing_history_session_id
+        self.search_chat_button.setEnabled(self._viewing_history_session_id is not None)
         if not event.resumed:
+            self._reset_chat_search()
             self._history_reader.cancel("timeline")
             self._timeline_session_id = self._viewing_history_session_id
             self._timeline_pending = False
             self._older_timeline = None
+            self._newer_timeline = None
         self.chat_group.setTitle("Live conversation")
         self._render_sidebar_rows(LIVE_ITEM_KEY)
         self._refresh_conversation_sidebar(LIVE_ITEM_KEY)
@@ -1703,6 +1959,8 @@ class MainWindow(QMainWindow):
         self.device_status.setText(f"Listening to {capture.device.name}. Audio is not saved.")
         self.statusBar().showMessage(f"{capture.label} active")
         if event.resumed:
+            if self._viewing_history_session_id is not None and self._timeline_session_id != self._viewing_history_session_id:
+                self._load_history_messages(self._viewing_history_session_id)
             self.caption_overlay.set_paused(False)
         else:
             self._completed_speech_chunks = 0
@@ -1711,7 +1969,7 @@ class MainWindow(QMainWindow):
             self.caption_chat.clear_messages()
             self.caption_overlay.clear_message()
             self._overlay_caption_time = None
-            self.performance_summary.setText("Measuring performance…")
+            self._performance_details.set_summary("Measuring performance…")
         self._performance_timer.start()
 
     def _present_capture_stopping(self, event: CaptureStopping) -> None:
@@ -1764,7 +2022,13 @@ class MainWindow(QMainWindow):
     def _update_finishing_dialog(self) -> None:
         dialog = self._finishing_dialog
         capture = self._session.capture
-        if dialog is None or capture is None:
+        if capture is None:
+            return
+        pipeline = capture.pipeline
+        recognition_stats = getattr(pipeline, "recognition_stats", None)
+        translation_stats = getattr(pipeline, "translation_stats", None)
+        self._show_processing_queues(recognition_stats, translation_stats)
+        if dialog is None:
             return
         monitor = capture.monitor
         stop = self._session.stop_operation
@@ -1775,8 +2039,6 @@ class MainWindow(QMainWindow):
         if releasing_device:
             dialog.update_progress(remaining_captions=0, estimated_seconds=None)
             return
-        recognition_stats = getattr(capture.pipeline, "recognition_stats", None)
-        translation_stats = getattr(capture.pipeline, "translation_stats", None)
         recognition_remaining, recognition_estimate, _ = self._queue_progress(
             recognition_stats,
             queued_name="queued_segments",
@@ -1879,6 +2141,7 @@ class MainWindow(QMainWindow):
             self._refresh_conversation_sidebar(LIVE_ITEM_KEY)
             return
 
+        self._show_processing_queues()
         pipeline = event.capture.pipeline
         self._show_performance_report(
             pipeline.performance_report,
@@ -2124,9 +2387,11 @@ class MainWindow(QMainWindow):
         return True
 
     def _in_loaded_timeline(self, message: HistoryMessage) -> bool:
-        return (
-            self._older_timeline is None
-            or (message.capture_started_at or message.created_at, 1, message.id) >= self._older_timeline
+        return self._timeline_contains((message.capture_started_at or message.created_at, 1, message.id))
+
+    def _timeline_contains(self, key: TimelineKey) -> bool:
+        return (self._older_timeline is None or key >= self._older_timeline) and (
+            self._newer_timeline is None or key <= self._newer_timeline
         )
 
     def _show_history_message_on_overlay(self, message: HistoryMessage) -> None:
@@ -2159,10 +2424,7 @@ class MainWindow(QMainWindow):
             message_id=event.message_id,
             translation_state=event.translation_state,
         )
-        loaded = (
-            self._older_timeline is None or event.message_id is None
-            or (event.capture_started_at or event.created_at, 1, event.message_id) >= self._older_timeline
-        )
+        loaded = self._timeline_contains((event.capture_started_at or event.created_at, 1, event.message_id or 0))
         if (self._showing_live_conversation and loaded) or history_reload:
             self.caption_chat.add_message(
                 **message, session_person_id=event.session_person_id, save_key=event.save_key,
@@ -2286,22 +2548,29 @@ class MainWindow(QMainWindow):
     def _handle_overlay_hidden_by_user(self) -> None:
         self.overlay_toggle_button.setChecked(False)
 
-    def _set_conversation_sidebar_visible(self, visible: bool) -> None:
+    def _set_conversation_sidebar_visible(self, visible: bool, *, remember_width: bool = True) -> None:
+        hide_button = self.conversation_sidebar.hide_button
         if visible:
+            move_focus = self.show_conversations_button.hasFocus()
+            self.show_conversations_button.hide()
             self.conversation_sidebar.show()
-            total_width = max(1, self.conversation_splitter.width())
-            sidebar_width = min(self._expanded_sidebar_width, total_width - 1)
+            available_width = sum(self.conversation_splitter.sizes())
+            sidebar_width = self._expanded_sidebar_width
             self.conversation_splitter.setSizes(
-                [sidebar_width, max(1, total_width - sidebar_width)]
+                [sidebar_width, max(1, available_width - sidebar_width)]
             )
-            self.sidebar_toggle_button.setText("Hide conversations")
+            if move_focus:
+                hide_button.setFocus()
             return
 
+        move_focus = hide_button.hasFocus()
         sizes = self.conversation_splitter.sizes()
-        if sizes and sizes[0] > 0:
+        if remember_width and sizes and sizes[0] > 0:
             self._expanded_sidebar_width = sizes[0]
         self.conversation_sidebar.hide()
-        self.sidebar_toggle_button.setText("Show conversations")
+        self.show_conversations_button.show()
+        if move_focus:
+            self.show_conversations_button.setFocus()
 
     @staticmethod
     def _safe_setting_int(value: object, default: int) -> int:
@@ -2387,8 +2656,7 @@ class MainWindow(QMainWindow):
             self._interface_settings.value("ui/sidebar_visible", True),
             True,
         )
-        self.sidebar_toggle_button.setChecked(sidebar_visible)
-        self._set_conversation_sidebar_visible(sidebar_visible)
+        self._set_conversation_sidebar_visible(sidebar_visible, remember_width=False)
 
     def _restore_device_selections(self) -> None:
         """Restore connected devices without selecting stale endpoints."""
@@ -2436,6 +2704,7 @@ class MainWindow(QMainWindow):
 
     def _save_interface_settings(self) -> None:
         sizes = self.conversation_splitter.sizes()
+        sidebar_visible = not self.conversation_sidebar.isHidden()
         if self.conversation_sidebar.isVisible() and sizes and sizes[0] > 0:
             self._expanded_sidebar_width = sizes[0]
         self._interface_settings.setValue("ui/main_geometry", self.saveGeometry())
@@ -2484,19 +2753,12 @@ class MainWindow(QMainWindow):
             "ui/sidebar_width", self._expanded_sidebar_width
         )
         self._interface_settings.setValue(
-            "ui/sidebar_visible", self.sidebar_toggle_button.isChecked()
+            "ui/sidebar_visible", sidebar_visible
         )
         self._interface_settings.setValue(
             "ui/overlay_visible", self.overlay_toggle_button.isChecked()
         )
         self._save_overlay_settings()
-
-    def _clear_caption_screen(self) -> None:
-        self.caption_chat.clear_messages()
-        self.caption_overlay.clear_message()
-        self._overlay_caption_time = None
-        logger.info("Visible caption messages cleared")
-        self.statusBar().showMessage("Caption screen cleared")
 
     def _update_performance_stats(self) -> None:
         capture = self._session.capture
@@ -2506,12 +2768,31 @@ class MainWindow(QMainWindow):
         self._session.check_worker_health()
         if self.runtime_state is RuntimeState.PAUSED:
             self._render_capture_controls()
+        recognition_stats = pipeline.recognition_stats
+        translation_stats = pipeline.translation_stats
+        self._show_processing_queues(recognition_stats, translation_stats)
         self._show_performance_report(
             pipeline.performance_report,
             pipeline.voice_activity_stats,
-            pipeline.recognition_stats,
-            pipeline.translation_stats,
+            recognition_stats,
+            translation_stats,
             getattr(pipeline, "speaker_identification_stats", None),
+        )
+
+    def _show_processing_queues(
+        self,
+        recognition: RecognitionStats | None = None,
+        translation: TranslationStats | None = None,
+    ) -> None:
+        caption_waiting = recognition.queued_segments if recognition is not None else 0
+        caption_processing = recognition.active_segments if recognition is not None else 0
+        self.caption_queue_status.setText(
+            f"Caption queue: {caption_waiting} waiting  ·  {caption_processing} processing"
+        )
+        translation_waiting = translation.queued_captions if translation is not None else 0
+        translation_processing = translation.active_captions if translation is not None else 0
+        self.translation_queue_status.setText(
+            f"Translation queue: {translation_waiting} waiting  ·  {translation_processing} processing"
         )
 
     def _show_performance_report(
@@ -2576,7 +2857,7 @@ class MainWindow(QMainWindow):
                 f"{speaker_stats.failed_segments} failed  |  "
                 f"{speaker_stats.processing_seconds:.2f}s total"
             )
-        self.performance_summary.setText(summary)
+        self._performance_details.set_summary(summary)
 
     @staticmethod
     def _qt_connected_microphone_names() -> set[str]:
@@ -2757,6 +3038,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._history_search_timer.stop()
+        self._chat_search_timer.stop()
         self._caption_refresh_timer.stop()
         if self._owns_history:
             try:

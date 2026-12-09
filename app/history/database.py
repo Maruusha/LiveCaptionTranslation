@@ -28,13 +28,24 @@ _SESSION_SUMMARY_SELECT = """
 _MESSAGE_TIME = "COALESCE(capture_started_at, created_at)"
 _EVENT_PRIORITY = "CASE WHEN event_type = 'resume' THEN 0 ELSE 2 END"
 _TIMELINE_EVENTS = "event_type IN ('pause', 'resume', 'audio_gap')"
+_MESSAGE_COMPLETION_TABLE = """
+CREATE TABLE IF NOT EXISTS message_completion_times (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    caption_completed_at TEXT,
+    translation_completed_at TEXT
+)
+"""
+_MESSAGES_WITH_COMPLETION_TIMES = """
+messages LEFT JOIN message_completion_times ON message_completion_times.message_id = messages.id
+"""
+_MESSAGE_SELECT = f"SELECT * FROM {_MESSAGES_WITH_COMPLETION_TIMES}"
 TimelineKey = tuple[str, int, int]
 
 
-def local_timestamp() -> str:
+def local_timestamp(*, timespec: str = "seconds") -> str:
     """Return a portable UTC timestamp; the UI converts it to local time."""
 
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec=timespec)
 
 
 def configured_history_path() -> str:
@@ -76,6 +87,8 @@ class HistoryMessage:
     capture_started_at: str | None = None
     capture_ended_at: str | None = None
     live_chunk_key: str | None = None
+    caption_completed_at: str | None = None
+    translation_completed_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +106,20 @@ class HistoryEvent:
 class TimelinePage:
     entries: tuple[tuple[TimelineKey, HistoryMessage | HistoryEvent], ...]
     older: TimelineKey | None
+    newer: TimelineKey | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MessageMatch:
+    session_id: int
+    title: str
+    message_id: int
+    timestamp: str
+    snippet: str
+
+    @property
+    def key(self) -> TimelineKey:
+        return self.timestamp, 1, self.message_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +201,7 @@ class HistoryDatabase:
             self._connection.execute("PRAGMA foreign_keys = ON")
             self._initialize_schema()
             self._connection.executescript(f"""
+                {_MESSAGE_COMPLETION_TABLE};
                 CREATE INDEX IF NOT EXISTS messages_timeline_index
                 ON messages(session_id, {_MESSAGE_TIME}, id);
                 CREATE INDEX IF NOT EXISTS session_events_timeline_index
@@ -420,6 +448,7 @@ class HistoryDatabase:
                 END;
                 """
             )
+            self._connection.execute(_MESSAGE_COMPLETION_TABLE)
             self._connection.execute(
                 "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -603,6 +632,8 @@ class HistoryDatabase:
         capture_started_at: str | None = None,
         capture_ended_at: str | None = None,
         speaker: CaptionSpeaker | None = None,
+        caption_completed_at: str | None = None,
+        translation_completed_at: str | None = None,
     ) -> int:
         with self._lock, self._connection:
             if live_chunk_key is not None:
@@ -643,7 +674,15 @@ class HistoryDatabase:
                     capture_ended_at,
                 ),
             )
-            return int(cursor.lastrowid)
+            message_id = int(cursor.lastrowid)
+            if caption_completed_at is not None or translation_completed_at is not None:
+                self._connection.execute(
+                    """INSERT INTO message_completion_times(
+                           message_id, caption_completed_at, translation_completed_at
+                       ) VALUES (?, ?, ?)""",
+                    (message_id, caption_completed_at, translation_completed_at),
+                )
+            return message_id
 
     def live_caption_id(self, session_id: int, chunk_key: str) -> int | None:
         with self._lock:
@@ -658,7 +697,7 @@ class HistoryDatabase:
     ) -> list[HistoryMessage]:
         with self._lock:
             rows = self._connection.execute(
-                """SELECT * FROM messages WHERE session_id = ? AND id > ?
+                f"""{_MESSAGE_SELECT} WHERE session_id = ? AND id > ?
                    AND translation_state IN ('pending', 'failed') ORDER BY id LIMIT ?""",
                 (session_id, after_id, limit),
             ).fetchall()
@@ -680,6 +719,7 @@ class HistoryDatabase:
         state: str,
         translated_text: str | None = None,
         error: str | None = None,
+        translation_completed_at: str | None = None,
     ) -> bool:
         with self._lock, self._connection:
             cursor = self._connection.execute(
@@ -689,7 +729,15 @@ class HistoryDatabase:
                          AND translation_state IN ('pending', 'failed')""",
                 (translated_text, state, int(error is not None), error, session_id, message_id),
             )
-            return cursor.rowcount == 1
+            updated = cursor.rowcount == 1
+            if updated and state == "complete" and translation_completed_at is not None:
+                self._connection.execute(
+                    """INSERT INTO message_completion_times(message_id, translation_completed_at)
+                       VALUES (?, ?) ON CONFLICT(message_id) DO UPDATE SET
+                       translation_completed_at = excluded.translation_completed_at""",
+                    (message_id, translation_completed_at),
+                )
+            return updated
 
     def update_caption_speaker(
         self, session_id: int, message_id: int, label: str, speaker: CaptionSpeaker | None
@@ -714,25 +762,25 @@ class HistoryDatabase:
     def get_message(self, session_id: int, message_id: int) -> HistoryMessage | None:
         with self._lock:
             row = self._connection.execute(
-                "SELECT * FROM messages WHERE session_id = ? AND id = ?", (session_id, message_id)
+                f"{_MESSAGE_SELECT} WHERE session_id = ? AND id = ?", (session_id, message_id)
             ).fetchone()
         return self._message_from_row(row) if row is not None else None
 
     def list_sessions(
         self, search_text: str = "", *, before: tuple[str, int] | None = None,
         limit: int = -1, only_id: int | None = None, excluding: int | None = None,
+        titles_only: bool = False,
     ) -> list[HistorySession]:
         search_text = search_text.strip()
         where_clause = ""
         parameters: tuple[str | int, ...] = ()
         if search_text:
-            escaped_like = (
-                search_text.replace("\\", "\\\\")
-                .replace("%", "\\%")
-                .replace("_", "\\_")
-            )
+            like_value = self._contains_pattern(search_text)
             fts_query = self._fts_prefix_query(search_text)
-            if fts_query:
+            if titles_only:
+                where_clause = "WHERE LOWER(sessions.title) LIKE LOWER(?) ESCAPE '\\'"
+                parameters = (like_value,)
+            elif fts_query:
                 where_clause = """
                     WHERE LOWER(sessions.title) LIKE LOWER(?) ESCAPE '\\'
                        OR EXISTS (
@@ -746,7 +794,7 @@ class HistoryDatabase:
                              )
                        )
                 """
-                parameters = (f"%{escaped_like}%", fts_query)
+                parameters = (like_value, fts_query)
             else:
                 where_clause = """
                     WHERE LOWER(sessions.title) LIKE LOWER(?) ESCAPE '\\'
@@ -762,7 +810,6 @@ class HistoryDatabase:
                              )
                        )
                 """
-                like_value = f"%{escaped_like}%"
                 parameters = (like_value, like_value, like_value)
         filters = [f"({where_clause.strip().removeprefix('WHERE').strip()})"] if where_clause else []
         if before is not None:
@@ -781,6 +828,44 @@ class HistoryDatabase:
                 (*parameters, limit),
             ).fetchall()
         return [self._session_from_row(row) for row in rows]
+
+    def search_messages(
+        self, text: str, *, session_id: int | None = None,
+        before: TimelineKey | None = None, limit: int = 64,
+    ) -> list[MessageMatch]:
+        text = text.strip()
+        if not text:
+            return []
+        fts_query = self._fts_prefix_query(text)
+        filters = []
+        parameters: tuple[str | int, ...]
+        if fts_query:
+            source = "messages_fts JOIN messages ON messages.id = messages_fts.rowid"
+            excerpt = "snippet(messages_fts, -1, '', '', '…', 18)"
+            filters.append("messages_fts MATCH ?")
+            parameters = (fts_query,)
+        else:
+            source = "messages"
+            excerpt = "CASE WHEN original_text LIKE ? ESCAPE '\\' THEN original_text ELSE translated_text END"
+            filters.append("(original_text LIKE ? ESCAPE '\\' OR translated_text LIKE ? ESCAPE '\\')")
+            parameters = (self._contains_pattern(text),) * 3
+        if session_id is not None:
+            filters.append("messages.session_id = ?")
+            parameters += (session_id,)
+        if before is not None:
+            filters.append(f"({_MESSAGE_TIME}, messages.id) < (?, ?)")
+            parameters += (before[0], before[2])
+        where = " AND ".join(filters)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""SELECT messages.session_id, sessions.title, messages.id,
+                           {_MESSAGE_TIME} AS captured_at, {excerpt} AS excerpt
+                    FROM {source} JOIN sessions ON sessions.id = messages.session_id
+                    WHERE {where}
+                    ORDER BY captured_at DESC, messages.id DESC LIMIT ?""",
+                (*parameters, limit),
+            ).fetchall()
+        return [MessageMatch(*row) for row in rows]
 
     def get_session(self, session_id: int) -> HistorySession | None:
         with self._lock:
@@ -842,8 +927,8 @@ class HistoryDatabase:
     def get_messages(self, session_id: int) -> list[HistoryMessage]:
         with self._lock:
             rows = self._connection.execute(
-                """
-                SELECT * FROM messages
+                f"""
+                {_MESSAGE_SELECT}
                 WHERE session_id = ?
                 ORDER BY id
                 """,
@@ -852,25 +937,30 @@ class HistoryDatabase:
         return [self._message_from_row(row) for row in rows]
 
     def get_timeline_page(
-        self, session_id: int, *, before: TimelineKey | None = None, limit: int = 64
+        self, session_id: int, *, before: TimelineKey | None = None,
+        after: TimelineKey | None = None, limit: int = 64,
     ) -> TimelinePage:
         if limit < 1:
             raise ValueError("Timeline page size must be positive.")
         entries = []
         with self._lock:
             for table, timestamp, priority, event_filter, decode in (
-                ("messages", _MESSAGE_TIME, "1", "", self._message_from_row),
+                (_MESSAGES_WITH_COMPLETION_TIMES, _MESSAGE_TIME, "1", "", self._message_from_row),
                 ("session_events", "occurred_at", _EVENT_PRIORITY,
                  f"AND {_TIMELINE_EVENTS}", self._event_from_row),
             ):
-                order = f"{timestamp} DESC, id DESC"
+                direction = "ASC" if after is not None else "DESC"
+                order = f"{timestamp} {direction}, id {direction}"
                 if event_filter:
-                    order = f"{timestamp} DESC, {priority} DESC, id DESC"
+                    order = f"{timestamp} {direction}, {priority} {direction}, id {direction}"
                 bound = ""
                 parameters: tuple = (session_id,)
                 if before is not None:
                     bound = f"AND {timestamp} <= ? AND ({timestamp}, {priority}, id) < (?, ?, ?)"
                     parameters += (before[0], *before)
+                elif after is not None:
+                    bound = f"AND {timestamp} >= ? AND ({timestamp}, {priority}, id) > (?, ?, ?)"
+                    parameters += (after[0], *after)
                 rows = self._connection.execute(
                     f"""SELECT *, {timestamp} AS timeline_time, {priority} AS timeline_priority
                         FROM {table} WHERE session_id = ? {event_filter} {bound}
@@ -881,9 +971,18 @@ class HistoryDatabase:
                     ((row["timeline_time"], row["timeline_priority"], row["id"]), decode(row))
                     for row in rows
                 )
-        entries.sort(key=lambda entry: entry[0], reverse=True)
-        older = entries[limit - 1][0] if len(entries) > limit else None
-        return TimelinePage(tuple(reversed(entries[:limit])), older)
+        entries.sort(key=lambda entry: entry[0], reverse=after is None)
+        next_key = entries[limit - 1][0] if len(entries) > limit else None
+        if after is not None:
+            return TimelinePage(tuple(entries[:limit]), None, next_key)
+        return TimelinePage(tuple(reversed(entries[:limit])), next_key)
+
+    def get_timeline_context(self, match: MessageMatch, *, limit: int) -> TimelinePage:
+        older = self.get_timeline_page(
+            match.session_id, before=(match.timestamp, 1, match.message_id + 1), limit=limit // 2,
+        )
+        newer = self.get_timeline_page(match.session_id, after=match.key, limit=limit // 2)
+        return TimelinePage(older.entries + newer.entries, older.older, newer.newer)
 
     def get_messages_by_spans(
         self, session_id: int, spans: tuple[tuple[int, int], ...]
@@ -895,7 +994,8 @@ class HistoryDatabase:
         with self._lock:
             rows = self._connection.execute(
                 f"""WITH changed(first_id, last_id) AS (VALUES {ranges})
-                    SELECT messages.* FROM changed CROSS JOIN messages
+                    SELECT messages.*, message_completion_times.*
+                    FROM changed CROSS JOIN {_MESSAGES_WITH_COMPLETION_TIMES}
                     WHERE messages.session_id = ?
                       AND messages.id BETWEEN changed.first_id AND changed.last_id
                     ORDER BY messages.id""",
@@ -906,7 +1006,7 @@ class HistoryDatabase:
     def get_latest_message(self, session_id: int) -> HistoryMessage | None:
         with self._lock:
             row = self._connection.execute(
-                """SELECT * FROM messages WHERE session_id = ?
+                f"""{_MESSAGE_SELECT} WHERE session_id = ?
                    ORDER BY COALESCE(capture_started_at, created_at) DESC, id DESC LIMIT 1""",
                 (session_id,),
             ).fetchone()
@@ -917,13 +1017,18 @@ class HistoryDatabase:
     ) -> list[HistoryMessage]:
         with self._lock:
             rows = self._connection.execute(
-                """
-                SELECT * FROM messages WHERE session_id = ? AND id BETWEEN ? AND ?
+                f"""
+                {_MESSAGE_SELECT} WHERE session_id = ? AND id BETWEEN ? AND ?
                 ORDER BY id LIMIT ?
                 """,
                 (session_id, first_id, last_id, limit),
             ).fetchall()
         return [self._message_from_row(row) for row in rows]
+
+    @staticmethod
+    def _contains_pattern(text: str) -> str:
+        escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{escaped}%"
 
     @staticmethod
     def _message_from_row(row: sqlite3.Row) -> HistoryMessage:
@@ -946,6 +1051,8 @@ class HistoryDatabase:
             capture_started_at=row["capture_started_at"],
             capture_ended_at=row["capture_ended_at"],
             live_chunk_key=row["live_chunk_key"],
+            caption_completed_at=row["caption_completed_at"],
+            translation_completed_at=row["translation_completed_at"],
         )
 
     def upsert_session_person(

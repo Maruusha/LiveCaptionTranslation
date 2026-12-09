@@ -44,6 +44,72 @@ def test_recognition_worker_transcribes_a_completed_chunk() -> None:
     assert warnings == []
 
 
+def test_automatic_language_checks_again_after_locking_and_can_switch() -> None:
+    requested_languages = []
+    results = []
+
+    def transcribe(audio, *, language, **_options):
+        index = int(audio[0])
+        requested_languages.append(language)
+        detected = language or ("fr" if index < 14 else "en")
+        probability = 0.85 if index == 4 else 0.96
+        return [SimpleNamespace(text="Caption", avg_logprob=-0.3)], SimpleNamespace(
+            language=detected, language_probability=probability,
+        )
+
+    worker = RecognitionWorker(
+        results.append, lambda _: None, max_queued_segments=20,
+        model_factory=lambda: SimpleNamespace(transcribe=transcribe),
+    )
+    for index in range(20):
+        assert worker.submit(SpeechSegment(
+            np.full(1_600, index, dtype=np.float32), index * 1_600, (index + 1) * 1_600,
+        ))
+    worker.start()
+    worker.stop()
+
+    assert requested_languages == [None] * 10 + ["fr"] * 4 + [None] * 5 + ["en"]
+    assert [result.language for result in results] == ["fr"] * 14 + ["en"] * 6
+    assert results[10].language_probability is None
+    assert results[14].language_probability == 0.96
+    assert worker.stats.completed_segments == 20
+
+
+def test_automatic_language_retries_third_weak_caption_and_ignores_silence() -> None:
+    calls = []
+    results = []
+
+    def transcribe(audio, *, language, **_options):
+        index = int(audio[0])
+        calls.append((index, language))
+        parts = [] if index == 6 else [SimpleNamespace(
+            text="Weak" if language else "Detected", avg_logprob=-1.3 if language else -0.3,
+        )]
+        detected = language or ("fr" if index < 5 else "en")
+        return iter(parts), SimpleNamespace(language=detected, language_probability=0.98)
+
+    worker = RecognitionWorker(
+        results.append, lambda _: None, max_queued_segments=10,
+        model_factory=lambda: SimpleNamespace(transcribe=transcribe),
+    )
+    for index in range(10):
+        assert worker.submit(SpeechSegment(
+            np.full(1_600, index, dtype=np.float32), index * 1_600, (index + 1) * 1_600,
+        ))
+    worker.start()
+    worker.stop()
+
+    assert calls == [(index, None) for index in range(5)] + [
+        (5, "fr"), (6, "fr"), (7, "fr"), (8, "fr"), (8, None), (9, None),
+    ]
+    assert results[6].text == ""
+    assert results[8].text == "Detected"
+    assert results[8].language == "en"
+    assert results[8].language_probability == 0.98
+    assert len(results) == worker.stats.completed_segments == 10
+    assert worker.stats.failed_segments == 0
+
+
 def test_recognition_queue_reports_visible_overload() -> None:
     results: list[RecognitionResult] = []
     warnings: list[str] = []

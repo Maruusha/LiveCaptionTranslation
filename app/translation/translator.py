@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -42,6 +43,7 @@ class TranslationResult:
     skipped: bool = False
     speaker: SpeakerIdentification | None = None
     deferred: bool = False
+    completed_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,6 +381,7 @@ class TranslationWorker:
                     target_language,
                     processing_seconds,
                     speaker=speaker,
+                    completed_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
                 )
                 with self._stats_lock:
                     self._completed_captions += 1

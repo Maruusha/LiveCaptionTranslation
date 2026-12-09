@@ -412,9 +412,9 @@ Sources: database repository, history/display integration. SQLite remains a good
 
 ### D7. Store event time separately from processing time — P1 / M
 
-- **Partly implemented through Q6.** Schema v5 stores capture start and end separately from the time the original was saved. History uses capture time to position new captions around Pause, Resume and gap events. Older messages use their saved timestamp.
+- **A and C implemented.** History stores capture start and end, caption completion, translation completion and the time the original was prepared for saving. Workers capture completion times before handing results to history. Saved translations completed later record their own completion time. The chat uses capture time to position captions around Pause, Resume and audio gaps. Earlier captions keep their original timestamps and have empty completion fields.
 - **Ways:** A) store capture range, finalized time and saved time; B) a session event sequence ordering all timeline entries; C) map audio offsets to pause-aware wall time.
-- **Remaining.** Evaluate a shared event sequence and a separate model-completion timestamp. Verify ordering across Pause and Resume with delayed recognition and real devices.
+- **Remaining.** Evaluate a shared event sequence and measure when the results become visible (O1). Verify ordering across Pause and Resume with delayed recognition and real devices.
 
 ### D8. Keep schema fields meaningful and relationships valid — P1–P2 / M
 
@@ -499,7 +499,7 @@ Sources: all files under app/ui, especially chat view, sidebar, overlay and fini
 
 ### U8. Add correction/export features with clear data semantics — Future / M–L
 
-- **Current:** captions are final model outputs; Clear screen is not Delete history. Export and manual corrections remain future features.
+- **Current.** Captions show final model outputs. Export and manual corrections remain future features.
 - **Ways:** A) export saved original/translation as text/Markdown; B) versioned user edits and speaker reassignment; C) SRT/VTT export once capture timing/gaps are trustworthy.
 - **Recommend:** A before B/C when scheduled. Retain original machine text and an edit marker; decide whether editing original text triggers retranslation. Exports must not silently replace unsupported-language text or use model-completion timestamps as subtitle timing. Test round trips and deletion boundaries.
 

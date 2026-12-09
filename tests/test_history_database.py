@@ -71,10 +71,15 @@ def test_timeline_cursor_preserves_ties_and_capture_order_across_pages(tmp_path)
             latest = reader.get_timeline_page(session_id, limit=2)
             previous = reader.get_timeline_page(session_id, before=latest.older, limit=2)
             earliest = reader.get_timeline_page(session_id, before=previous.older, limit=2)
+            forward = reader.get_timeline_page(session_id, after=earliest.entries[-1][0], limit=2)
+            last = reader.get_timeline_page(session_id, after=forward.newer, limit=2)
         ordered = [getattr(row, "event_type", None) or row.original_text
                    for _, row in earliest.entries + previous.entries + latest.entries]
         assert ordered == ["0", "1", "pause", "resume", "3", "3"]
         assert earliest.older is None
+        assert forward.entries == previous.entries
+        assert last.entries == latest.entries
+        assert last.newer is None
     finally:
         database.close()
 
@@ -95,6 +100,7 @@ def test_caption_and_speaker_save_roll_back_together_and_replay_once(speaker_arr
         end_offset_seconds=1.0, source_language="en", language_confidence=0.9,
         original_text="Hello", target_language="fr", translated_text=None,
         live_chunk_key="0:16000", translation_state="pending",
+        caption_completed_at="2026-12-09T12:00:04.274937+00:00",
     )
     if speaker_arrives_late:
         message_id = database.add_message(**metadata)
@@ -127,7 +133,8 @@ def test_caption_and_speaker_save_roll_back_together_and_replay_once(speaker_arr
     save()
     [message] = database.get_messages(session)
     database.update_caption_translation(
-        session, message.id, state="complete", translated_text="Bonjour"
+        session, message.id, state="complete", translated_text="Bonjour",
+        translation_completed_at="2026-12-09T12:00:05.109415+00:00",
     )
     save()
     [stored] = database.get_messages(session)
@@ -136,6 +143,8 @@ def test_caption_and_speaker_save_roll_back_together_and_replay_once(speaker_arr
     assert stored.session_person_id == message.session_person_id
     assert stored.translated_text == "Bonjour"
     assert stored.translation_state == "complete"
+    assert stored.caption_completed_at == metadata["caption_completed_at"]
+    assert stored.translation_completed_at == "2026-12-09T12:00:05.109415+00:00"
     [profile] = database.list_session_speaker_profiles(session)
     assert profile.signatures == (signature,)
     assert database.list_person_profiles()[0].signatures == (signature,)
@@ -263,6 +272,15 @@ def test_search_finds_titles_original_text_and_translations() -> None:
     assert [item.id for item in database.list_sessions("teacher")] == [lesson_id]
     assert [item.id for item in database.list_sessions("ancienne")] == [game_id]
     assert database.list_sessions("missing phrase") == []
+    assert database.list_sessions("teacher", titles_only=True) == []
+    assert [match.session_id for match in database.search_messages("teacher")] == [lesson_id]
+    assert "Hello teacher" in database.search_messages("teacher")[0].snippet
+    assert database.search_messages("teacher", session_id=game_id) == []
+    assert [match.title for match in database.search_messages("prof", session_id=lesson_id)] == ["Tuesday lesson"]
+    latest = database.search_messages("p", limit=1)[0]
+    previous = database.search_messages("p", before=latest.key)
+    assert latest.session_id == game_id
+    assert [match.session_id for match in previous] == [lesson_id]
 
 
 def test_rename_and_delete_rules_preserve_active_sessions() -> None:
@@ -402,6 +420,7 @@ def test_fresh_database_creates_complete_history_schema(tmp_path) -> None:
         translation_state="pending",
         capture_started_at="2026-12-09T12:00:01+00:00",
         capture_ended_at="2026-12-09T12:00:02+00:00",
+        caption_completed_at="2026-12-09T12:00:05.125000+00:00",
     )
     gap = database.add_audio_gap(
         session_id, 0.0, 1.0,
@@ -420,16 +439,60 @@ def test_fresh_database_creates_complete_history_schema(tmp_path) -> None:
         message = reopened.get_messages(session_id)[0]
         assert message.capture_started_at == gap.ended_at
         assert message.capture_ended_at == "2026-12-09T12:00:02+00:00"
+        assert message.caption_completed_at == "2026-12-09T12:00:05.125000+00:00"
+        assert message.translation_completed_at is None
         assert gap in reopened.get_events(session_id)
-        assert reopened.update_caption_translation(
-            session_id, message_id, state="complete", translated_text="Consultez"
+        translated_at = "2026-12-09T12:00:05.250000+00:00"
+        reopened._connection.execute(
+            """CREATE TRIGGER reject_completion_time BEFORE INSERT ON message_completion_times
+               BEGIN SELECT RAISE(ABORT, 'completion timestamp write failed'); END"""
         )
+        with pytest.raises(sqlite3.IntegrityError, match="completion timestamp write failed"):
+            reopened.update_caption_translation(
+                session_id, message_id, state="complete", translated_text="Consultez",
+                translation_completed_at=translated_at,
+            )
+        assert reopened.get_message(session_id, message_id).translation_state == "pending"
+        reopened._connection.execute("DROP TRIGGER reject_completion_time")
+        assert reopened.update_caption_translation(
+            session_id, message_id, state="complete", translated_text="Consultez",
+            translation_completed_at=translated_at,
+        )
+        assert not reopened.update_caption_translation(
+            session_id, message_id, state="complete", translated_text="Consultez",
+            translation_completed_at="2026-12-09T12:00:30.000000+00:00",
+        )
+        with reopened.reader() as reader:
+            _, (_, saved_caption) = reader.get_timeline_page(session_id).entries
+            assert saved_caption.translation_completed_at == translated_at
         assert reopened.list_sessions("searchable")[0].id == session_id
         assert reopened.list_sessions("Consultez")[0].id == session_id
         assert reopened.pending_translations(session_id) == []
     finally:
         reopened.close()
     assert not list(tmp_path.glob("*.backup*"))
+
+
+def test_version_five_history_without_completion_times_stays_readable(tmp_path):
+    database_path = tmp_path / "existing.sqlite3"
+    database = HistoryDatabase(database_path)
+    session_id = create_session(database)
+    message_id = database.add_message(
+        session_id=session_id, speaker_label="Microphone", start_offset_seconds=0,
+        end_offset_seconds=1, source_language="en", language_confidence=0.9,
+        original_text="Existing caption", target_language="fr", translated_text="Sous-titre existant",
+    )
+    database._connection.execute("DROP TABLE message_completion_times")
+    database.close()
+
+    reopened = HistoryDatabase(database_path)
+    try:
+        message = reopened.get_message(session_id, message_id)
+        assert message.translated_text == "Sous-titre existant"
+        assert message.caption_completed_at is None
+        assert message.translation_completed_at is None
+    finally:
+        reopened.close()
 
 
 @pytest.mark.parametrize("version", ["1", "6"])

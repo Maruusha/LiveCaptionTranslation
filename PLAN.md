@@ -46,6 +46,8 @@ Locate the newest app-* copy after Desktop updates; never hardcode it in the app
 Run: `.venv\Scripts\python.exe -m app.main`.
 Test: `.venv\Scripts\python.exe -m pytest`.
 
+For a separate live test, point `LIVE_CAPTION_HISTORY_PATH` at a test database under `.cache/test-audio/`. Set the override for the test process so your usual launch still opens your regular history. At the end of the run, stop capture, close the test copy normally, and verify that the process exited and released its history lock.
+
 ## Processing and controls
 
 ```text
@@ -63,7 +65,7 @@ Microphone OR selected computer output
 - Speech chunks: user maximum 5–60 seconds, default 30; silence can finish sooner. Silero defaults: threshold 0.5, 400 ms end silence, 100 ms padding, 200 ms minimum segment. Sensitivity adjusts the threshold.
 - Original captions appear in audio order. Translation and speaker results update the matching bubble and SQLite row when ready. Drain the worker results before closing a session.
 - A failed history save stops new audio and keeps up to 64 writes in memory. The app marks unsaved captions and offers **Retry saving history** after Stop. Close with unsaved changes offers **Retry**, **Keep open** or **Discard**. Caption and speaker writes roll back together and can be retried without duplicate rows.
-- Automatic mode detects each chunk's language. Manual French/English modes force the source. Translate only normalized fr/en; keep other languages original-only and count them as unsupported.
+- Automatic locks to French or English after five confident detections in a row (at least 90%). It rechecks every fifth chunk while locked and returns to detection when it finds a confident language change or three weak captions in a row. It retries the third weak chunk unless it was already a detection check. Empty results count as possible silence. Older deferred chunks use detection independently. Manual French/English keep using the selected language. Only French and English are translated.
 - Pause stops capture and finalizes VAD audio. Caption queues keep processing. Resume reuses the session, models, and speaker clusters without waiting for caption queues. Cold VAD loading can still delay the initial pause boundary.
 - Stop drains work in the background and shows an estimate. **Hide progress** hides the dialog. **Skip remaining** cancels queued work. **Translate later** finishes accepted speech, saves pending translations, and lets the active translation finish safely.
 - Shutdown waits for actual pipeline completion instead of releasing the session after a fixed model timeout. Audio/VAD failures mark it incomplete. Stop keeps the app open; accepted main-window close requests exit.
@@ -71,9 +73,11 @@ Microphone OR selected computer output
 
 ## UI and speaker behavior
 
-- Saved conversations on the left: newest first, search, date/preview/status, rename, delete/delete-all, maintenance, manual Refresh. Messages on the right show speaker, time, original, and translation.
+- Saved conversations appear on the left, newest first, with search, date, preview, status, rename, delete and maintenance controls. Messages on the right show the speaker, time, original and translation.
+- The sidebar search groups matching conversation titles and messages across history. **Search this chat** finds messages only in the open conversation. Both search originals and translations. Select a message result to jump to it.
+- **Hide** sits beside **Conversations** in the sidebar. **Show conversations** appears above the chat when the sidebar is hidden.
 - **Finish pending translate captions** translates saved originals with the local models, including after a restart. Captions whose translation failed can be retried from the same button.
-- Refresh preserves selection, search, and both scroll positions. Follow new messages only when already near the bottom; **To bottom** jumps to the latest. Clear screen affects visible captions only.
+- **Refresh chat** above the messages reloads the open conversation and updates the sidebar while preserving the selection, search and both scroll positions. New messages auto-scroll when you are near the bottom. **To bottom** jumps to the latest caption.
 - Persist source/device, language/display modes, chunk/sensitivity/voice-match controls, speaker detection, window/sidebar layout, and overlay appearance/visibility/geometry. Never start capture automatically; missing devices fall back to available ones.
 - Overlay: movable, resizable, always on top; configurable font, colours, opacity, click-through. DPI/multiple-monitor/game checks remain open.
 - Keep speakers left-aligned. Labels continue Person A…Z, AA, AB… without an application-level cap. A future explicit **You** action may right-align one speaker; never assume the first voice is the user.
@@ -89,6 +93,7 @@ Microphone OR selected computer output
 - FTS5 searches caption/translation text alongside title search. Closed-session deletion cascades through session data. Approved signatures survive conversation deletion with null provenance; delete-all preserves active sessions.
 - History search waits briefly after typing. The sidebar and chat load pages in the background. Scroll up in a conversation for older captions and timeline events. When live updates build up, visible changes refresh first and newly saved captions are recovered in bounded batches.
 - Fresh databases start at schema v5 with foreign keys, indexes, and FTS5. Startup checks the version of existing history and opens compatible files. Maintenance checks, optimizes, and vacuums healthy databases.
+- History records when each new caption and translation finishes, including translations completed later from saved history. The chat timestamp shows when that chunk of speech started.
 - Log to terminal and logs/application.log: four files total (current + three backups), 2 MiB each, about 8 MiB total. Native crash tracing follows the current log across rotation. Include lifecycle, device changes, manual refresh, drops, warnings, timings. Never log raw audio, caption text, signatures, or secrets.
 - Simple stats cover wall duration, average process CPU, memory/change/process peak, VAD timing, queues, captions, translations, speakers. CPU above 100% reflects multiple cores; peak memory belongs to the entire process.
 - Computer-audio Start has an intermittent Windows access violation. Capture a native trace if it recurs and check repeated Start and Stop with real audio.
@@ -104,8 +109,8 @@ See the [improvement plan](plan-to-improve.md) for engineering priorities and th
 | 2 — VAD | Basic milestone complete | Optional 400 vs 700 ms silence tuning |
 | 3 — Recognition | Basic milestone complete | Quality/overload tuning on this CPU |
 | 4 — Translation | Both directions run | Human quality review: names, numbers, accents, long speech, direction switching; offline test |
-| 5 — Computer audio | Browser runs pass; intermittent Start crash open | Capture native failure trace/retest; player/call, device switch/disconnect, long run, cold-start loss, game CPU/FPS and clean Stop |
-| 6 — Controls | Recent Pause/Resume/Stop runs pass | Live retest after review; queued Close/Hide progress and loaded-game Stop |
+| 5 — Computer audio | Browser runs pass. Headphone disconnect ended capture and saved the session as incomplete. Reconnect and restart worked. Intermittent Start crash open. | Capture native failure trace/retest; player/call, output switch, long run, cold-start loss, game CPU/FPS and clean Stop |
+| 6 — Controls | Live test verified Pause → Resume with Whisper still working and Pause → Stop with chunks waiting. | Check Resume with chunks still waiting, Close with backlog, Hide progress, and Stop during a game |
 | 7 — Chat/overlay | Foundation implemented | Live refresh/settings restoration, DPI/multi-monitor/game/resizing; planned WhatsApp-style redesign |
 | 8 — History | Fresh schema v5 verified | Normal-use checks and packaged database startup |
 | 9 — Session speakers | Live labels implemented | Ground-truth 2/3/4+ speakers, merges/splits, similar voices, short turns, overlap/mixed chunks |

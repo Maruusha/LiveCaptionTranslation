@@ -927,7 +927,7 @@ class SessionService:
             translated_text=result.translated_text,
             target_language=result.target_language,
             speaker=label,
-            created_at=local_timestamp(),
+            created_at=local_timestamp(timespec="microseconds"),
             capture_started_at=_capture_time(recognition.capture_origin, start),
             warning=bool(recognition.skipped or recognition.error or result.error),
             message_id=None,
@@ -959,6 +959,8 @@ class SessionService:
                 capture_started_at=caption.capture_started_at,
                 capture_ended_at=_capture_time(recognition.capture_origin, end),
                 speaker=speaker,
+                caption_completed_at=recognition.completed_at,
+                translation_completed_at=result.completed_at,
             )
             message = self._history.get_message(session_id, message_id)
             if message is None:
@@ -1010,6 +1012,7 @@ class SessionService:
             if self._history.update_caption_translation(
                 session_id, message_id, state=state,
                 translated_text=result.translated_text, error=result.error,
+                translation_completed_at=result.completed_at,
             ):
                 logger.info(
                     "Caption translation %s: message=%d, target=%s, translation=%.3fs",
@@ -1135,6 +1138,9 @@ class SessionService:
                         state=state,
                         translated_text=translated,
                         error=error_text,
+                        translation_completed_at=(
+                            local_timestamp(timespec="microseconds") if translated else None
+                        ),
                     ):
                         completed += int(error_text is None)
                         failed += int(error_text is not None)

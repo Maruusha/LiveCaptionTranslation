@@ -1,6 +1,7 @@
 """Exercise capture preparation and worker failures through the live window."""
 
 from contextlib import closing
+from datetime import datetime
 import sqlite3
 from threading import Event
 from time import monotonic, sleep
@@ -243,6 +244,11 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
         assert [caption.translation_state for caption in saved] == [
             "complete", "pending", "pending"
         ]
+        assert all(caption.caption_completed_at is not None for caption in saved)
+        assert datetime.fromisoformat(saved[0].caption_completed_at) <= datetime.fromisoformat(
+            saved[0].translation_completed_at
+        )
+        assert all(caption.translation_completed_at is None for caption in saved[1:])
         assert monitor.pipeline.translation_stats.deferred_captions == 2
         assert monitor.pipeline.translation_stats.failed_captions == 0
         assert [caption.id for caption in saved][:2] == [first_saved.id, second_saved.id]
@@ -284,6 +290,7 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
             wait_until(lambda: replay._session.saved_translation is None)
             assert before[-1].translation_state == "failed"
             assert "Translation failed" in before[-1].message_label.text()
+            assert reopened.get_messages(session_id)[-1].translation_completed_at is None
             assert button.isEnabled()
             button.click()
             wait_until(lambda: replay._session.saved_translation is None)
@@ -296,9 +303,17 @@ def test_originals_appear_first_and_deferred_translations_survive_restart(
                 ("Third caption", "en", "fr"),
                 ("Third caption", "en", "fr"),
             ]
-            assert [caption.id for caption in reopened.get_messages(session_id)] == [
-                caption.id for caption in saved
+            translated = reopened.get_messages(session_id)
+            assert [caption.id for caption in translated] == [caption.id for caption in saved]
+            assert [caption.caption_completed_at for caption in translated] == [
+                caption.caption_completed_at for caption in saved
             ]
+            assert translated[0].translation_completed_at == saved[0].translation_completed_at
+            assert all(
+                datetime.fromisoformat(caption.caption_completed_at)
+                <= datetime.fromisoformat(caption.translation_completed_at)
+                for caption in translated
+            )
             assert [item.id for item in reopened.list_sessions("Troisieme")] == [session_id]
             assert not button.isEnabled()
         finally:
