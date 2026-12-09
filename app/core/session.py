@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import logging
 import sqlite3
 from threading import Event, Lock, Thread
 from time import monotonic
+from uuid import uuid4
 
 import numpy as np
 
@@ -31,7 +32,9 @@ from app.core.state import (
     WorkerStage,
     notify_worker,
 )
-from app.history.database import HistoryDatabase, HistoryEvent, local_timestamp
+from app.history.database import (
+    CaptionSpeaker, HistoryDatabase, HistoryEvent, PersonVoiceSignature, local_timestamp,
+)
 from app.speakers.diarization import person_label
 from app.speakers.identification import (
     SPEAKER_MODEL_NAME,
@@ -46,6 +49,7 @@ logger = logging.getLogger(__name__)
 DEVICE_WAIT_NOTICE_SECONDS = 5.0
 WORKER_WAIT_NOTICE_SECONDS = 30.0
 MAX_CAPTION_VIEW_EVENTS = 64
+MAX_PENDING_HISTORY_WRITES = 64
 CAPTION_VIEW_BATCH = 32
 CaptionResult = TranslationResult | OriginalCaption | CaptionSpeakerUpdate | AudioGap
 
@@ -168,6 +172,7 @@ class CaptionAdded:
     message_id: int | None
     translation_state: str
     session_person_id: int | None
+    save_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +212,12 @@ class CaptionHistoryRefresh:
 CaptionViewEvent = CaptionAdded | CaptionTranslated | CaptionSpeakerChanged | HistoryEvent
 
 
+@dataclass(frozen=True, slots=True)
+class PendingHistoryWrite:
+    save: Callable[[], CaptionViewEvent | None]
+    caption: CaptionAdded | None
+
+
 SessionEvent = (
     CapturePreparing | CaptureStarted | CaptureStopping | CaptureEnded
     | SessionNotice | CaptionViewEvent | CaptionHistoryRefresh
@@ -240,8 +251,11 @@ class SessionService:
         self._cleanup_request: StopRequest | None = None
         self.history_session_id: int | None = None
         self.saved_translation: SavedTranslationRun | None = None
+        self.history_retry: Thread | None = None
         self._caption_write_lock = Lock()
         self._caption_view_lock = Lock()
+        self._pending_history: dict[tuple[int, str, str], PendingHistoryWrite] = {}
+        self._lost_history_writes = 0
         self._caption_view_events: deque[CaptionViewEvent] = deque()
         self._caption_refresh: CaptionHistoryRefresh | None = None
         self._caption_notice: str | None = None
@@ -257,7 +271,9 @@ class SessionService:
         return CaptureControls(
             state=self.state,
             owns_capture=self.capture is not None,
-            device_available=device_available and self.saved_translation is None,
+            device_available=(
+                device_available and self.saved_translation is None and self.history_retry is None
+            ),
             cancelling=(
                 self.start_operation is not None and self.start_operation.cancelled.is_set()
             ),
@@ -514,13 +530,16 @@ class SessionService:
             return
 
         if session_id is not None:
-            try:
-                self._history.finish_session(
-                    session_id, status="incomplete" if error is not None else "completed"
+            status = "incomplete" if error is not None else "completed"
+            ended_at = local_timestamp()
+            with self._caption_write_lock:
+                self._write_history(
+                    session_id, "Session finish", "",
+                    lambda: self._history.finish_session(
+                        session_id, status=status, ended_at=ended_at
+                    ),
                 )
-            except sqlite3.Error:
-                logger.exception("Caption history session could not be finished")
-                self._on_event(SessionNotice(status="History database error"))
+            self.drain_captions()
         self.history_session_id = None
         self.capture = None
         self._runtime.transition(RuntimeState.ERROR if error is not None else RuntimeState.IDLE)
@@ -640,6 +659,98 @@ class SessionService:
         finally:
             self._wake_caption_view()
 
+    def pending_history_counts(self) -> tuple[int, int]:
+        with self._caption_view_lock:
+            return len(self._pending_history), self._lost_history_writes
+
+    def unsaved_captions(self, session_id: int) -> list[CaptionAdded]:
+        with self._caption_view_lock:
+            return [
+                write.caption
+                for (owner, _, _), write in self._pending_history.items()
+                if owner == session_id and write.caption is not None
+            ]
+
+    def discard_pending_history(self, session_ids: set[int]) -> None:
+        with self._caption_write_lock, self._caption_view_lock:
+            for key in list(self._pending_history):
+                if key[0] in session_ids:
+                    del self._pending_history[key]
+
+    def start_history_retry(self, notify_finished: Callable[[int], None]) -> bool:
+        pending, _ = self.pending_history_counts()
+        if not pending or self.capture is not None or self.history_retry or self.saved_translation:
+            return False
+        self.history_retry = Thread(
+            target=self._retry_history_writes, args=(notify_finished,), name="history-save-retry"
+        )
+        try:
+            self.history_retry.start()
+        except RuntimeError:
+            logger.exception("Could not start history save retry")
+            notify_finished(0)
+        return True
+
+    def _retry_history_writes(self, notify_finished: Callable[[int], None]) -> None:
+        saved = 0
+        try:
+            with self._caption_write_lock:
+                # Preserve insertion order so an original is stored before its updates.
+                for key, write in list(self._pending_history.items()):
+                    try:
+                        write.save()
+                    except sqlite3.Error:
+                        logger.exception("History retry failed for %s in session %d", key[1], key[0])
+                        # The database may still be locked or full. One click is one attempt.
+                        break
+                    with self._caption_view_lock:
+                        del self._pending_history[key]
+                    saved += 1
+        finally:
+            notify_finished(saved)
+
+    def finish_history_retry(self) -> None:
+        if self.history_retry is not None and self.history_retry.ident is not None:
+            self.history_retry.join()
+        self.history_retry = None
+
+    def _write_history(
+        self,
+        session_id: int,
+        kind: str,
+        chunk_key: str,
+        save: Callable[[], CaptionViewEvent | None],
+        *,
+        unsaved_caption: CaptionAdded | None = None,
+    ) -> None:
+        """Commit a write or retain it for retry with its original session ID."""
+        key = (session_id, kind, chunk_key)
+        if key in self._pending_history:
+            return
+        if (session_id, "Caption", chunk_key) in self._pending_history:
+            self._queue_caption_notice("History save pending")
+        else:
+            try:
+                event = save()
+            except sqlite3.Error:
+                logger.exception("%s could not be saved to local history", kind)
+                self._queue_caption_notice(
+                    f"{kind} history save failed", save_failed=kind != "Session finish"
+                )
+            else:
+                if event is not None:
+                    self._queue_caption_event(event)
+                return
+        with self._caption_view_lock:
+            retained = len(self._pending_history) < MAX_PENDING_HISTORY_WRITES
+            if retained:
+                self._pending_history[key] = PendingHistoryWrite(save, unsaved_caption)
+            else:
+                self._lost_history_writes += 1
+                logger.error("History retry buffer full. Could not retain %s in session %d", kind, session_id)
+        if retained and unsaved_caption is not None:
+            self._queue_caption_event(unsaved_caption)
+
     def _wake_caption_view(self) -> None:
         with self._caption_view_lock:
             if self._caption_wake_pending or not (
@@ -718,7 +829,7 @@ class SessionService:
             self._present_caption_result(event)
         if notice is not None:
             if omitted:
-                notice += f". {omitted} unsaved captions could not be kept."
+                notice += f". {omitted} captions could not be shown live."
             self._present_caption_result(SessionNotice(status=notice))
         return more
 
@@ -742,22 +853,22 @@ class SessionService:
             self._save_live_caption(result)
 
     def _record_audio_gap(self, gap: AudioGap) -> None:
-        if self.history_session_id is None:
+        session_id = self.history_session_id
+        if session_id is None:
             return
         start = gap.start_sample / VAD_SAMPLE_RATE
         end = gap.end_sample / VAD_SAMPLE_RATE
-        try:
-            event = self._history.add_audio_gap(
-                self.history_session_id, start, end,
-                _capture_time(gap.capture_origin, start) or local_timestamp(),
-                _capture_time(gap.capture_origin, end),
-            )
-        except sqlite3.Error:
-            logger.exception("Audio gap could not be saved to local history")
-            self._queue_caption_notice("Audio gap history save failed", save_failed=True)
-            return
-        logger.info("Audio gap saved at %.3fs through %.3fs", start, end)
-        self._queue_caption_event(event)
+        occurred_at = _capture_time(gap.capture_origin, start) or local_timestamp()
+        ended_at = _capture_time(gap.capture_origin, end)
+
+        def save() -> HistoryEvent:
+            event = self._history.add_audio_gap(session_id, start, end, occurred_at, ended_at)
+            logger.info("Audio gap saved at %.3fs through %.3fs", start, end)
+            return event
+
+        self._write_history(
+            session_id, "Audio gap", f"{gap.start_sample}:{gap.end_sample}", save,
+        )
 
     def _save_live_caption(
         self, result: TranslationResult, *, translation_state: str | None = None
@@ -766,38 +877,77 @@ class SessionService:
         if recognition.live_chunk_key is not None and translation_state is None:
             self._apply_live_translation(result)
             return
-        created_at = local_timestamp()
-        warning = bool(recognition.skipped or recognition.error or result.error)
-        speaker_label, session_person_id, message_id = self._save_caption_to_history(
-            result, created_at, translation_state
-        )
-        original_text = recognition.text or "[no speech recognized]"
-        self._queue_caption_event(CaptionAdded(
-            original_text=original_text,
-            source_language=recognition.language,
-            translated_text=result.translated_text,
-            target_language=result.target_language,
-            speaker=speaker_label,
-            created_at=created_at,
-            capture_started_at=_capture_time(
-                recognition.capture_origin, recognition.start_sample / VAD_SAMPLE_RATE
-            ),
-            warning=warning,
-            message_id=message_id,
-            translation_state=translation_state or "none",
-            session_person_id=session_person_id,
-        ))
-
         if recognition.skipped or recognition.error:
             self._queue_caption_notice("Caption warning")
         elif result.error:
             self._queue_caption_notice("Translation warning")
-        logger.info(
-            "Caption saved: source=%s, target=%s, original characters=%d, recognition=%.3fs",
-            recognition.language or "unknown",
-            result.target_language or "unavailable",
-            len(recognition.text),
-            recognition.processing_seconds,
+        session_id = self.history_session_id
+        start = recognition.start_sample / VAD_SAMPLE_RATE
+        end = recognition.end_sample / VAD_SAMPLE_RATE
+        label, speaker = self._caption_speaker(result.speaker)
+        caption = CaptionAdded(
+            original_text=recognition.text or "[no speech recognized]",
+            source_language=recognition.language,
+            translated_text=result.translated_text,
+            target_language=result.target_language,
+            speaker=label,
+            created_at=local_timestamp(),
+            capture_started_at=_capture_time(recognition.capture_origin, start),
+            warning=bool(recognition.skipped or recognition.error or result.error),
+            message_id=None,
+            translation_state=translation_state or ("complete" if result.translated_text else "none"),
+            session_person_id=None,
+        )
+        if session_id is None:
+            self._queue_caption_event(caption)
+            return
+
+        key = recognition.live_chunk_key or uuid4().hex
+
+        def save() -> CaptionAdded:
+            message_id = self._history.add_message(
+                session_id=session_id,
+                speaker_label=label,
+                start_offset_seconds=start,
+                end_offset_seconds=end,
+                source_language=caption.source_language,
+                language_confidence=recognition.language_probability,
+                original_text=caption.original_text,
+                target_language=caption.target_language,
+                translated_text=caption.translated_text,
+                warning=caption.warning,
+                error_text=recognition.error or result.error,
+                created_at=caption.created_at,
+                live_chunk_key=key,
+                translation_state=caption.translation_state,
+                capture_started_at=caption.capture_started_at,
+                capture_ended_at=_capture_time(recognition.capture_origin, end),
+                speaker=speaker,
+            )
+            message = self._history.get_message(session_id, message_id)
+            if message is None:
+                raise sqlite3.DatabaseError("The saved caption could not be read.")
+            logger.info(
+                "Caption saved: message=%d, source=%s, target=%s, original characters=%d, recognition=%.3fs",
+                message_id, message.source_language or "unknown", message.target_language or "unavailable",
+                len(recognition.text), recognition.processing_seconds,
+            )
+            return CaptionAdded(
+                original_text=message.original_text,
+                source_language=message.source_language,
+                translated_text=message.translated_text,
+                target_language=message.target_language,
+                speaker=message.speaker_label,
+                created_at=message.created_at,
+                capture_started_at=message.capture_started_at,
+                warning=message.warning,
+                message_id=message_id,
+                translation_state=message.translation_state,
+                session_person_id=message.session_person_id,
+            )
+
+        self._write_history(
+            session_id, "Caption", key, save, unsaved_caption=replace(caption, save_key=key)
         )
 
     def _apply_live_translation(self, result: TranslationResult) -> None:
@@ -816,132 +966,73 @@ class SessionService:
             state = "failed"
         else:
             return
-        try:
+
+        def save() -> CaptionTranslated | None:
             message_id = self._history.live_caption_id(session_id, key)
-            if message_id is None or not self._history.update_caption_translation(
-                session_id,
-                message_id,
-                state=state,
-                translated_text=result.translated_text,
-                error=result.error,
+            if message_id is None:
+                return None
+            if self._history.update_caption_translation(
+                session_id, message_id, state=state,
+                translated_text=result.translated_text, error=result.error,
             ):
-                return
-        except sqlite3.Error:
-            logger.exception("Translation could not be saved to local history")
-            self._queue_caption_notice("Translation history save failed", save_failed=True)
-            return
-        warning = result.error is not None
-        self._queue_caption_event(CaptionTranslated(
-            session_id, message_id, result.translated_text, state, warning
-        ))
-        logger.info(
-            "Caption translation %s: message=%d, target=%s, translation=%.3fs",
-            state, message_id, result.target_language, result.processing_seconds,
-        )
+                logger.info(
+                    "Caption translation %s: message=%d, target=%s, translation=%.3fs",
+                    state, message_id, result.target_language, result.processing_seconds,
+                )
+                return CaptionTranslated(
+                    session_id, message_id, result.translated_text, state, result.error is not None
+                )
+            # A replay can follow a committed update whose result was never delivered.
+            message = self._history.get_message(session_id, message_id)
+            if message is None:
+                return None
+            return CaptionTranslated(
+                session_id, message_id, message.translated_text, message.translation_state, message.warning
+            )
+
+        self._write_history(session_id, "Translation", key, save)
 
     def _apply_live_speaker(self, result: CaptionSpeakerUpdate) -> None:
         session_id = self.history_session_id
         if session_id is None:
             return
-        try:
+        label, speaker = self._caption_speaker(result.speaker)
+
+        def save() -> CaptionSpeakerChanged | None:
             message_id = self._history.live_caption_id(session_id, result.chunk_key)
             if message_id is None:
-                return
-            speaker_label, session_person_id = self._save_speaker_identity(
-                session_id, result.speaker
-            )
-            self._history.update_caption_speaker(
-                session_id, message_id, speaker_label, session_person_id
-            )
-        except sqlite3.Error:
-            logger.exception("Caption speaker could not be saved to local history")
-            self._queue_caption_notice("Speaker history save failed", save_failed=True)
-            return
-        self._queue_caption_event(CaptionSpeakerChanged(
-            session_id, message_id, speaker_label, session_person_id
-        ))
+                return None
+            message = self._history.update_caption_speaker(session_id, message_id, label, speaker)
+            if message is None:
+                return None
+            return CaptionSpeakerChanged(session_id, message_id, message.speaker_label, message.session_person_id)
 
-    def _save_speaker_identity(
-        self, session_id: int | None, speaker: SpeakerIdentification | None
-    ) -> tuple[str, int | None]:
-        source_label = self.capture.label if self.capture is not None else "Speaker"
-        speaker_label = speaker.label if speaker is not None else source_label
-        session_person_id: int | None = None
-        if session_id is not None and speaker is not None and speaker.session_speaker_index is not None:
-            try:
-                session_person_id = self._history.upsert_session_person(
-                    session_id=session_id,
-                    session_label=person_label(speaker.session_speaker_index),
-                    person_id=speaker.remembered_person_id,
-                    confidence=speaker.confidence,
-                )
-                if speaker.embedding is not None:
-                    embedding = np.asarray(speaker.embedding, dtype="<f4")
-                    self._history.add_session_voice_signature(
-                        session_person_id=session_person_id,
-                        embedding=embedding.tobytes(),
-                        model_name=SPEAKER_MODEL_NAME,
-                        model_version=SPEAKER_MODEL_VERSION,
-                        dimensions=embedding.size,
-                        quality_score=speaker.confidence,
-                    )
-                session_person = self._history.get_session_person(
-                    session_person_id
-                )
-                if session_person and session_person.display_name:
-                    speaker_label = session_person.display_name
-            except (sqlite3.Error, ValueError):
-                logger.exception("Speaker signature could not be saved")
-                session_person_id = None
-        return speaker_label, session_person_id
+        self._write_history(session_id, "Speaker", result.chunk_key, save)
 
-    def _save_caption_to_history(
-        self,
-        result: TranslationResult,
-        created_at: str,
-        translation_state: str | None,
-    ) -> tuple[str, int | None, int | None]:
-        session_id = self.history_session_id
-        speaker_label, session_person_id = self._save_speaker_identity(
-            session_id, result.speaker
+    def _caption_speaker(
+        self, speaker: SpeakerIdentification | None
+    ) -> tuple[str, CaptionSpeaker | None]:
+        if speaker is None:
+            return (self.capture.label if self.capture is not None else "Speaker"), None
+        if speaker.session_speaker_index is None:
+            return speaker.label, None
+        signature = None
+        if speaker.embedding is not None:
+            embedding = np.asarray(speaker.embedding, dtype="<f4")
+            signature = PersonVoiceSignature(
+                embedding.tobytes(), SPEAKER_MODEL_NAME, SPEAKER_MODEL_VERSION,
+                embedding.size, speaker.confidence,
+            )
+        return speaker.label, CaptionSpeaker(
+            speaker.label, person_label(speaker.session_speaker_index),
+            speaker.remembered_person_id, speaker.confidence, signature,
         )
-        if session_id is None:
-            return speaker_label, session_person_id, None
-        recognition = result.recognition
-        start_offset = recognition.start_sample / VAD_SAMPLE_RATE
-        end_offset = recognition.end_sample / VAD_SAMPLE_RATE
-        try:
-            message_id = self._history.add_message(
-                session_id=session_id,
-                session_person_id=session_person_id,
-                speaker_label=speaker_label,
-                start_offset_seconds=start_offset,
-                end_offset_seconds=end_offset,
-                source_language=recognition.language,
-                language_confidence=recognition.language_probability,
-                original_text=recognition.text or "[no speech recognized]",
-                target_language=result.target_language,
-                translated_text=result.translated_text,
-                warning=bool(
-                    recognition.skipped or recognition.error or result.error
-                ),
-                error_text=recognition.error or result.error,
-                created_at=created_at,
-                live_chunk_key=recognition.live_chunk_key,
-                translation_state=translation_state,
-                capture_started_at=_capture_time(recognition.capture_origin, start_offset),
-                capture_ended_at=_capture_time(recognition.capture_origin, end_offset),
-            )
-        except sqlite3.Error:
-            logger.exception("Caption could not be saved to local history")
-            self._queue_caption_notice("Caption history save failed", save_failed=True)
-            message_id = None
-        return speaker_label, session_person_id, message_id
 
     def can_translate_saved(self, session_id: int) -> bool:
         return (
             self.capture is None
             and self.saved_translation is None
+            and self.history_retry is None
             and self._history.has_pending_translations(session_id)
         )
 

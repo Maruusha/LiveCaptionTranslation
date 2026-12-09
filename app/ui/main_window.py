@@ -3,10 +3,11 @@
 from collections.abc import Callable
 from datetime import datetime
 import logging
+from pathlib import Path
 import sqlite3
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QLockFile, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QFont, QStandardItemModel
 from PySide6.QtMultimedia import QMediaDevices
 from PySide6.QtWidgets import (
@@ -65,7 +66,9 @@ from app.core.session import (
     StopRequest,
 )
 from app.core.state import CaptureControls, RuntimeState, WorkerFailure
-from app.history.database import HistoryDatabase, HistoryEvent, HistoryMessage
+from app.history.database import (
+    HistoryDatabase, HistoryEvent, HistoryMessage, configured_history_path,
+)
 from app.speech.recognition import RecognitionStats
 from app.speakers.diarization import person_index
 from app.speakers.identification import (
@@ -129,6 +132,10 @@ LoopbackMonitorFactory = Callable[
 logger = logging.getLogger(__name__)
 
 
+class HistoryInUseError(RuntimeError):
+    """Another application instance owns the history database."""
+
+
 class MainWindow(QMainWindow):
     """Application shell for local microphone captions and translation."""
 
@@ -140,6 +147,7 @@ class MainWindow(QMainWindow):
     speech_segment_received = Signal(object)
     caption_received = Signal(object)
     queued_captions_ready = Signal()
+    history_retry_finished = Signal(int)
     saved_translation_updated = Signal(int, int, object, str, bool)
     saved_translation_finished = Signal(object, int, int, bool)
     application_exit_requested = Signal()
@@ -156,10 +164,38 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self._owns_history = history_database is None
-        self._history = HistoryDatabase() if history_database is None else history_database
+        path = configured_history_path() if history_database is None else history_database.path
+        self._history_lock: QLockFile | None = None
+        if path and path != ":memory:":
+            database_path = Path(path).resolve()
+            try:
+                database_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise sqlite3.OperationalError(str(error)) from error
+            lock = QLockFile(f"{database_path}.lock")
+            lock.setStaleLockTime(0)
+            if not lock.tryLock(0):
+                if lock.error() == QLockFile.LockError.LockFailedError:
+                    raise HistoryInUseError("Another instance is using this conversation history.")
+                raise sqlite3.OperationalError(f"Could not lock the history file {database_path}")
+            self._history_lock = lock
+        history = history_database
+        try:
+            if history is None:
+                history = HistoryDatabase()
+            recovered_sessions = history.recover_interrupted_sessions()
+        except Exception:
+            if self._owns_history and history is not None:
+                history.close()
+            if self._history_lock is not None:
+                self._history_lock.unlock()
+            raise
+        self._history = history
         self._close_completed = False
+        self._close_after_history_retry = False
+        self._unsaved_close_dialog: QMessageBox | None = None
+        self._discard_history_on_close = False
         self._interface_settings = interface_settings or create_interface_settings()
-        recovered_sessions = self._history.recover_interrupted_sessions()
         if recovered_sessions:
             logger.info(
                 "Recovered %d interrupted caption session(s)",
@@ -168,6 +204,7 @@ class MainWindow(QMainWindow):
         self._viewing_history_session_id: int | None = None
         self._showing_live_conversation = False
         self._live_has_audio_gaps = False
+        self._overlay_caption_time: float | None = None
         self._caption_history_to_render: CaptionHistoryRefresh | None = None
         self._history_search_text = ""
         self._device_provider = device_provider or list_input_devices
@@ -208,6 +245,9 @@ class MainWindow(QMainWindow):
         self.caption_received.connect(self._show_caption)
         self.queued_captions_ready.connect(
             self._drain_queued_captions, Qt.ConnectionType.QueuedConnection
+        )
+        self.history_retry_finished.connect(
+            self._finish_history_retry, Qt.ConnectionType.QueuedConnection
         )
         self.saved_translation_updated.connect(
             self._update_visible_translation, Qt.ConnectionType.QueuedConnection
@@ -511,6 +551,14 @@ class MainWindow(QMainWindow):
         chat_layout.addWidget(
             self.finish_pending_translations_button, alignment=Qt.AlignmentFlag.AlignLeft
         )
+        self.history_save_status = QLabel()
+        self.history_save_status.setWordWrap(True)
+        self.history_save_status.hide()
+        chat_layout.addWidget(self.history_save_status)
+        self.retry_history_button = QPushButton("Retry saving history")
+        self.retry_history_button.clicked.connect(self._start_history_retry)
+        self.retry_history_button.hide()
+        chat_layout.addWidget(self.retry_history_button, alignment=Qt.AlignmentFlag.AlignLeft)
         chat_layout.addWidget(self.caption_chat, stretch=1)
 
         self.conversation_sidebar = ConversationSidebar()
@@ -693,6 +741,7 @@ class MainWindow(QMainWindow):
         }.get(state, "Stop")
         self.stop_button.setText("Cancelling…" if controls.cancelling else stop_text)
         self._render_saved_translation_button()
+        self._render_history_retry()
 
     def _render_capture_state(self) -> None:
         status = {
@@ -711,21 +760,16 @@ class MainWindow(QMainWindow):
     ) -> None:
         if selected_key is None:
             selected_key = self.conversation_sidebar.selected_key()
-        all_sessions = self._history.list_sessions()
-        sessions = (
-            self._history.list_sessions(self._history_search_text)
-            if self._history_search_text
-            else all_sessions
-        )
         active_session_id = self._session.history_session_id
         sessions = [
-            session for session in sessions if session.id != active_session_id
+            session for session in self._history.list_sessions(self._history_search_text)
+            if session.id != active_session_id
         ]
         has_saved_sessions = any(
-            session.id != active_session_id
-            and session.status in {"completed", "incomplete"}
-            for session in all_sessions
+            session.status in {"completed", "incomplete"} for session in sessions
         )
+        if self._history_search_text and not has_saved_sessions:
+            has_saved_sessions = self._history.has_closed_sessions(excluding=active_session_id)
         self.conversation_sidebar.set_sessions(
             sessions,
             show_live=self._session.history_session_id is not None,
@@ -775,15 +819,18 @@ class MainWindow(QMainWindow):
     ) -> None:
         self.caption_chat.begin_reload()
         timeline: list[
-            tuple[float, int, int, str, HistoryMessage | HistoryEvent]
+            tuple[float, int, int, HistoryMessage | HistoryEvent | CaptionAdded]
         ] = []
+        unsaved = {
+            caption.save_key: caption for caption in self._session.unsaved_captions(session_id)
+        }
         for message in self._history.get_messages(session_id):
+            unsaved.pop(message.live_chunk_key, None)
             timeline.append(
                 (
                     self._history_sort_time(message.capture_started_at or message.created_at),
                     1,
                     message.id,
-                    "message",
                     message,
                 )
             )
@@ -795,19 +842,26 @@ class MainWindow(QMainWindow):
                     self._history_sort_time(event.occurred_at),
                     0 if event.event_type == "resume" else 2,
                     event.id,
-                    "event",
                     event,
                 )
             )
+        for index, caption in enumerate(unsaved.values()):
+            timeline.append((
+                self._history_sort_time(caption.capture_started_at or caption.created_at),
+                1, index, caption,
+            ))
         timeline.sort(key=lambda item: item[:3])
-        for _occurred_at, _priority, _item_id, kind, item in timeline:
-            if kind == "event" and isinstance(item, HistoryEvent):
+        for occurred_at, priority, _item_id, item in timeline:
+            if isinstance(item, HistoryEvent):
                 self.caption_chat.add_event(
                     self._history_event_label(item),
                     self._history_message_time(item.occurred_at),
+                    timeline_key=(occurred_at, priority),
                 )
             elif isinstance(item, HistoryMessage):
                 self._append_history_message(item)
+            else:
+                self._present_caption(item, history_reload=True)
         self.caption_chat.finish_reload(scroll_position)
         self._render_saved_translation_button()
 
@@ -823,6 +877,7 @@ class MainWindow(QMainWindow):
             session_person_id=message.session_person_id,
             message_id=message.id,
             translation_state=message.translation_state,
+            timeline_time=self._history_sort_time(message.capture_started_at or message.created_at),
         )
         if (
             bubble.translated_text != message.translated_text
@@ -855,6 +910,46 @@ class MainWindow(QMainWindow):
         button.setEnabled(
             saved and self._session.can_translate_saved(session_id)
         )
+
+    def _render_history_retry(self) -> None:
+        pending, lost = self._session.pending_history_counts()
+        saving = self._session.history_retry is not None
+        status = []
+        if pending:
+            if saving:
+                status.append("Retrying history saves…")
+            else:
+                status.append(f"Unsaved history changes: {pending}. Retry before closing the app.")
+        if lost:
+            status.append(f"Could not keep {lost} history changes because the retry buffer was full.")
+        self.history_save_status.setText(" ".join(status))
+        self.history_save_status.setVisible(bool(status))
+        self.retry_history_button.setVisible(bool(pending))
+        self.retry_history_button.setEnabled(
+            not saving and self._session.capture is None and self._session.saved_translation is None
+        )
+
+    def _start_history_retry(self) -> None:
+        if self._session.start_history_retry(self.history_retry_finished.emit):
+            self._render_capture_controls()
+
+    def _finish_history_retry(self, saved: int) -> None:
+        self._session.finish_history_retry()
+        session_id = self._viewing_history_session_id
+        if saved:
+            position = self.caption_chat.verticalScrollBar().value()
+            self._refresh_conversation_sidebar(self.conversation_sidebar.selected_key())
+            if session_id is not None:
+                self._show_saved_conversation(session_id, scroll_position=position)
+        self._render_capture_controls()
+        pending, _ = self._session.pending_history_counts()
+        self.statusBar().showMessage(
+            "Some history changes still need to be saved." if pending else "History saved."
+        )
+        if self._close_after_history_retry:
+            self._close_after_history_retry = False
+            if not pending:
+                self.close()
 
     def _start_saved_translation(self) -> None:
         session_id = self._viewing_history_session_id
@@ -962,13 +1057,15 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Conversation renamed")
 
     def _delete_conversation(self, session_id: int) -> None:
+        if self._session.history_retry is not None:
+            return
         session = self._history.get_session(session_id)
         if session is None:
             return
         choice = QMessageBox.question(
             self,
             "Delete conversation",
-            f'Delete "{session.title}" and all of its saved captions?\n\n'
+            f'Delete "{session.title}" and all of its captions?\n\n'
             "This cannot be undone.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -980,6 +1077,8 @@ class MainWindow(QMainWindow):
         except (sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Delete failed", str(error))
             return
+        self._session.discard_pending_history({session_id})
+        self._render_history_retry()
         if self._viewing_history_session_id == session_id:
             self._viewing_history_session_id = None
             self._showing_live_conversation = False
@@ -992,6 +1091,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Conversation deleted")
 
     def _delete_all_conversations(self) -> None:
+        if self._session.history_retry is not None:
+            return
         choice = QMessageBox.question(
             self,
             "Delete all history",
@@ -1004,10 +1105,16 @@ class MainWindow(QMainWindow):
         if choice != QMessageBox.StandardButton.Yes:
             return
         try:
+            closed = {
+                session.id for session in self._history.list_sessions()
+                if session.status in {"completed", "incomplete"}
+            }
             deleted = self._history.delete_all_closed_sessions()
         except sqlite3.Error as error:
             QMessageBox.warning(self, "Delete failed", str(error))
             return
+        self._session.discard_pending_history(closed)
+        self._render_history_retry()
         if (
             self._viewing_history_session_id is not None
             and self._viewing_history_session_id != self._session.history_session_id
@@ -1377,6 +1484,7 @@ class MainWindow(QMainWindow):
 
     def _present_session_event(self, event: SessionEvent) -> None:
         if isinstance(event, SessionNotice):
+            self._render_history_retry()
             if event.device is not None:
                 self.device_status.setText(event.device)
             if event.status is not None:
@@ -1435,6 +1543,7 @@ class MainWindow(QMainWindow):
             self.speech_turn_status.setText("Completed speech chunks: 0")
             self.caption_chat.clear_messages()
             self.caption_overlay.clear_message()
+            self._overlay_caption_time = None
             self.performance_summary.setText("Measuring performance…")
         self._performance_timer.start()
 
@@ -1740,6 +1849,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Audio gaps recorded in conversation history")
         message = self._history.get_latest_message(event.session_id)
         if message is not None:
+            caption_time = self._history_sort_time(message.capture_started_at or message.created_at)
+            if self._overlay_caption_time is not None and caption_time < self._overlay_caption_time:
+                return
+            self._overlay_caption_time = caption_time
             self.caption_overlay.set_message(
                 original_text=message.original_text,
                 source_language=message.source_language,
@@ -1777,7 +1890,8 @@ class MainWindow(QMainWindow):
         else:
             self._caption_history_to_render = None
 
-    def _present_caption(self, event: CaptionAdded) -> None:
+    def _present_caption(self, event: CaptionAdded, *, history_reload: bool = False) -> None:
+        caption_time = self._history_sort_time(event.capture_started_at or event.created_at)
         message = dict(
             original_text=event.original_text,
             source_language=event.source_language,
@@ -1789,13 +1903,23 @@ class MainWindow(QMainWindow):
             message_id=event.message_id,
             translation_state=event.translation_state,
         )
-        if self._showing_live_conversation:
-            self.caption_chat.add_message(**message, session_person_id=event.session_person_id)
+        if self._showing_live_conversation or history_reload:
+            self.caption_chat.add_message(
+                **message, session_person_id=event.session_person_id, save_key=event.save_key,
+                timeline_time=caption_time,
+            )
+        if history_reload:
+            return
         current_overlay_id = self.caption_overlay.message_id
         if (
-            event.message_id is None or current_overlay_id is None
-            or event.message_id > current_overlay_id
+            self._overlay_caption_time is None or caption_time > self._overlay_caption_time
+            or (
+                caption_time == self._overlay_caption_time
+                and (event.message_id is None or current_overlay_id is None
+                     or event.message_id > current_overlay_id)
+            )
         ):
+            self._overlay_caption_time = caption_time
             self.caption_overlay.set_message(**message)
 
     def _update_visible_translation(
@@ -2107,6 +2231,7 @@ class MainWindow(QMainWindow):
     def _clear_caption_screen(self) -> None:
         self.caption_chat.clear_messages()
         self.caption_overlay.clear_message()
+        self._overlay_caption_time = None
         logger.info("Visible caption messages cleared")
         self.statusBar().showMessage("Caption screen cleared")
 
@@ -2161,6 +2286,16 @@ class MainWindow(QMainWindow):
                 f"{recognition_stats.queued_segments} queued  |  "
                 f"{recognition_stats.failed_segments} failed"
             )
+            if getattr(recognition_stats, "deferred_segments", 0):
+                summary += (
+                    f"  |  {recognition_stats.deferred_segments} older chunks waiting"
+                    f" ({recognition_stats.deferred_audio_seconds:.1f}s)"
+                )
+        deferred_ranges = getattr(recognition_stats, "deferred_ranges", ())
+        self.performance_summary.setToolTip("\n".join(
+            f"{start:.1f}–{end:.1f}s waiting for recognition"
+            for start, end in deferred_ranges
+        ))
         if translation_stats is not None:
             summary += (
                 f"\nTranslation: {translation_stats.completed_captions} completed  |  "
@@ -2292,10 +2427,47 @@ class MainWindow(QMainWindow):
             "Computer audio devices changed; the list will refresh after capture stops"
         )
 
+    def _confirm_unsaved_history_close(self, count: int) -> None:
+        if self._unsaved_close_dialog is not None:
+            self._unsaved_close_dialog.raise_()
+            return
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "Unsaved history",
+                             f"{count} history changes still need to be saved.", parent=self)
+        retry = dialog.addButton("Retry", QMessageBox.ButtonRole.AcceptRole)
+        keep = dialog.addButton("Keep open", QMessageBox.ButtonRole.RejectRole)
+        discard = dialog.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+        dialog.setDefaultButton(keep)
+        dialog.setEscapeButton(keep)
+        dialog.setInformativeText("Retry saving your history before closing, or discard the unsaved changes.")
+
+        def finish(_result: int) -> None:
+            self._unsaved_close_dialog = None
+            clicked = dialog.clickedButton()
+            dialog.deleteLater()
+            if clicked is retry:
+                if self._session.start_history_retry(self.history_retry_finished.emit):
+                    self._close_after_history_retry = True
+                    self._render_capture_controls()
+            elif clicked is discard:
+                self._discard_history_on_close = True
+                try:
+                    self.close()
+                finally:
+                    self._discard_history_on_close = False
+
+        self._unsaved_close_dialog = dialog
+        dialog.finished.connect(finish)
+        dialog.open()
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Release audio asynchronously before allowing the window to close."""
         if self._close_completed:
             super().closeEvent(event)
+            return
+        if self._session.history_retry is not None:
+            event.ignore()
+            self._close_after_history_retry = True
+            self.statusBar().showMessage("Waiting for the history save to finish…")
             return
         if self._session.saved_translation is not None:
             event.ignore()
@@ -2306,6 +2478,11 @@ class MainWindow(QMainWindow):
             event.ignore()
             self._stop_microphone(StopRequest(close_window=True))
             return
+        pending, _ = self._session.pending_history_counts()
+        if pending and not self._discard_history_on_close:
+            event.ignore()
+            self._confirm_unsaved_history_close(pending)
+            return
         self._save_interface_settings()
         if self._owns_history:
             try:
@@ -2315,6 +2492,8 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Could not close caption history. Try Close again.")
                 event.ignore()
                 return
+        if self._history_lock is not None:
+            self._history_lock.unlock()
         self._close_completed = True
         self._performance_timer.stop()
         self._stop_poll_timer.stop()

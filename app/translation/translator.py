@@ -184,6 +184,7 @@ class TranslationWorker:
         self._thread: Thread | None = None
         self._stats_lock = Lock()
         self._result_lock = Lock()
+        self._delivering = False
         self._next_sequence = 0
         self._next_result_sequence = 0
         self._pending_results: dict[int, TranslationResult] = {}
@@ -414,10 +415,17 @@ class TranslationWorker:
             return
         with self._result_lock:
             self._pending_results[sequence] = result
-            while self._next_result_sequence in self._pending_results:
+            if self._delivering:
+                return
+            self._delivering = True
+        while True:
+            with self._result_lock:
+                if self._next_result_sequence not in self._pending_results:
+                    self._delivering = False
+                    return
                 ready = self._pending_results.pop(self._next_result_sequence)
                 self._next_result_sequence += 1
-                self._deliver_result(ready)
+            self._deliver_result(ready)
 
     def _deliver_result(self, result: TranslationResult) -> None:
         deliver_worker_result(

@@ -8,9 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-# Editors often run this file directly instead of using ``python -m app.main``.
-# In that mode, Python only adds app/ to the import path, so add the project
-# root before importing the app package.
+# Direct execution puts app/ on the import path. Package imports need its parent.
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -18,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app import APP_NAME, APP_VERSION
 from app.core.log_setup import configure_logging
-from app.ui.main_window import MainWindow
+from app.ui.main_window import HistoryInUseError, MainWindow
 
 
 logger = logging.getLogger(__name__)
@@ -53,6 +51,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
     application = create_application(arguments)
     try:
         window = MainWindow()
+    except HistoryInUseError as error:
+        QMessageBox.information(None, "History already open", str(error))
+        return 1
     except sqlite3.DatabaseError as error:
         logger.exception("History database could not be opened")
         QMessageBox.critical(

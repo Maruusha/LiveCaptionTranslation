@@ -4,6 +4,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -33,7 +35,7 @@ from app.speakers.identification import SpeakerIdentification
 from app.speech.vad import SpeechEvent, VoiceActivityStats
 from app.translation.translator import TranslationResult, TranslationStats
 from app.ui.history_sidebar import LIVE_ITEM_KEY
-from app.ui.main_window import MainWindow
+from app.ui.main_window import HistoryInUseError, MainWindow
 from app.ui.caption_overlay import OverlayAppearance
 from app.ui.overlay_settings import MemorySettings
 
@@ -1474,7 +1476,13 @@ def test_history_search_rename_delete_and_delete_all_controls() -> None:
         history_database=history,
     )
 
-    window.conversation_sidebar.search_edit.setText("aiguille")
+    with patch.object(history, "list_sessions", wraps=history.list_sessions) as list_sessions:
+        window.conversation_sidebar.search_edit.setText("missing result")
+        list_sessions.assert_called_once_with("missing result")
+        assert window.conversation_sidebar.delete_all_button.isEnabled()
+        list_sessions.reset_mock()
+        window.conversation_sidebar.search_edit.setText("aiguille")
+        list_sessions.assert_called_once_with("aiguille")
     visible_ids = {
         window.conversation_sidebar.list_widget.item(row).data(
             Qt.ItemDataRole.UserRole
@@ -1622,7 +1630,7 @@ def test_reopened_history_shows_audio_gap_separately_from_pause_and_resume() -> 
     assert [text.split("  ·  ")[0] for text in event_texts] == [
         "Audio gap (2.00 s)", "Paused", "Resumed",
     ]
-    assert window.caption_chat._rows[0].objectName() != "conversationEvent"
+    assert window.caption_chat._layout.itemAt(1).widget().objectName() != "conversationEvent"
     window.close()
 
 
@@ -1656,6 +1664,45 @@ def test_window_close_releases_only_the_database_it_owns() -> None:
         owned.integrity_check()
     assert borrowed.integrity_check() == ("ok",)
     borrowed.close()
+
+
+def test_history_recovery_respects_the_lock_from_another_process(tmp_path, monkeypatch) -> None:
+    create_application(["still-recording-test"])
+    database_path = tmp_path / "shared.sqlite3"
+    monkeypatch.setenv("LIVE_CAPTION_HISTORY_PATH", str(database_path))
+    with closing(HistoryDatabase(database_path)) as history:
+        interrupted = history.create_session(
+            title="Recording", audio_source="microphone", language_mode="automatic",
+            preferred_source_language=None, target_language=None,
+        )
+    command = (
+        "import os, sys; from PySide6.QtCore import QLockFile; "
+        "lock = QLockFile(sys.argv[1]); lock.setStaleLockTime(0); "
+        "assert lock.tryLock(0); print('ready', flush=True); sys.stdin.readline(); os._exit(0)"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", command, f"{database_path}.lock"],
+        text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as owner:
+        try:
+            assert owner.stdout.readline().strip() == "ready"
+            with pytest.raises(HistoryInUseError):
+                MainWindow(device_provider=microphone_fixture)
+            with closing(HistoryDatabase(database_path)) as history:
+                assert history.get_session(interrupted).status == "live"
+            monkeypatch.setenv("LIVE_CAPTION_HISTORY_PATH", str(tmp_path / "other.sqlite3"))
+            independent = MainWindow(device_provider=microphone_fixture)
+            independent.close()
+        finally:
+            owner.communicate("\n", timeout=10)
+    assert owner.returncode == 0
+
+    monkeypatch.setenv("LIVE_CAPTION_HISTORY_PATH", str(database_path))
+    window = MainWindow(device_provider=microphone_fixture)
+    assert window._history.get_session(interrupted).status == "incomplete"
+    window.close()
+    reopened = MainWindow(device_provider=microphone_fixture)
+    reopened.close()
 
 
 def test_blocked_caption_view_catches_up_in_pages_from_committed_history() -> None:
@@ -1706,6 +1753,29 @@ def test_blocked_caption_view_catches_up_in_pages_from_committed_history() -> No
     ]
     assert window.caption_chat.messages[count - 1].translated_text == f"FR {count - 1}"
     assert f"Caption {count}" in window.caption_overlay.caption_label.text()
+    window.close()
+
+
+def test_backfilled_caption_uses_audio_order_in_chat_and_keeps_latest_overlay() -> None:
+    create_application(["catch-up-chat-test"])
+    window = MainWindow(device_provider=microphone_fixture, monitor_factory=FakeMicrophoneMonitor)
+    start_capture(window)
+    origin = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    for start, text in ((32_000, "Recent"), (0, "Backfilled")):
+        window._session.queue_caption(OriginalCaption(RecognitionResult(
+            start, start + 16_000, text, "en", 0.9, 0.1,
+            live_chunk_key=f"{start}:{start + 16_000}", capture_origin=origin,
+        ), None))
+        window._drain_queued_captions()
+        if start:
+            recent_id = window.caption_overlay.message_id
+
+    assert [bubble.original_text for bubble in window.caption_chat.messages] == ["Backfilled", "Recent"]
+    assert window.caption_overlay.message_id == recent_id
+    window.stop_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+    window._refresh_conversations_by_user()
+    assert [bubble.original_text for bubble in window.caption_chat.messages] == ["Backfilled", "Recent"]
     window.close()
 
 

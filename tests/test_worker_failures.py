@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from app.audio import loopback, microphone
 from app.audio.devices import AudioDevice
@@ -342,6 +342,53 @@ def test_slow_speaker_detection_updates_the_original_bubble(worker_session):
     wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
 
 
+def test_speaker_can_finish_while_original_history_write_is_blocked(worker_session, monkeypatch):
+    saving, release_save, release_speaker, speaker_delivered = (
+        Event(), Event(), Event(), Event()
+    )
+
+    def configure(monitor, _history):
+        worker = monitor.pipeline.speaker_worker
+        on_result = worker._result_callback
+
+        def compute(_samples):
+            assert release_speaker.wait(3)
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+        def deliver(result):
+            on_result(result)
+            speaker_delivered.set()
+
+        worker._model_factory = lambda: SimpleNamespace(dimension=2, compute=compute)
+        worker._result_callback = deliver
+
+    window, monitor, history, _ = worker_session(WorkerStage.SPEAKER, configure=configure)
+    session_id = window._session.history_session_id
+    add_message = history.add_message
+
+    def delayed_write(**kwargs):
+        saving.set()
+        assert release_save.wait(3)
+        return add_message(**kwargs)
+
+    monkeypatch.setattr(history, "add_message", delayed_write)
+    samples = np.ones(16_000, dtype=np.float32)
+    try:
+        monitor.pipeline._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
+        assert saving.wait(3)
+        release_speaker.set()
+        assert speaker_delivered.wait(1)
+        assert history.get_messages(session_id) == []
+    finally:
+        release_save.set()
+        release_speaker.set()
+    window.stop_button.click()
+    wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+    [stored] = history.get_messages(session_id)
+    assert stored.speaker_label == "Person A"
+    assert stored.translated_text == "Bonjour"
+
+
 def test_failure_during_stop_marks_history_incomplete_before_queued_gui_event(
     worker_session, monkeypatch
 ):
@@ -510,6 +557,7 @@ def test_caption_storage_failure_stops_admission_and_keeps_the_unsaved_text(
     worker_session, monkeypatch
 ):
     window, monitor, history, _ = worker_session()
+    add_message = history.add_message
 
     def fail_write(**_kwargs):
         raise sqlite3.OperationalError("Simulated full disk")
@@ -519,11 +567,76 @@ def test_caption_storage_failure_stops_admission_and_keeps_the_unsaved_text(
     monitor.pipeline._handle_speech_segment(SpeechSegment(samples, 0, samples.size))
 
     wait_until(lambda: window.runtime_state is RuntimeState.ERROR)
-    assert history.list_sessions()[0].status == "incomplete"
+    [saved_session] = history.list_sessions()
+    assert saved_session.status == "incomplete"
     assert "Caption history failed" in window.device_status.text()
     [unsaved] = window.caption_chat.messages
     assert unsaved.original_text == "Hello"
+    assert unsaved.findChild(QLabel, "captionSaveStatus").text() == "Unsaved"
+    assert "Unsaved history changes" in window.history_save_status.text()
     assert not monitor.is_running
+
+    window._refresh_conversations_by_user()
+    [unsaved] = window.caption_chat.messages
+    assert unsaved.findChild(QLabel, "captionSaveStatus") is not None
+    window.retry_history_button.click()
+    wait_until(lambda: window._session.history_retry is None)
+    assert window._session.unsaved_captions(saved_session.id)
+
+    monkeypatch.setattr(history, "add_message", add_message)
+    window.retry_history_button.click()
+    wait_until(lambda: window._session.history_retry is None)
+    [bubble] = window.caption_chat.messages
+    [stored] = history.get_messages(saved_session.id)
+    assert bubble.findChild(QLabel, "captionSaveStatus") is None
+    assert bubble.original_text == stored.original_text == "Hello"
+    assert bubble.translated_text == stored.translated_text == "Bonjour"
+    assert not window.history_save_status.text()
+
+
+def test_close_with_locked_history_can_keep_open_and_retry(worker_session, tmp_path):
+    database_path = tmp_path / "locked-history.sqlite3"
+    window, _, history, _ = worker_session(history_path=database_path)
+    session_id = window._session.history_session_id
+    history._connection.execute("PRAGMA busy_timeout = 0")
+
+    with closing(sqlite3.connect(database_path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        window.close()
+        wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+        assert history.get_session(session_id).status == "live"
+        assert "Unsaved history changes: 1" in window.history_save_status.text()
+        dialog = window._unsaved_close_dialog
+        assert dialog is not None
+        assert not window._close_completed
+        dialog.defaultButton().click()
+        assert window._unsaved_close_dialog is None
+        window.close()
+        next(button for button in window._unsaved_close_dialog.buttons() if button.text() == "Retry").click()
+        wait_until(lambda: window._session.history_retry is None)
+        assert not window._close_completed
+        writer.rollback()
+
+    window.close()
+    next(button for button in window._unsaved_close_dialog.buttons() if button.text() == "Retry").click()
+    wait_until(lambda: window._close_completed)
+    assert history.get_session(session_id).status == "completed"
+    assert [event.event_type for event in history.get_events(session_id)] == ["start", "stop"]
+
+
+def test_close_can_discard_unsaved_history_explicitly(worker_session, monkeypatch):
+    window, _, history, _ = worker_session()
+
+    def fail_finish(*args, **kwargs):
+        raise sqlite3.OperationalError("Could not save final session status")
+
+    monkeypatch.setattr(history, "finish_session", fail_finish)
+    window.close()
+    wait_until(lambda: window._unsaved_close_dialog is not None)
+    assert not window._close_completed
+    dialog = window._unsaved_close_dialog
+    next(button for button in dialog.buttons() if button.text() == "Discard").click()
+    assert window._close_completed
 
 
 def test_audio_waits_for_required_models_and_history(worker_session):

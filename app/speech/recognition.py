@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from queue import Empty, Full, Queue
-from threading import Event, Lock, Thread
-from time import perf_counter
+from threading import Condition, Event, Thread
+from time import monotonic, perf_counter
 from typing import Protocol
 
 from app.core.state import WorkerFailure, WorkerStage, deliver_worker_result, notify_worker
-from app.speech.vad import SpeechSegment
+from app.speech.vad import SpeechSegment, VAD_SAMPLE_RATE
 
 
 MODEL_DIRECTORY = (
@@ -21,6 +21,18 @@ MODEL_DIRECTORY = (
     / "speech"
     / "faster-whisper-small"
 )
+
+CATCH_UP_AFTER_SECONDS = 60.0
+MAX_DEFERRED_SECONDS = 120
+MAX_DEFERRED_BYTES = 8 * 1024 * 1024
+MAX_DEFERRED_SEGMENTS = 32
+
+
+@dataclass(frozen=True, slots=True)
+class RecognitionJob:
+    sequence: int
+    segment: SpeechSegment
+    audio_ended_at: float
 
 
 class RecognitionError(RuntimeError):
@@ -57,6 +69,9 @@ class RecognitionStats:
     completed_segments: int
     failed_segments: int
     processing_seconds: float
+    deferred_segments: int = 0
+    deferred_audio_seconds: float = 0.0
+    deferred_ranges: tuple[tuple[float, float], ...] = ()
 
 
 def create_faster_whisper_model(cpu_threads: int = 4) -> WhisperLikeModel:
@@ -102,17 +117,20 @@ class RecognitionWorker:
         )
         self._model_factory = model_factory or create_faster_whisper_model
         self._language = language
-        self._queue: Queue[tuple[int, SpeechSegment]] = Queue(
-            maxsize=max_queued_segments
-        )
-        self._stop_event = Event()
+        self._max_queued_segments = max_queued_segments
+        self._live_jobs: deque[RecognitionJob] = deque()
+        self._deferred_jobs: deque[SpeechSegment] = deque()
+        self._deferred_samples = 0
+        self._deferred_bytes = 0
+        self._prefer_latest = False
+        self._stopping = False
         self._model_ready = Event()
         self._thread: Thread | None = None
-        self._stats_lock = Lock()
-        self._result_lock = Lock()
+        self._condition = Condition()
+        self._delivering = False
         self._next_sequence = 0
         self._next_result_sequence = 0
-        self._pending_results: dict[int, RecognitionResult] = {}
+        self._pending_results: dict[int, RecognitionResult | None] = {}
         self._last_rejected_range: int | None = None
         self._completed_segments = 0
         self._failed_segments = 0
@@ -132,10 +150,16 @@ class RecognitionWorker:
 
     @property
     def stats(self) -> RecognitionStats:
-        with self._stats_lock:
+        with self._condition:
             active_started_at = self._active_started_at
             return RecognitionStats(
-                queued_segments=self._queue.qsize(),
+                queued_segments=len(self._live_jobs) + len(self._deferred_jobs),
+                deferred_segments=len(self._deferred_jobs),
+                deferred_audio_seconds=self._deferred_samples / VAD_SAMPLE_RATE,
+                deferred_ranges=tuple(
+                    (segment.start_sample / VAD_SAMPLE_RATE, segment.end_sample / VAD_SAMPLE_RATE)
+                    for segment in self._deferred_jobs
+                ),
                 active_segments=int(active_started_at is not None),
                 active_elapsed_seconds=(
                     perf_counter() - active_started_at
@@ -150,9 +174,9 @@ class RecognitionWorker:
     def start(self) -> None:
         if self.is_running:
             return
-        self._stop_event.clear()
         self._model_ready.clear()
-        with self._stats_lock:
+        with self._condition:
+            self._stopping = False
             self._model_error = None
             self._cancel_requested = False
         thread = Thread(
@@ -163,44 +187,97 @@ class RecognitionWorker:
         thread.start()
         self._thread = thread
 
-    def submit(self, segment: SpeechSegment) -> bool:
-        """Queue one final chunk, or report a visible overload result."""
-        with self._result_lock:
+    def submit(self, segment: SpeechSegment, *, audio_ended_at: float | None = None) -> bool:
+        """Queue a chunk, giving current audio priority once the backlog is old."""
+        now = monotonic()
+        with self._condition:
             sequence = self._next_sequence
             self._next_sequence += 1
-            with self._stats_lock:
-                model_error = self._model_error
-                cancelled = self._cancel_requested
-                try:
-                    if model_error is None and not cancelled:
-                        self._queue.put_nowait((sequence, segment))
-                        return True
-                except Full:
-                    pass
-                self._failed_segments += 1
+            model_error = self._model_error
+            cancelled = self._cancel_requested
+            if model_error is None and not cancelled:
+                self._start_catch_up(now)
+                if self._prefer_latest and self._live_jobs:
+                    self._defer_job(self._live_jobs.popleft())
+                if len(self._live_jobs) < self._max_queued_segments:
+                    self._live_jobs.append(RecognitionJob(
+                        sequence, segment, now if audio_ended_at is None else audio_ended_at
+                    ))
+                    self._condition.notify_all()
+                    return True
+
+            self._failed_segments += 1
             if cancelled:
                 result = self._cancelled_result(segment)
             elif model_error is not None:
-                result = RecognitionResult(
-                    segment.start_sample, segment.end_sample,
-                    "[caption unavailable]", self._language, None, 0.0,
-                    error=model_error,
-                    capture_origin=segment.capture_origin,
-                )
+                result = self._unavailable_result(segment, model_error)
             else:
-                result = RecognitionResult(
-                    segment.start_sample, segment.end_sample,
-                    "[caption skipped: processing too slow]", self._language, None, 0.0,
-                    skipped=True, capture_origin=segment.capture_origin,
-                )
+                result = self._overload_result(segment)
             new_range = self._record_rejection(sequence, replace(result, unadmitted=True))
-            self._deliver_ready_results()
+        self._deliver_ready_results()
         if new_range and not cancelled and model_error is None:
             notify_worker(
                 self._warning_callback,
                 "Speech recognition is behind; one completed audio chunk was skipped."
             )
         return False
+
+    def _start_catch_up(self, now: float) -> None:
+        if not self._live_jobs or now - self._live_jobs[0].audio_ended_at < CATCH_UP_AFTER_SECONDS:
+            return
+        self._prefer_latest = True
+        while len(self._live_jobs) > 1:
+            self._defer_job(self._live_jobs.popleft())
+
+    def _defer_job(self, job: RecognitionJob) -> None:
+        segment = job.segment
+        samples = self._deferred_samples + segment.samples.size
+        bytes_used = self._deferred_bytes + segment.samples.nbytes
+        if (
+            len(self._deferred_jobs) < MAX_DEFERRED_SEGMENTS
+            and samples <= MAX_DEFERRED_SECONDS * VAD_SAMPLE_RATE
+            and bytes_used <= MAX_DEFERRED_BYTES
+        ):
+            self._deferred_jobs.append(segment)
+            self._deferred_samples = samples
+            self._deferred_bytes = bytes_used
+            self._pending_results[job.sequence] = None
+        else:
+            self._failed_segments += 1
+            self._record_rejection(job.sequence, self._overload_result(segment))
+
+    def _next_job(self) -> tuple[int, SpeechSegment] | None:
+        with self._condition:
+            self._condition.wait_for(
+                lambda: not self._delivering
+                and (self._live_jobs or self._deferred_jobs or self._stopping)
+            )
+            if self._live_jobs:
+                self._start_catch_up(monotonic())
+                job = self._live_jobs.popleft()
+                self._prefer_latest = False
+                return job.sequence, job.segment
+            if self._deferred_jobs:
+                segment = self._deferred_jobs.popleft()
+                self._deferred_samples -= segment.samples.size
+                self._deferred_bytes -= segment.samples.nbytes
+                sequence = self._next_sequence
+                self._next_sequence += 1
+                return sequence, segment
+            return None
+
+    def _overload_result(self, segment: SpeechSegment) -> RecognitionResult:
+        return RecognitionResult(
+            segment.start_sample, segment.end_sample,
+            "[caption skipped: processing too slow]", self._language, None, 0.0,
+            skipped=True, capture_origin=segment.capture_origin,
+        )
+
+    def _unavailable_result(self, segment: SpeechSegment, message: str) -> RecognitionResult:
+        return RecognitionResult(
+            segment.start_sample, segment.end_sample, "[caption unavailable]",
+            self._language, None, 0.0, error=message, capture_origin=segment.capture_origin,
+        )
 
     def _record_rejection(self, sequence: int, result: RecognitionResult) -> bool:
         """Store consecutive unadmitted chunks as one range under the result lock."""
@@ -232,7 +309,9 @@ class RecognitionWorker:
         thread = self._thread
         if thread is None:
             return
-        self._stop_event.set()
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
         thread.join(timeout=timeout)
         if thread.is_alive():
             raise RecognitionError("Speech recognition did not stop in time.")
@@ -241,23 +320,24 @@ class RecognitionWorker:
 
     def cancel_pending(self) -> int:
         """Discard queued chunks while leaving an active transcription untouched."""
-        with self._stats_lock:
+        with self._condition:
             self._cancel_requested = True
-        cancelled = 0
-        while True:
-            try:
-                sequence, segment = self._queue.get_nowait()
-            except Empty:
-                break
-            cancelled += 1
-            self._complete_result(
-                sequence,
-                self._cancelled_result(segment),
-            )
-        if cancelled:
-            with self._stats_lock:
-                self._failed_segments += cancelled
+            cancelled = self._finish_waiting(self._cancelled_result)
+        self._deliver_ready_results()
         return cancelled
+
+    def _finish_waiting(self, outcome: Callable[[SpeechSegment], RecognitionResult]) -> int:
+        count = len(self._live_jobs) + len(self._deferred_jobs)
+        while self._live_jobs:
+            job = self._live_jobs.popleft()
+            self._pending_results[job.sequence] = outcome(job.segment)
+        while self._deferred_jobs:
+            self._pending_results[self._next_sequence] = outcome(self._deferred_jobs.popleft())
+            self._next_sequence += 1
+        self._deferred_samples = self._deferred_bytes = 0
+        self._prefer_latest = False
+        self._failed_segments += count
+        return count
 
     @staticmethod
     def _cancelled_result(segment: SpeechSegment) -> RecognitionResult:
@@ -273,8 +353,9 @@ class RecognitionWorker:
         try:
             model = self._model_factory()
         except Exception as error:
-            with self._stats_lock:
+            with self._condition:
                 self._model_error = "The local speech-recognition model could not load."
+                self._finish_waiting(lambda segment: self._unavailable_result(segment, self._model_error))
             notify_worker(
                 self._failure_callback,
                 WorkerFailure(
@@ -282,20 +363,18 @@ class RecognitionWorker:
                     f"{self._model_error} {error}",
                 )
             )
-            self._fail_waiting_segments(self._model_error)
+            self._deliver_ready_results()
             return
 
         self._model_ready.set()
         while True:
-            try:
-                sequence, segment = self._queue.get(timeout=0.05)
-            except Empty:
-                if self._stop_event.is_set():
-                    break
-                continue
+            job = self._next_job()
+            if job is None:
+                break
+            sequence, segment = job
 
             started = perf_counter()
-            with self._stats_lock:
+            with self._condition:
                 self._active_started_at = started
             try:
                 parts, info = model.transcribe(
@@ -320,7 +399,7 @@ class RecognitionWorker:
                     processing_seconds=processing_seconds,
                     capture_origin=segment.capture_origin,
                 )
-                with self._stats_lock:
+                with self._condition:
                     self._completed_segments += 1
                     self._processing_seconds += processing_seconds
             except Exception as error:
@@ -336,48 +415,32 @@ class RecognitionWorker:
                     error=str(error),
                     capture_origin=segment.capture_origin,
                 )
-                with self._stats_lock:
+                with self._condition:
                     self._failed_segments += 1
                     self._processing_seconds += processing_seconds
             finally:
-                with self._stats_lock:
+                with self._condition:
                     self._active_started_at = None
-            self._complete_result(sequence, result)
-
-    def _fail_waiting_segments(self, message: str) -> None:
-        while True:
-            try:
-                sequence, segment = self._queue.get_nowait()
-            except Empty:
-                return
-            with self._stats_lock:
-                self._failed_segments += 1
-            self._complete_result(
-                sequence,
-                RecognitionResult(
-                    start_sample=segment.start_sample,
-                    end_sample=segment.end_sample,
-                    text="[caption unavailable]",
-                    language=self._language,
-                    language_probability=None,
-                    processing_seconds=0.0,
-                    error=message,
-                    capture_origin=segment.capture_origin,
-                ),
-            )
-
-    def _complete_result(self, sequence: int, result: RecognitionResult) -> None:
-        """Emit results in audio order, including immediate queue skips."""
-        with self._result_lock:
-            self._pending_results[sequence] = result
+            with self._condition:
+                self._pending_results[sequence] = result
             self._deliver_ready_results()
 
     def _deliver_ready_results(self) -> None:
-        while self._next_result_sequence in self._pending_results:
-            ready = self._pending_results.pop(self._next_result_sequence)
-            self._next_result_sequence += ready.chunk_count
-            deliver_worker_result(
-                self._result_callback, ready, self._failure_callback,
-                stage=WorkerStage.RECOGNITION,
-                start_sample=ready.start_sample, end_sample=ready.end_sample,
-            )
+        with self._condition:
+            if self._delivering:
+                return
+            self._delivering = True
+        while True:
+            with self._condition:
+                if self._next_result_sequence not in self._pending_results:
+                    self._delivering = False
+                    self._condition.notify_all()
+                    return
+                ready = self._pending_results.pop(self._next_result_sequence)
+                self._next_result_sequence += ready.chunk_count if ready is not None else 1
+            if ready is not None:
+                deliver_worker_result(
+                    self._result_callback, ready, self._failure_callback,
+                    stage=WorkerStage.RECOGNITION,
+                    start_sample=ready.start_sample, end_sample=ready.end_sample,
+                )

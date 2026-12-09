@@ -31,3 +31,14 @@ The 1 December 2026 computer-audio run used a 10-second chunk limit. It processe
 | Processed queue audio dropped | **0.000 s** |
 
 The timing summaries measure model processing. The first end-to-end baseline to collect is the time from the end of a spoken phrase to the visible original. [Application log](logs/application.log)
+
+The 30 October computer-audio run processed 67 chunks. It produced 65 English-to-French translations, one overload skip and one user skip, with zero translation failures or audio-queue drops. The speaker worker returned 63 labels and four Unknown results. Average process CPU was about 331%, final memory was 372 MiB and process peak was about 1.50 GiB. Speaker accuracy requires reference labels.
+
+## Filtered history search
+
+This local comparison used an in-memory SQLite database with 300 conversations and 10 captions each. The median of 31 repetitions covers the database calls and Python result objects. Qt rendering and disk access are outside the measurement.
+
+| Search | Load all summaries plus filtered results | Load filtered results and check availability when empty |
+| --- | ---: | ---: |
+| One matching conversation | 3.49 ms | 1.00 ms |
+| No matching conversation | 2.13 ms | 0.18 ms |

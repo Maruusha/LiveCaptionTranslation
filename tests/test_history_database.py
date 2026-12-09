@@ -2,7 +2,7 @@ import pytest
 import sqlite3
 from time import perf_counter
 
-from app.history.database import HistoryDatabase
+from app.history.database import CaptionSpeaker, HistoryDatabase, PersonVoiceSignature
 
 
 def create_session(
@@ -51,6 +51,69 @@ def test_session_and_messages_are_saved_and_listed() -> None:
     assert messages[0].original_text == "Bonjour"
     assert messages[0].translated_text == "Hello"
     assert messages[0].speaker_label == "Computer audio"
+
+
+@pytest.mark.parametrize("speaker_arrives_late", [False, True])
+def test_caption_and_speaker_save_roll_back_together_and_replay_once(speaker_arrives_late):
+    database = HistoryDatabase(":memory:")
+    previous_session = create_session(database)
+    previous_speaker = database.upsert_session_person(
+        session_id=previous_session, session_label="Person A", person_id=None, confidence=0.9,
+    )
+    person = database.remember_session_person(previous_speaker, "Alice")
+    session = create_session(database)
+    signature = PersonVoiceSignature(b"\x00\x00\x80\x3f", "speaker model", "1", 1, 0.9)
+    speaker = CaptionSpeaker("Person A", "Person A", person, 0.9, signature)
+    metadata = dict(
+        session_id=session, speaker_label="Microphone", start_offset_seconds=0.0,
+        end_offset_seconds=1.0, source_language="en", language_confidence=0.9,
+        original_text="Hello", target_language="fr", translated_text=None,
+        live_chunk_key="0:16000", translation_state="pending",
+    )
+    if speaker_arrives_late:
+        message_id = database.add_message(**metadata)
+        operation = "UPDATE OF session_person_id"
+
+        def save():
+            return database.update_caption_speaker(session, message_id, "Person A", speaker)
+    else:
+        operation = "INSERT"
+
+        def save():
+            return database.add_message(**metadata, speaker=speaker)
+
+    database._connection.execute(
+        f"""CREATE TRIGGER reject_caption BEFORE {operation} ON messages
+            BEGIN SELECT RAISE(ABORT, 'simulated caption write failure'); END"""
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="simulated caption write failure"):
+        save()
+    assert database.list_session_speaker_profiles(session) == []
+    assert database.list_person_profiles() == []
+    assert database._connection.execute(
+        "SELECT id FROM session_persons WHERE session_id = ?", (session,)
+    ).fetchone() is None
+    messages = database.get_messages(session)
+    assert len(messages) == int(speaker_arrives_late)
+    assert all(message.session_person_id is None for message in messages)
+
+    database._connection.execute("DROP TRIGGER reject_caption")
+    save()
+    [message] = database.get_messages(session)
+    database.update_caption_translation(
+        session, message.id, state="complete", translated_text="Bonjour"
+    )
+    save()
+    [stored] = database.get_messages(session)
+    assert stored.id == message.id
+    assert stored.speaker_label == "Alice"
+    assert stored.session_person_id == message.session_person_id
+    assert stored.translated_text == "Bonjour"
+    assert stored.translation_state == "complete"
+    [profile] = database.list_session_speaker_profiles(session)
+    assert profile.signatures == (signature,)
+    assert database.list_person_profiles()[0].signatures == (signature,)
+    database.close()
 
 
 def test_interrupted_session_is_recovered_as_incomplete() -> None:

@@ -8,7 +8,9 @@ import pytest
 
 from app.audio.devices import AudioDevice
 from app.audio.pipeline import OriginalCaption
-from app.core.session import ActiveCapture, CaptionAdded, CaptionTranslated, SessionService
+from app.core.session import (
+    MAX_PENDING_HISTORY_WRITES, ActiveCapture, CaptionAdded, CaptionTranslated, SessionService,
+)
 from app.core.state import RuntimeState
 from app.history.database import HistoryDatabase
 from app.speech.recognition import RecognitionResult
@@ -102,3 +104,35 @@ def test_session_lifecycle_and_caption_updates_without_a_window(fail_observers) 
         assert (gap.start_offset_seconds, gap.end_offset_seconds) == (0.0, 2.0)
         assert gap.ended_at == message.capture_started_at
         assert calls == ["start", "pause", "start", "stop"]
+
+
+def test_read_only_history_retries_a_bounded_set_in_the_original_session():
+    with closing(HistoryDatabase(":memory:")) as history:
+        finished = Queue()
+        service = SessionService(history, lambda *_: None, lambda *_: None, lambda *_: None, lambda: None)
+        session_id, next_session = (
+            history.create_session(
+                title=title, audio_source="microphone", language_mode="automatic",
+                preferred_source_language=None, target_language=None,
+            )
+            for title in ("Original session", "Next session")
+        )
+        service.history_session_id = session_id
+        history._connection.execute("PRAGMA query_only = ON")
+        for index in range(MAX_PENDING_HISTORY_WRITES + 1):
+            recognition = RecognitionResult(
+                index * 16_000, (index + 1) * 16_000, f"Caption {index}", "en", 0.9, 0.1,
+                live_chunk_key=f"test:{index}",
+            )
+            service.queue_caption(OriginalCaption(recognition, None))
+        assert service.pending_history_counts() == (MAX_PENDING_HISTORY_WRITES, 1)
+        assert history.get_messages(session_id) == []
+
+        history._connection.execute("PRAGMA query_only = OFF")
+        service.history_session_id = next_session
+        assert service.start_history_retry(finished.put)
+        assert finished.get(timeout=3) == MAX_PENDING_HISTORY_WRITES
+        service.finish_history_retry()
+        assert service.pending_history_counts() == (0, 1)
+        assert len(history.get_messages(session_id)) == MAX_PENDING_HISTORY_WRITES
+        assert history.get_messages(next_session) == []

@@ -52,7 +52,7 @@ models/translation/opus-mt-fr-en-ct2-int8/
 models/speakers/nemo_en_titanet_small.onnx  # optional speaker detection
 ```
 
-See speaker model details and [PLAN.md](PLAN.md) for more information.
+See the [speaker model sources and checksums](app/speakers/MODELS.md) and the [project plan](PLAN.md).
 
 ## Data and tests
 
@@ -65,4 +65,4 @@ To install test tools and run the tests:
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-See the project diagram for the technology stack and data flow.
+The [improvement plan](plan-to-improve.md) lists open work and how to verify each change.

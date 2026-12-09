@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from datetime import datetime
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
@@ -68,6 +69,7 @@ class CaptionMessageBubble(QFrame):
         warning: bool = False,
         session_person_id: int | None = None,
         translation_state: str = "none",
+        unsaved: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -114,6 +116,11 @@ class CaptionMessageBubble(QFrame):
         layout.setSpacing(5)
         layout.addLayout(header)
         layout.addWidget(self.message_label)
+        if unsaved:
+            save_status = QLabel("Unsaved")
+            save_status.setObjectName("captionSaveStatus")
+            save_status.setStyleSheet("color: #9c2c1a; font-weight: bold;")
+            layout.addWidget(save_status)
         self.set_display_mode("both")
 
     def set_warning(self, warning: bool) -> None:
@@ -175,9 +182,8 @@ class CaptionChatView(QScrollArea):
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._apply_pending_scroll)
-        self._bubbles: list[CaptionMessageBubble] = []
-        self._bubbles_by_id: dict[int, CaptionMessageBubble] = {}
-        self._rows: list[QWidget] = []
+        self._bubbles_by_id: dict[int | str, CaptionMessageBubble] = {}
+        self._rows: list[tuple[tuple[float, int], QWidget, CaptionMessageBubble | None]] = []
         self._content = QWidget()
         self._content.setObjectName("captionChatContent")
         self._content.setStyleSheet(
@@ -197,7 +203,7 @@ class CaptionChatView(QScrollArea):
 
     @property
     def messages(self) -> tuple[CaptionMessageBubble, ...]:
-        return tuple(self._bubbles)
+        return tuple(bubble for _, _, bubble in self._rows if bubble is not None)
 
     def add_message(
         self,
@@ -212,9 +218,12 @@ class CaptionChatView(QScrollArea):
         session_person_id: int | None = None,
         message_id: int | None = None,
         translation_state: str = "none",
+        save_key: str | None = None,
+        timeline_time: float | None = None,
     ) -> CaptionMessageBubble:
-        if message_id is not None and message_id in self._bubbles_by_id:
-            return self._bubbles_by_id[message_id]
+        bubble_key = message_id if message_id is not None else save_key
+        if bubble_key is not None and bubble_key in self._bubbles_by_id:
+            return self._bubbles_by_id[bubble_key]
         scrollbar = self.verticalScrollBar()
         was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
         self._placeholder.hide()
@@ -229,6 +238,7 @@ class CaptionChatView(QScrollArea):
             warning=warning,
             session_person_id=session_person_id,
             translation_state=translation_state,
+            unsaved=save_key is not None,
         )
         bubble.set_display_mode(self._display_mode)
         bubble.remember_requested.connect(self.remember_requested.emit)
@@ -238,11 +248,10 @@ class CaptionChatView(QScrollArea):
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.addWidget(bubble)
         row_layout.addStretch()
-        self._layout.addWidget(row)
-        self._rows.append(row)
-        self._bubbles.append(bubble)
-        if message_id is not None:
-            self._bubbles_by_id[message_id] = bubble
+        time = datetime.now().timestamp() if timeline_time is None else timeline_time
+        self._insert_timeline_row((time, 1), row, bubble)
+        if bubble_key is not None:
+            self._bubbles_by_id[bubble_key] = bubble
 
         if was_at_bottom and not self._loading:
             self._schedule_scroll_to_bottom()
@@ -272,7 +281,9 @@ class CaptionChatView(QScrollArea):
             bubble.speaker_label.setText(speaker)
             bubble.session_person_id = session_person_id
 
-    def add_event(self, text: str, timestamp: str = "") -> QLabel:
+    def add_event(
+        self, text: str, timestamp: str = "", *, timeline_key: tuple[float, int] | None = None
+    ) -> QLabel:
         """Add a centered saved-session event such as Pause or Resume."""
 
         scrollbar = self.verticalScrollBar()
@@ -286,11 +297,20 @@ class CaptionChatView(QScrollArea):
             "color: #667781; background: #f0f2f5; border-radius: 9px; "
             "padding: 4px 10px;"
         )
-        self._layout.addWidget(label, alignment=Qt.AlignmentFlag.AlignHCenter)
-        self._rows.append(label)
+        self._insert_timeline_row(timeline_key or (datetime.now().timestamp(), 2), label)
+        self._layout.setAlignment(label, Qt.AlignmentFlag.AlignHCenter)
         if was_at_bottom and not self._loading:
             self._schedule_scroll_to_bottom()
         return label
+
+    def _insert_timeline_row(
+        self, key: tuple[float, int], row: QWidget, bubble: CaptionMessageBubble | None = None
+    ) -> None:
+        index = len(self._rows)
+        if self._rows and self._rows[-1][0] > key:
+            index = bisect_right(self._rows, key, key=lambda entry: entry[0])
+        self._layout.insertWidget(index + 1, row)
+        self._rows.insert(index, (key, row, bubble))
 
     def _schedule_scroll_to_bottom(self) -> None:
         self._scroll_target = None
@@ -321,18 +341,18 @@ class CaptionChatView(QScrollArea):
         if mode not in {"both", "original", "translation"}:
             raise ValueError(f"Unknown caption display mode: {mode}")
         self._display_mode = mode
-        for bubble in self._bubbles:
-            bubble.set_display_mode(mode)
+        for _, _, bubble in self._rows:
+            if bubble is not None:
+                bubble.set_display_mode(mode)
 
     def clear_messages(self) -> None:
         self._scroll_timer.stop()
         self._reload_pending = False
-        for row in self._rows:
+        for _, row, _ in self._rows:
             self._layout.removeWidget(row)
             row.hide()
             row.deleteLater()
         self._rows.clear()
-        self._bubbles.clear()
         self._bubbles_by_id.clear()
         self._placeholder.show()
 

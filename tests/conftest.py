@@ -6,14 +6,14 @@ import pytest
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("LIVE_CAPTION_HISTORY_PATH", ":memory:")
-os.environ.setdefault("LIVE_CAPTION_SETTINGS_PATH", ":memory:")
 
 
 @pytest.fixture(autouse=True)
-def clean_up_qt_objects_after_tests():
-    """Destroy test windows on the GUI thread before another worker starts."""
+def isolated_test_window_lifetime(monkeypatch):
+    """Keep test stores isolated and destroy windows on the GUI thread."""
 
+    monkeypatch.setenv("LIVE_CAPTION_HISTORY_PATH", ":memory:")
+    monkeypatch.setenv("LIVE_CAPTION_SETTINGS_PATH", ":memory:")
     yield
 
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -37,6 +37,7 @@ def clean_up_qt_objects_after_tests():
             session.start_operation is not None
             or session.stop_operation is not None
             or session.saved_translation is not None
+            or session.history_retry is not None
         )
         for widget in widgets
     ):

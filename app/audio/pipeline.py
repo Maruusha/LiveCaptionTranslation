@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import logging
-from threading import Event, Lock
+from threading import Condition, Event, Lock
 from time import monotonic
 from typing import Protocol, runtime_checkable
 
@@ -30,6 +30,7 @@ from app.speech.vad import (
     AudioGap,
     SpeechEvent,
     SpeechSegment,
+    VAD_SAMPLE_RATE,
     VoiceActivityStats,
     VoiceActivityWorker,
 )
@@ -187,7 +188,8 @@ class CaptionPipeline:
             if caption_callback is not None and speaker_profiles is not None
             else None
         )
-        self._speaker_join_lock = Lock()
+        self._speaker_join_lock = Condition()
+        self._delivering_joined = False
         self._pending_recognition_results: dict[
             tuple[int, int], RecognitionResult
         ] = {}
@@ -337,7 +339,7 @@ class CaptionPipeline:
             return
         mono_samples = (
             np.mean(samples, axis=1, dtype=np.float32)
-            if samples.ndim == 2
+            if samples.ndim == 2 and samples.shape[1] > 1
             else samples.reshape(-1)
         )
         now = monotonic()
@@ -418,13 +420,8 @@ class CaptionPipeline:
             worker is not None and worker.is_running
             for worker in (self.recognition_worker, self.speaker_worker)
         ):
+            self._deliver_joined_captions(flush=True)
             with self._speaker_join_lock:
-                if self.translation_worker is not None:
-                    for key, result in self._pending_recognition_results.items():
-                        self.translation_worker.submit(
-                            result, self._pending_speaker_results.get(key)
-                        )
-                self._pending_recognition_results.clear()
                 self._pending_speaker_results.clear()
                 self._awaiting_speaker.clear()
         translation_error = self._stop_workers(self.translation_worker)
@@ -467,7 +464,14 @@ class CaptionPipeline:
             return
         with self._caption_count_lock:
             self._pending_caption_count += 1
-        if self.recognition_worker.submit(segment) and self.speaker_worker is not None:
+        audio_end = (
+            None if self._capture_origin is None
+            else self._capture_origin + segment.end_sample / VAD_SAMPLE_RATE
+        )
+        if (
+            self.recognition_worker.submit(segment, audio_ended_at=audio_end)
+            and self.speaker_worker is not None
+        ):
             self.speaker_worker.submit(segment)
 
     def _handle_caption_result(self, result: TranslationResult) -> None:
@@ -486,15 +490,21 @@ class CaptionPipeline:
             result = replace(result, live_chunk_key=f"{key[0]}:{key[1]}")
             with self._speaker_join_lock:
                 speaker = self._pending_speaker_results.pop(key, None)
-                deliver_worker_result(
-                    self.original_caption_callback, OriginalCaption(result, speaker),
-                    self.report_worker_failure, stage=WorkerStage.RECOGNITION,
-                    start_sample=result.start_sample, end_sample=result.end_sample,
-                )
-                if self.speaker_worker is not None and speaker is None and not result.unadmitted:
-                    self._awaiting_speaker[key] = None
-                    if len(self._awaiting_speaker) > MAX_SPEAKER_MATCHES_WAITING:
-                        self._awaiting_speaker.pop(next(iter(self._awaiting_speaker)))
+            deliver_worker_result(
+                self.original_caption_callback, OriginalCaption(result, speaker),
+                self.report_worker_failure, stage=WorkerStage.RECOGNITION,
+                start_sample=result.start_sample, end_sample=result.end_sample,
+            )
+            if self.speaker_worker is not None and speaker is None and not result.unadmitted:
+                # A speaker result can arrive during the original's database write.
+                with self._speaker_join_lock:
+                    late_speaker = self._pending_speaker_results.pop(key, None)
+                    if late_speaker is None:
+                        self._awaiting_speaker[key] = None
+                        if len(self._awaiting_speaker) > MAX_SPEAKER_MATCHES_WAITING:
+                            self._awaiting_speaker.pop(next(iter(self._awaiting_speaker)))
+                if late_speaker is not None:
+                    self._deliver_speaker_update(key, late_speaker)
             self.translation_worker.submit(result)
             return
         if self.speaker_worker is None:
@@ -502,40 +512,65 @@ class CaptionPipeline:
             return
         key = (result.start_sample, result.end_sample)
         with self._speaker_join_lock:
+            self._speaker_join_lock.wait_for(
+                lambda: len(self._pending_recognition_results) <= MAX_SPEAKER_MATCHES_WAITING
+            )
             self._pending_recognition_results[key] = result
-            if len(self._pending_recognition_results) > MAX_SPEAKER_MATCHES_WAITING:
-                oldest = next(iter(self._pending_recognition_results))
-                waiting = self._pending_recognition_results.pop(oldest)
-                self.translation_worker.submit(
-                    waiting, self._pending_speaker_results.pop(oldest, None)
-                )
-            self._submit_aligned_captions()
+        self._deliver_joined_captions()
 
     def _handle_speaker_result(self, result: SpeakerIdentification) -> None:
         key = (result.start_sample, result.end_sample)
         with self._speaker_join_lock:
-            if key not in self._awaiting_speaker:
+            late = key in self._awaiting_speaker
+            if late:
+                self._awaiting_speaker.pop(key)
+            else:
                 self._pending_speaker_results[key] = result
                 if len(self._pending_speaker_results) > MAX_SPEAKER_MATCHES_WAITING:
                     self._pending_speaker_results.pop(next(iter(self._pending_speaker_results)))
-                if self.original_caption_callback is None:
-                    self._submit_aligned_captions()
-                return
-            self._awaiting_speaker.pop(key)
-        if self.caption_speaker_callback is not None:
-            self.caption_speaker_callback(CaptionSpeakerUpdate(f"{key[0]}:{key[1]}", result))
+        if late:
+            self._deliver_speaker_update(key, result)
+        elif self.original_caption_callback is None:
+            self._deliver_joined_captions()
 
-    def _submit_aligned_captions(self) -> None:
-        """Called with the join lock held; preserve recognition/audio order."""
-        while self._pending_recognition_results:
-            key = next(iter(self._pending_recognition_results))
-            recognition = self._pending_recognition_results[key]
-            speaker = self._pending_speaker_results.pop(key, None)
-            if speaker is None and not recognition.unadmitted:
+    def _deliver_speaker_update(
+        self, key: tuple[int, int], result: SpeakerIdentification
+    ) -> None:
+        if self.caption_speaker_callback is not None:
+            deliver_worker_result(
+                self.caption_speaker_callback, CaptionSpeakerUpdate(f"{key[0]}:{key[1]}", result),
+                self.report_worker_failure, stage=WorkerStage.SPEAKER,
+                start_sample=key[0], end_sample=key[1],
+            )
+
+    def _deliver_joined_captions(self, *, flush: bool = False) -> None:
+        translator = self.translation_worker
+        if translator is None:
+            return
+        with self._speaker_join_lock:
+            if self._delivering_joined:
                 return
-            self._pending_recognition_results.pop(key)
-            if self.translation_worker is not None:
-                self.translation_worker.submit(recognition, speaker)
+            self._delivering_joined = True
+        while True:
+            with self._speaker_join_lock:
+                if not self._pending_recognition_results:
+                    self._delivering_joined = False
+                    return
+                key = next(iter(self._pending_recognition_results))
+                recognition = self._pending_recognition_results[key]
+                speaker = self._pending_speaker_results.get(key)
+                over_capacity = len(self._pending_recognition_results) > MAX_SPEAKER_MATCHES_WAITING
+                if speaker is None and not (flush or over_capacity or recognition.unadmitted):
+                    self._delivering_joined = False
+                    return
+                self._pending_recognition_results.pop(key)
+                self._pending_speaker_results.pop(key, None)
+                self._speaker_join_lock.notify_all()
+            deliver_worker_result(
+                lambda pair: translator.submit(*pair), (recognition, speaker),
+                self.report_worker_failure, stage=WorkerStage.TRANSLATION,
+                start_sample=recognition.start_sample, end_sample=recognition.end_sample,
+            )
 
     def log_capture_summary(self, source_name: str = "Microphone") -> None:
         start = self._performance_start
