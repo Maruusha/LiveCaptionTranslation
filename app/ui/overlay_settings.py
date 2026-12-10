@@ -67,30 +67,36 @@ def create_interface_settings() -> SettingsBackend:
     return QSettings(str(path), QSettings.Format.IniFormat)
 
 
-def _stored_bool(value: Any) -> bool:
+def stored_bool(value: Any, default: bool) -> bool:
     if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
-    return bool(value)
+        value = value.strip().lower()
+        if value in {"1", "true", "yes", "on"}:
+            return True
+        if value in {"0", "false", "no", "off"}:
+            return False
+    elif isinstance(value, (bool, int)) and value in (0, 1):
+        return bool(value)
+    return default
+
+
+def stored_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def load_overlay_appearance(settings: SettingsBackend) -> OverlayAppearance:
     """Read overlay values and repair invalid or old saved values."""
 
-    try:
-        font_size = int(settings.value("overlay/font_size", 13))
-        opacity = int(settings.value("overlay/opacity_percent", 88))
-    except (TypeError, ValueError):
-        font_size, opacity = 13, 88
     return OverlayAppearance(
-        font_size=font_size,
+        font_size=stored_int(settings.value("overlay/font_size"), 13),
         text_colour=str(settings.value("overlay/text_colour", "#ffffff")),
         background_colour=str(
             settings.value("overlay/background_colour", "#14181c")
         ),
-        opacity_percent=opacity,
-        click_through=_stored_bool(
-            settings.value("overlay/click_through", False)
-        ),
+        opacity_percent=stored_int(settings.value("overlay/opacity_percent"), 88),
+        click_through=stored_bool(settings.value("overlay/click_through"), False),
     ).normalized()
 
 
@@ -120,7 +126,6 @@ def save_overlay_geometry(
     geometry: QByteArray,
 ) -> None:
     settings.setValue("overlay/geometry", geometry)
-    settings.sync()
 
 
 class ColourButton(QPushButton):
@@ -204,6 +209,9 @@ class OverlaySettingsDialog(QDialog):
         form.addRow("Text colour:", self.text_colour)
         form.addRow("Background colour:", self.background_colour)
         form.addRow("", self.click_through)
+
+        self.reset_position = QCheckBox("Reset overlay position on save")
+        form.addRow("", self.reset_position)
 
         self.reset_button = QPushButton("Reset defaults")
         self.reset_button.setObjectName("resetOverlaySettings")

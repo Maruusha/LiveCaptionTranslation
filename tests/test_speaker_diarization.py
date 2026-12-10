@@ -40,10 +40,34 @@ def test_caption_assignment_uses_timeline_overlap_and_marks_uncertainty() -> Non
     assert first.label == "Person A"
     assert first.confidence == 1.0
     assert not first.overlap_detected
+    assert not first.mixed_speakers
     assert boundary.label == "Unknown"
-    assert boundary.overlap_detected
+    assert boundary.mixed_speakers
+    assert not boundary.overlap_detected
     assert missing.label == "Unknown"
     assert missing.speaker_index is None
+    assert not missing.mixed_speakers
+    assert not missing.overlap_detected
+
+
+def test_caption_assignment_counts_union_coverage_and_real_overlap() -> None:
+    turns = [
+        SpeakerTurn(0.0, 2.0, 0),
+        SpeakerTurn(0.0, 2.0, 0),
+        SpeakerTurn(1.0, 3.0, 0),
+        SpeakerTurn(2.5, 6.0, 1),
+    ]
+
+    single = assign_caption_speaker(turns[:3], 0.0, 6.0)
+    mixed = assign_caption_speaker(turns, 0.0, 6.0)
+
+    assert single.label == "Person A"
+    assert single.confidence == 0.5
+    assert not single.overlap_detected
+    assert mixed.label == "Unknown"
+    assert mixed.confidence == pytest.approx(3.5 / 6.0)
+    assert mixed.mixed_speakers
+    assert mixed.overlap_detected
 
 
 def test_diarizer_wraps_model_turns_and_performance() -> None:

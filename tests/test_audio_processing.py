@@ -3,8 +3,10 @@
 import numpy as np
 import pytest
 
+from app.audio.pipeline import CaptionPipeline
 from app.audio.processing import AudioProcessingWorker
 from app.core.queues import BoundedAudioFrameQueue
+from app.speech.vad import VoiceActivityWorker
 
 
 def drain_samples(queue: BoundedAudioFrameQueue) -> np.ndarray:
@@ -51,4 +53,52 @@ def test_worker_passes_through_existing_16khz_audio() -> None:
     assert frame is not None
     assert frame.captured_at == 12.5
     assert np.array_equal(frame.samples, samples)
+
+
+def test_native_queue_drop_keeps_its_position_after_resampling() -> None:
+    source = BoundedAudioFrameQueue(max_frames=1)
+    output = BoundedAudioFrameQueue()
+    native_chunk = np.ones(4_800, dtype=np.float32)
+    source.put(native_chunk, sample_rate=48_000)
+    assert source.put(native_chunk, sample_rate=48_000) == 1
+
+    processor = AudioProcessingWorker(source, output, lambda _warning: None)
+    processor.start()
+    processor.stop()
+
+    segments = []
+    gaps = []
+    vad = VoiceActivityWorker(
+        output, lambda _event: None, lambda _warning: None,
+        segment_callback=segments.append,
+        detector_factory=lambda: lambda _samples: {"start": 0},
+        min_segment_seconds=0.0, gap_callback=gaps.append,
+    )
+    vad.start()
+    vad.stop()
+    assert [(gap.start_sample, gap.end_sample) for gap in gaps] == [(0, 1_600)]
+    assert [(segment.start_sample, segment.end_sample) for segment in segments] == [
+        (1_600, 3_200)
+    ]
+
+
+def test_capture_validates_samples_and_keeps_downmix_and_timeline(monkeypatch):
+    levels, warnings = [], []
+    pipeline = CaptionPipeline(levels.append, warnings.append)
+    monkeypatch.setattr("app.audio.pipeline.monotonic", lambda: 10.0)
+    pipeline.accept_audio(np.ones((2, 2, 2)), 10)
+    pipeline.accept_audio(np.empty((0, 2)), 10)
+    pipeline.accept_audio(np.array([[np.nan, 0.0], [np.inf, 0.0]]), 10)
+    assert not levels
+    assert len(warnings) == 1
+    assert pipeline.audio_buffer.stats.dropped_frames == 1
+
+    source = np.array([[2.0, -2.0, 0.0], [2.0, 1.0, 0.0]], dtype=np.float32)
+    pipeline.accept_audio(source, 10)
+    frame = pipeline.audio_buffer.get_nowait()
+    assert frame.sequence == 1
+    assert frame.position.offset_seconds == pytest.approx(0.2)
+    assert frame.samples.tolist() == pytest.approx([0.0, 2 / 3])
+    assert source[0, 0] == 2.0
+    assert len(levels) == 1
 

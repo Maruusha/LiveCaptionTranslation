@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import isclose
 from threading import Event, Lock, Thread
 
 import numpy as np
 import soxr
 
-from app.core.queues import AudioFrame, BoundedAudioFrameQueue
+from app.core.queues import AudioFrame, AudioPosition, BoundedAudioFrameQueue
+from app.core.state import WorkerFailure, WorkerStage
 
 
 class AudioProcessingError(RuntimeError):
@@ -33,6 +35,8 @@ class AudioProcessingWorker:
         output_queue: BoundedAudioFrameQueue,
         warning_callback: Callable[[str], None],
         output_sample_rate: int = 16_000,
+        *,
+        failure_callback: Callable[[WorkerFailure], None] | None = None,
     ) -> None:
         if output_sample_rate <= 0:
             raise ValueError("output_sample_rate must be greater than zero.")
@@ -40,7 +44,9 @@ class AudioProcessingWorker:
         self.source_queue = source_queue
         self.output_queue = output_queue
         self.output_sample_rate = output_sample_rate
-        self._warning_callback = warning_callback
+        self._failure_callback = failure_callback or (
+            lambda failure: warning_callback(failure.description)
+        )
         self._stop_event = Event()
         self._thread: Thread | None = None
         self._stats_lock = Lock()
@@ -60,12 +66,13 @@ class AudioProcessingWorker:
 
         self._stop_event.clear()
         self._error = None
-        self._thread = Thread(
+        thread = Thread(
             target=self._run,
             name="audio-processing-worker",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
 
     def stop(self, timeout: float | None = 3.0) -> None:
         """Drain already accepted input, flush resampling, and stop."""
@@ -93,50 +100,56 @@ class AudioProcessingWorker:
 
     def _run(self) -> None:
         resampler: soxr.ResampleStream | None = None
-        input_sample_rate: int | None = None
-        last_capture_time: float | None = None
+        previous: AudioFrame | None = None
+        output_position = AudioPosition(0.0)
+        output_clock = 0.0
+
+        def emit(samples: np.ndarray) -> None:
+            nonlocal output_position, output_clock
+            self._emit_output(samples, output_clock, output_position)
+            seconds = samples.size / self.output_sample_rate
+            output_position = output_position.advance(seconds)
+            output_clock += seconds
+
+        def flush() -> None:
+            if resampler is not None:
+                emit(resampler.resample_chunk(np.empty(0, dtype=np.float32), last=True))
 
         try:
             while True:
                 frame = self.source_queue.get(timeout=0.05)
                 if frame is None:
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self.source_queue.closed:
                         break
                     continue
-
-                if frame.sample_rate != input_sample_rate:
-                    if resampler is not None and last_capture_time is not None:
-                        self._emit_output(
-                            resampler.resample_chunk(
-                                np.empty(0, dtype=np.float32),
-                                last=True,
-                            ),
-                            last_capture_time,
-                        )
-                    input_sample_rate = frame.sample_rate
-                    resampler = self._create_resampler(input_sample_rate)
+                if (
+                    previous is None
+                    or frame.sequence != previous.sequence + 1
+                    or frame.sample_rate != previous.sample_rate
+                    or frame.position.continuity != previous.position.continuity
+                    or not isclose(
+                        frame.position.offset_seconds,
+                        previous.position.offset_seconds + previous.duration_seconds,
+                        rel_tol=0.0,
+                        abs_tol=0.5 / self.output_sample_rate,
+                    )
+                ):
+                    flush()
+                    resampler = self._create_resampler(frame.sample_rate)
+                    output_position = replace(frame.position, continuity=frame.sequence)
+                    output_clock = frame.captured_at
 
                 self._record_input(frame)
-                last_capture_time = frame.captured_at
-                if resampler is None:
-                    self._emit_output(frame.samples, frame.captured_at)
-                else:
-                    self._emit_output(
-                        resampler.resample_chunk(frame.samples),
-                        frame.captured_at,
-                    )
+                emit(frame.samples if resampler is None else resampler.resample_chunk(frame.samples))
+                previous = frame
 
-            if resampler is not None and last_capture_time is not None:
-                self._emit_output(
-                    resampler.resample_chunk(
-                        np.empty(0, dtype=np.float32),
-                        last=True,
-                    ),
-                    last_capture_time,
-                )
+            flush()
+            end = self.source_queue.timeline_end
+            if end is not None:
+                self.output_queue.advance_timeline(end)
         except Exception as error:
             self._error = error
-            self._warning_callback(f"Audio processing stopped: {error}")
+            self._failure_callback(WorkerFailure(WorkerStage.AUDIO_PROCESSING, str(error)))
 
     def _create_resampler(
         self,
@@ -157,7 +170,9 @@ class AudioProcessingWorker:
             self._input_frames += 1
             self._input_seconds += frame.duration_seconds
 
-    def _emit_output(self, samples: np.ndarray, captured_at: float) -> None:
+    def _emit_output(
+        self, samples: np.ndarray, captured_at: float, position: AudioPosition
+    ) -> None:
         if samples.size == 0:
             return
 
@@ -166,6 +181,7 @@ class AudioProcessingWorker:
             output,
             sample_rate=self.output_sample_rate,
             captured_at=captured_at,
+            position=position,
         )
         with self._stats_lock:
             self._output_frames += 1
