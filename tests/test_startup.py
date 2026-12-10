@@ -2161,6 +2161,7 @@ def test_main_file_can_be_loaded_directly() -> None:
     result = subprocess.run(
         [sys.executable, "-I", "-c", command],
         cwd=project_root,
+        timeout=30,
         capture_output=True,
         check=False,
         text=True,

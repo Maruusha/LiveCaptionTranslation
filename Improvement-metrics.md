@@ -2,10 +2,6 @@
 
 Use the same French and English clips, device, model, and chunk settings for each before-and-after comparison. Run microphone and computer-audio trials separately. For a model comparison, change only the model. Record the app version or commit, the clip, the source, the settings, and whether the app was freshly launched or already running.
 
-## Measurement coverage
-
-All ten measurements are possible. Use repeatable local replay for timings and overload, physical devices for disconnect and capture checks, and verified reference transcripts for caption accuracy.
-
 ## Repeat a local replay
 
 Run the existing local models against an audio file at playback speed. Use the same input and settings for each comparison. The report measures delivery from the pipeline. The app’s performance window separately measures when each live chat bubble is updated.
@@ -20,8 +16,8 @@ A 12-second smoke replay in English mode with 5-second chunks and four Whisper t
 
 | Metric | Evidence available | Remaining comparison |
 | --- | --- | --- |
-| Time to visible original | Short English replay measured from chunk end to the chat update. | Repeat with French and English on physical microphone and computer audio. Record median, p95 and sample count. |
-| Time to visible translation | The replay measured the delay from the original bubble appearing to its translation filling in. | Repeat with French and English on physical microphone and computer audio. |
+| Time to visible original | The 20-second offscreen UI run measured speech end to chat update. The 12-second command-line run measured delivery to the callback. | Repeat on physical microphone and computer audio with French and English clips. Record median, p95 and sample count. |
+| Time to visible translation | The offscreen UI run measured the interval between bubble updates. The command-line run measured the interval between callbacks. | Repeat on both physical sources, including when a translation waits in the queue. |
 | Recognition backlog | The short replay measured peak waiting chunks, oldest waiting age and time to finish Stop. | Repeat under sustained overload and measure how long older deferred chunks take to finish. |
 | Dropped audio | The 9 December Automatic run processed 573.7 seconds with **0.000 s** dropped by either audio queue. | Compare each queue separately per 10 minutes, including under overload. |
 | Timeline accuracy | A controlled 2-second gap test stores the correct duration and starts the next caption at the gap end. | Induce a dropped block during real capture and measure gap error, next-caption timestamp error and any captions that cross the gap. |
@@ -44,7 +40,7 @@ The 1 December 2026 computer-audio run used a 10-second chunk limit. It processe
 | Capture queue audio dropped | **0.000 s** |
 | Processed queue audio dropped | **0.000 s** |
 
-These historical timings measure model processing. The replay below times chat updates separately. [Application log](logs/application.log)
+These historical timings measure model processing. The 20-second offscreen run below measured chat updates.
 
 The 30 October computer-audio run processed 67 chunks. It produced 65 English-to-French translations, one overload skip and one user skip, with zero translation failures or audio-queue drops. The speaker worker returned 63 labels and four Unknown results. Average process CPU was about 331%, final memory was 372 MiB and process peak was about 1.50 GiB. Speaker accuracy requires reference labels.
 
@@ -67,8 +63,6 @@ App version 0.1.0 replayed the first 20 seconds of `silero-en.wav` through the l
 | Stable microphone refresh | **46 ms** median, selection kept **3/3** times |
 | Stable computer-output refresh | **15 ms** median, selection kept **3/3** times |
 | Controlled timeline gap | Saved a 2.000-second gap and placed the next caption at its end, with **0 ms** error for both values in the injected test |
-
-Treat these as starting points. For a before-and-after comparison, repeat the same clip and settings several times under each condition. Keep the 30-minute RAM and game FPS runs separate from the short replay.
 
 ## Filtered history search
 
@@ -99,3 +93,15 @@ The first 20 seconds of `silero-en.wav` were replayed once per setting, in order
 | 4 | 31.17% | 13.82 s / 25.17 s | 3 | 25.42 s |
 
 The app currently uses four threads while the setting is paused. These short tests measure caption delay and CPU cost. FPS and frame-time effects still need a comparison in the same game scene.
+
+## Code review measurements, 10 December 2026
+
+These local measurements isolate individual operations. End-to-end caption delay and gaming FPS require separate runs.
+
+| Operation | Before | After | Measurement |
+| --- | ---: | ---: | --- |
+| Refresh metrics with no new timing samples | 132.68 µs | 11.12 µs | Median of five batches of 1,000 updates with 512 observations in each of five timing categories |
+| Compare a 300-word transcript with a 300-word reference | 97.67 ms | 26.90 ms | Median of five batches of three calls on identical seeded word sequences |
+| Split continuous speech at the 30-second cap | 5.61 MiB | 3.79 MiB | Peak traced allocation during one synthetic VAD run per version, with the input already queued and model inference stubbed |
+
+The 12-second English model replay after the cleanup delivered three originals and three translations, with zero dropped audio and zero failed jobs. Median delivery was 11.72 s for the original and another 0.33 s for the translation. The earlier smoke run was faster (7.69 s and 0.20 s). One run per version is insufficient to attribute that difference to the changes.

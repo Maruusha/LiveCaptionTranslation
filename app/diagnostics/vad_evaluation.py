@@ -13,7 +13,6 @@ import numpy as np
 from app.core.queues import BoundedAudioFrameQueue
 from app.diagnostics.audio_input import read_clip
 from app.speech.vad import (
-    SpeechEvent,
     SpeechSegment,
     VAD_SAMPLE_RATE,
     VoiceActivityWorker,
@@ -50,12 +49,11 @@ def evaluate_audio(
         max_frames=16,
     )
     source.put(audio, sample_rate=VAD_SAMPLE_RATE)
-    events: list[SpeechEvent] = []
     segments: list[SpeechSegment] = []
     warnings: list[str] = []
     worker = VoiceActivityWorker(
         source_queue=source,
-        event_callback=events.append,
+        event_callback=lambda _event: None,
         warning_callback=warnings.append,
         segment_callback=segments.append,
         detector_factory=detector_factory,
@@ -70,8 +68,8 @@ def evaluate_audio(
         VadEvaluationResult(
             name=name,
             audio_seconds=duration_seconds,
-            speech_starts=sum(event.kind == "speech_start" for event in events),
-            speech_ends=sum(event.kind == "speech_end" for event in events),
+            speech_starts=stats.speech_starts,
+            speech_ends=stats.speech_ends,
             segments=len(segments),
             filtered_short_segments=stats.filtered_short_segments,
             detected_speech_seconds=sum(

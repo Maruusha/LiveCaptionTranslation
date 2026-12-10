@@ -89,6 +89,14 @@ def test_capture_metrics_separate_phase_time_save_time_and_chat_updates() -> Non
         "chat_to_translation": {"samples": 1, "median_seconds": 1.0, "p95_seconds": 1.0},
     }
 
+    previous = metrics.summary
+    metrics.register_caption(21, 2.0, save_seconds=0.75)
+    metrics.record(PerformanceReport(12, 40, None, None, None), None, None, (None, None))
+    assert previous.timings["original_save"]["samples"] == 1
+    assert metrics.summary.timings["original_save"] == {
+        "samples": 2, "median_seconds": 0.5, "p95_seconds": 0.75,
+    }
+
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows process counters")
 def test_windows_snapshot_reads_process_memory() -> None:

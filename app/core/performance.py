@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from functools import cache
 from math import ceil
 import os
-from statistics import median
 import sys
 from threading import Lock
 from time import monotonic, process_time
@@ -36,10 +35,10 @@ def summarize_timings(values: Iterable[float]) -> TimingSummary | None:
     ordered = sorted(values)
     if not ordered:
         return None
-    return TimingSummary(
-        samples=len(ordered), median_seconds=median(ordered),
-        p95_seconds=ordered[ceil(0.95 * len(ordered)) - 1],
-    )
+    count = len(ordered)
+    middle = count // 2
+    median = ordered[middle] if count % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+    return TimingSummary(samples=count, median_seconds=median, p95_seconds=ordered[ceil(0.95 * count) - 1])
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +132,7 @@ class CaptureMetrics:
         self._timing_lock = Lock()
         self._caption_times: dict[int, _CaptionTiming] = {}
         self._timings: dict[str, deque[float]] = {}
+        self._timings_changed = False
 
     def set_phase(self, phase: str | None) -> None:
         if self._phase == phase:
@@ -181,6 +181,7 @@ class CaptureMetrics:
         if samples is None:
             samples = self._timings[name] = deque(maxlen=MAX_LATENCY_SAMPLES)
         samples.append(max(0.0, duration))
+        self._timings_changed = True
 
     def record(
         self,
@@ -225,7 +226,13 @@ class CaptureMetrics:
         if old is not None and old.oldest_waiting_peak_seconds is not None:
             age = max(age or 0.0, old.oldest_waiting_peak_seconds)
         with self._timing_lock:
-            timings = {name: summarize_timings(values) for name, values in self._timings.items()}
+            if self._timings_changed:
+                # All timing queues contain at least one observation.
+                timings = {name: summary for name, values in self._timings.items()
+                           if (summary := summarize_timings(values)) is not None}
+                self._timings_changed = False
+            else:
+                timings = old.timings if old else {}
         self.summary = PerformanceSummary(
             elapsed_seconds=elapsed,
             average_app_cpu_percent=running_average,
@@ -244,7 +251,7 @@ class CaptureMetrics:
             capture_audio_dropped_seconds=audio_dropped_seconds[0],
             processed_audio_dropped_seconds=audio_dropped_seconds[1],
             phase_seconds=self._phase_totals(self._clock()),
-            timings={name: timing for name, timing in timings.items() if timing is not None},
+            timings=timings,
             recognition_model_load_seconds=getattr(recognition, "model_load_seconds", None),
             oldest_waiting_peak_seconds=age,
             recognition_overload_skips=getattr(recognition, "overload_skips", None),

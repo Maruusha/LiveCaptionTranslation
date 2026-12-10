@@ -1,15 +1,13 @@
 # Live Caption Translation
 
-A Windows desktop app that creates live captions from a microphone or computer audio and translates between French and English. Speech and translation run locally after the models are installed. This is the first prototype version.
+A Windows desktop app for live French ↔ English captions. Choose a microphone or the sound playing through your speakers or headphones. Speech recognition and translation run locally after model installation.
 
 ## Features
 
-- Capture a microphone or the sound playing through a selected output device.
-- Show captions and translations as chat messages or in an overlay.
-- Pause and resume a recording, and revisit saved conversations.
-- Optionally label speakers and remember voices across conversations.
-
-The live speaker detector assigns one label per speech chunk. It does not reliably separate people speaking at the same time.
+- Read the original caption first. Its translation appears in the same bubble when ready. An optional overlay shows the latest caption.
+- Pause and resume the same recording while earlier captions finish. Reopen saved conversations, search all messages or search one chat, and finish pending translations later.
+- Turn on speaker labels or choose which voices to remember. Each chunk gets at most one label, including when people talk over each other.
+- Open **Graphs and detailed metrics** for CPU, memory, queue lengths and caption delays. Saved conversations retain a summary. **Open logs** shows recent diagnostic entries.
 
 ## Packages
 
@@ -25,7 +23,7 @@ The live speaker detector assigns one label per speech chunk. It does not reliab
 | silero-vad | 6.2.3 | Detects speech and silence |
 | faster-whisper | 1.2.1 | Converts speech to captions |
 | CTranslate2 | 4.8.3 | Runs speech recognition and translation models |
-| PyAV (`av`) | 16.0.1 | Audio support for faster-whisper |
+| PyAV (`av`) | 16.0.1 | Audio decoding for Whisper and local replay tools |
 | SentencePiece | 0.2.2 | Prepares text for translation |
 | sherpa-onnx | 1.12.33 | Speaker identification and offline diagnostics |
 
@@ -65,4 +63,4 @@ To install test tools and run the tests:
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The [improvement plan](plan-to-improve.md) lists open work and how to verify each change.
+GitHub Actions runs the Windows tests on pull requests. To start them manually, choose **Actions → Tests → Run workflow**. For repeatable local measurements, see the [metrics and replay guide](Improvement-metrics.md). Open engineering work is in the [improvement plan](plan-to-improve.md).

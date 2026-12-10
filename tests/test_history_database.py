@@ -68,6 +68,8 @@ def test_timeline_cursor_preserves_ties_and_capture_order_across_pages(tmp_path)
             )
         with database.reader() as reader:
             assert reader is not database
+            assert reader.get_latest_message(session_id).original_text == "3"
+            assert reader.list_sessions()[0].preview == "3"
             latest = reader.get_timeline_page(session_id, limit=2)
             previous = reader.get_timeline_page(session_id, before=latest.older, limit=2)
             earliest = reader.get_timeline_page(session_id, before=previous.older, limit=2)

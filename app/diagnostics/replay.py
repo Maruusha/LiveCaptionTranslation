@@ -47,13 +47,17 @@ def word_errors(reference: list[str], predicted: list[str]) -> dict[str, int | f
             if expected == actual:
                 current.append(previous[column - 1])
                 continue
-            dist, subs, deletions, insertions = previous[column - 1]
-            substitute = (dist + 1, subs + 1, deletions, insertions)
-            dist, subs, deletions, insertions = previous[column]
-            delete = (dist + 1, subs, deletions + 1, insertions)
-            dist, subs, deletions, insertions = current[-1]
-            insert = (dist + 1, subs, deletions, insertions + 1)
-            current.append(min(substitute, delete, insert, key=lambda operation: operation[0]))
+            substitute, delete, insert = previous[column - 1], previous[column], current[-1]
+            # Keep substitution, then deletion, as the tie-break order.
+            if substitute[0] <= delete[0] and substitute[0] <= insert[0]:
+                dist, subs, deletions, insertions = substitute
+                current.append((dist + 1, subs + 1, deletions, insertions))
+            elif delete[0] <= insert[0]:
+                dist, subs, deletions, insertions = delete
+                current.append((dist + 1, subs, deletions + 1, insertions))
+            else:
+                dist, subs, deletions, insertions = insert
+                current.append((dist + 1, subs, deletions, insertions + 1))
         previous = current
     distance, subs, deletions, insertions = previous[-1]
     return {

@@ -5,15 +5,13 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import numpy as np
-
 from app.core.performance import (
     build_performance_report,
     format_mebibytes,
     take_process_snapshot,
 )
 from app.diagnostics.audio_input import read_clip
-from app.speakers.diarization import SPEAKER_SAMPLE_RATE, SpeakerDiarizer
+from app.speakers.diarization import SpeakerDiarizer
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -26,10 +24,6 @@ DEFAULT_SAMPLE = (
 )
 
 
-def read_wave(path: Path) -> tuple[np.ndarray, int]:
-    return read_clip(path, limit_seconds=30 * 60), SPEAKER_SAMPLE_RATE
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("audio", nargs="?", type=Path, default=DEFAULT_SAMPLE)
@@ -39,11 +33,9 @@ def main() -> int:
     arguments = parser.parse_args()
 
     try:
-        samples, sample_rate = read_wave(arguments.audio)
+        samples = read_clip(arguments.audio, limit_seconds=30 * 60)
     except ValueError as error:
         parser.exit(1, f"Speaker evaluation failed. {error}\n")
-    if sample_rate != SPEAKER_SAMPLE_RATE:
-        raise RuntimeError(f"Expected {SPEAKER_SAMPLE_RATE} Hz audio.")
     start = take_process_snapshot()
     diarizer = SpeakerDiarizer(
         num_threads=arguments.threads,

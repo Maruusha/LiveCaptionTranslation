@@ -19,15 +19,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "history.sqlite3"
 SCHEMA_VERSION = 5
 
-_SESSION_SUMMARY_SELECT = """
+_MESSAGE_TIME = "COALESCE(capture_started_at, created_at)"
+_SESSION_SUMMARY_SELECT = f"""
     SELECT sessions.*,
            COALESCE((SELECT original_text FROM messages WHERE session_id = sessions.id
-                     ORDER BY id DESC LIMIT 1), 'No captions yet') AS preview,
+                     ORDER BY {_MESSAGE_TIME} DESC, id DESC LIMIT 1), 'No captions yet') AS preview,
            (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) AS message_count
     FROM sessions
 """
 
-_MESSAGE_TIME = "COALESCE(capture_started_at, created_at)"
 _EVENT_PRIORITY = "CASE WHEN event_type = 'resume' THEN 0 ELSE 2 END"
 _TIMELINE_EVENTS = "event_type IN ('pause', 'resume', 'audio_gap')"
 _MESSAGE_COMPLETION_TABLE = """
@@ -195,7 +195,7 @@ class DatabaseMaintenanceResult:
 
 
 class HistoryDatabase:
-    """Small synchronous repository used from the Qt interface thread."""
+    """Serialize writes and provide separate read connections for on-disk history."""
 
     def __init__(self, path: str | Path | None = None) -> None:
         configured_path = path or configured_history_path()
@@ -1029,7 +1029,7 @@ class HistoryDatabase:
         with self._lock:
             row = self._connection.execute(
                 f"""{_MESSAGE_SELECT} WHERE session_id = ?
-                   ORDER BY COALESCE(capture_started_at, created_at) DESC, id DESC LIMIT 1""",
+                   ORDER BY {_MESSAGE_TIME} DESC, id DESC LIMIT 1""",
                 (session_id,),
             ).fetchone()
         return self._message_from_row(row) if row is not None else None

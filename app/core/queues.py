@@ -78,11 +78,10 @@ class BoundedAudioFrameQueue:
         if sample_rate <= 0:
             raise ValueError("sample_rate must be greater than zero.")
 
-        owned_samples = np.asarray(samples, dtype=np.float32)
+        owned_samples = np.array(samples, dtype=np.float32, copy=True)
         if owned_samples.ndim != 1:
             raise ValueError("Audio frames must contain one mono channel.")
 
-        owned_samples = owned_samples.copy()
         owned_samples.setflags(write=False)
         dropped_now = 0
         with self._condition:

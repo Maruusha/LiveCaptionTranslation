@@ -246,6 +246,27 @@ def test_vad_worker_filters_a_very_short_non_speech_segment() -> None:
     assert worker.stats.filtered_short_segments == 1
 
 
+@pytest.mark.parametrize("detected_end", [True, False])
+def test_chunk_cap_applies_to_the_last_window_and_partial_tail(detected_end):
+    source = BoundedAudioFrameQueue()
+    audio = np.arange(1024 if detected_end else 850, dtype=np.float32)
+    source.put(audio, sample_rate=16_000)
+    segments = []
+    events = iter(({"start": 0}, {"end": 850}))
+    worker = VoiceActivityWorker(
+        source, lambda _event: None, lambda _warning: None, segments.append,
+        detector_factory=lambda: lambda _window: next(events),
+        max_segment_seconds=700 / 16_000, min_segment_seconds=0,
+    )
+    worker.start()
+    worker.stop()
+    assert [(s.start_sample, s.end_sample, s.forced_split) for s in segments] == [
+        (0, 700, True), (700, 850, False),
+    ]
+    assert all(not s.samples.flags.writeable for s in segments)
+    np.testing.assert_array_equal(np.concatenate([s.samples for s in segments]), audio[:850])
+
+
 def test_vad_failure_is_reported_to_the_session_stopper() -> None:
     def fail_to_load():
         raise RuntimeError("Missing VAD model")
