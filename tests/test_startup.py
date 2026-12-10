@@ -183,7 +183,7 @@ def test_main_window_starts_ready() -> None:
     assert window.microphone_selector.currentData().index == 12
     assert "Test Microphone" in window.microphone_selector.currentText()
     assert window.performance_view_selector.currentText() == "Simple stats"
-    assert not window.performance_view_selector.model().item(1).isEnabled()
+    assert window.performance_view_selector.model().item(1).isEnabled()
     assert window.performance_summary.text() == "No capture measured yet."
     assert window.language_selector.currentText() == "Automatic"
     assert window.caption_view_selector.currentText() == "Original and translation"
@@ -586,6 +586,7 @@ def test_microphone_controls_start_update_and_stop() -> None:
     assert window.speech_sensitivity_slider.isEnabled()
     assert window._session.history_session_id is None
     assert window._history.list_sessions()[0].status == "completed"
+    assert window._history.get_session_performance(window._history.list_sessions()[0].id) is not None
     assert "Duration: 01:05" in window.performance_summary.text()
     assert "Average CPU: 2.5%" in window.performance_summary.text()
     assert "Memory: 104.0 MiB" in window.performance_summary.text()
@@ -599,6 +600,87 @@ def test_microphone_controls_start_update_and_stop() -> None:
     assert window.translation_queue_status.text() == "Translation queue: 0 waiting  ·  0 processing"
 
     window.close()
+
+
+def test_diagnostics_windows_follow_capture_and_saved_summary(tmp_path, monkeypatch) -> None:
+    create_application(["diagnostics-test"])
+    log_path = tmp_path / "application.log"
+    log_path.write_text("First entry\n", encoding="utf-8")
+    monkeypatch.setattr("app.ui.main_window.LOG_FILE", log_path)
+    history_path = tmp_path / "history.sqlite3"
+
+    with closing(HistoryDatabase(history_path)) as history:
+        window = MainWindow(
+            device_provider=microphone_fixture, monitor_factory=FakeMicrophoneMonitor,
+            history_database=history,
+        )
+        window.show()
+        start_capture(window)
+        session_id = window._session.history_session_id
+        monitor = window._session.capture.monitor
+        monitor.recognition_stats = replace(monitor.recognition_stats, queued_segments=3)
+        window._update_performance_stats()
+        window.performance_view_selector.setCurrentIndex(1)
+        window.open_logs_button.click()
+        metrics = window._performance_window
+        logs = window._log_window
+        wait_until(lambda: "First entry" in logs.text.toPlainText())
+        assert metrics.isVisible() and logs.isVisible()
+        assert "3 captions" in metrics.summary.text()
+
+        log_path.with_suffix(".log.1").write_text("Backup entry\n", encoding="utf-8")
+        logs._file.setCurrentIndex(1)
+        wait_until(lambda: "Backup entry" in logs.text.toPlainText())
+        assert not logs.follow_live.isEnabled()
+        logs._file.setCurrentIndex(2)
+        wait_until(lambda: "unavailable" in logs._status.text())
+        logs._file.setCurrentIndex(0)
+        log_path.write_text("New live entry\n", encoding="utf-8")
+        wait_until(lambda: "New live entry" in logs.text.toPlainText())
+        log_path.replace(log_path.with_suffix(".log.1"))
+        log_path.write_text("After rotation\n", encoding="utf-8")
+        wait_until(lambda: "After rotation" in logs.text.toPlainText())
+        assert "rotated" in logs._status.text()
+
+        metrics.close()
+        logs.close()
+        assert window.performance_view_selector.currentIndex() == 0
+        assert window.runtime_state is RuntimeState.LIVE
+        assert not logs._timer.isActive()
+        window.performance_view_selector.setCurrentIndex(1)
+        assert "3 captions" in metrics.summary.text()
+        window.pause_resume_button.click()
+        wait_until(lambda: window.runtime_state is RuntimeState.PAUSED)
+        assert window._performance_timer.isActive()
+        assert history.get_session_performance(session_id) is None
+        window.pause_resume_button.click()
+        wait_until(lambda: window.runtime_state is RuntimeState.LIVE)
+        assert len(window._performance_metrics.samples) == 1
+        monitor.performance_report = replace(monitor.performance_report, elapsed_seconds=70)
+        monitor.recognition_stats = replace(monitor.recognition_stats, queued_segments=0, completed_segments=3)
+        window.stop_button.click()
+        wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+        summary = history.get_session_performance(session_id)
+        assert summary.elapsed_seconds == 70
+        assert summary.peak_captions_waiting == 3
+        assert summary.captions_completed == 3
+        assert window._performance_metrics.samples[-1].captions_waiting == 0
+        assert "Latest recording" in metrics.summary.text()
+        window.close()
+        wait_until(lambda: window._close_completed)
+
+    with closing(HistoryDatabase(history_path)) as history:
+        reopened = MainWindow(device_provider=microphone_fixture, history_database=history)
+        reopened.show()
+        wait_until(lambda: reopened._viewing_history_session_id == session_id)
+        reopened.performance_view_selector.setCurrentIndex(1)
+        metrics = reopened._performance_window
+        metrics.source.setCurrentIndex(1)
+        wait_until(lambda: "Captions: 3 completed" in metrics.summary.text())
+        assert metrics._chart_panel.isHidden()
+        assert reopened._performance_metrics is None
+        reopened.close()
+        wait_until(lambda: reopened._close_completed)
 
 
 def test_saved_computer_audio_starts_ready_even_without_a_microphone() -> None:

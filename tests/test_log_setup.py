@@ -2,6 +2,44 @@ import subprocess
 import sys
 from pathlib import Path
 
+from app.core.log_reader import LOG_PAGE_LINES, _open_log, read_log_page
+
+
+def test_log_reader_pages_without_overlap_and_follows_rotation(tmp_path) -> None:
+    path = tmp_path / "application.log"
+    lines = [f"entry {i}\n" for i in range(LOG_PAGE_LINES + 20)]
+    path.write_text("".join(lines), encoding="utf-8", newline="\n")
+    latest = read_log_page(path)
+    older = read_log_page(path, end=latest.start, previous=latest.version)
+    assert latest.text.splitlines(keepends=True) == lines[20:]
+    assert older.text.splitlines(keepends=True) == lines[:20]
+    assert read_log_page(path, previous=latest.version, only_if_changed=True) is None
+
+    backup = path.with_suffix(".log.1")
+    with _open_log(path) as reader:
+        path.rename(backup)
+        path.write_text("new live file\n", encoding="utf-8", newline="\n")
+        assert reader.readline() == b"entry 0\n"
+    fresh = read_log_page(path, end=latest.start, previous=latest.version)
+    assert fresh.rotated
+    assert fresh.text == "new live file\n"
+    assert read_log_page(backup).text == latest.text
+
+
+def test_log_reader_byte_limit_and_missing_file(tmp_path) -> None:
+    import pytest
+    from app.core.log_reader import LOG_PAGE_BYTES
+
+    path = tmp_path / "application.log"
+    with pytest.raises(OSError):
+        read_log_page(path)
+    line = b"warning: " + b"x" * (LOG_PAGE_BYTES // 4) + b"\n"
+    path.write_bytes(line * 8)
+    page = read_log_page(path)
+    assert page.start > 0
+    assert len(page.text.encode()) <= LOG_PAGE_BYTES
+    assert all(value.startswith("warning: ") for value in page.text.splitlines())
+
 
 def test_native_trace_logging_survives_rotation(tmp_path) -> None:
     script = """

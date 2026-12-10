@@ -78,6 +78,7 @@ Microphone OR selected computer output
 - **Hide** sits beside **Conversations** in the sidebar. **Show conversations** appears above the chat when the sidebar is hidden.
 - **Finish pending translate captions** translates saved originals with the local models, including after a restart. Captions whose translation failed can be retried from the same button.
 - **Refresh chat** above the messages reloads the open conversation and updates the sidebar while preserving the selection, search and both scroll positions. New messages auto-scroll when you are near the bottom. **To bottom** jumps to the latest caption.
+- **Graphs and detailed metrics** opens a separate window for app CPU, RAM, and caption and translation queues. Graphs show up to 15 minutes of the current or latest run. A final performance summary is saved with each recording and can be reopened from its conversation. **Open logs** opens a separate viewer for the live log and its three backups.
 - Persist source/device, language/display modes, chunk/sensitivity/voice-match controls, speaker detection, window/sidebar layout, and overlay appearance/visibility/geometry. Never start capture automatically; missing devices fall back to available ones.
 - Overlay: movable, resizable, always on top; configurable font, colours, opacity, click-through. DPI/multiple-monitor/game checks remain open.
 - Keep speakers left-aligned. Labels continue Person A…Z, AA, AB… without an application-level cap. A future explicit **You** action may right-align one speaker; never assume the first voice is the user.
@@ -125,6 +126,6 @@ Finish runtime quality and device tests before the full UI redesign, then check 
 - Caption/speaker/translation corrections; temporary previews; speaker colours; explicit You alignment.
 - Export text/Markdown/SRT/VTT, shortcuts, consent-based recording.
 - Settings import/export and user-managed history backup/restore.
-- Advanced model management/rollback, portable builds, graphs/history metrics, terminology lists, macOS/Linux.
+- Advanced model management/rollback, portable builds, saved performance charts, terminology lists, macOS/Linux.
 - Fast/Balanced/Accurate presets; automatic hardware/model choice, RAM-based chunk sizes, multiple Whisper workers/scaling on stronger hardware.
 - French ↔ Vietnamese only after FR↔EN is stable: reuse the pipeline and add vi models, language choices, font checks, language-specific tests later.

@@ -42,3 +42,12 @@ This local comparison used an in-memory SQLite database with 300 conversations a
 | --- | ---: | ---: |
 | One matching conversation | 3.49 ms | 1.00 ms |
 | No matching conversation | 2.13 ms | 0.18 ms |
+
+## Diagnostic windows
+
+The same 20-second English test clip was fed into the live pipeline offscreen with 5-second chunks and speaker detection disabled. Each condition ran once, with the windows closed first. App CPU is normalized across logical CPUs. Delay measures the median from chunk end to caption in the chat.
+
+| Diagnostic windows | Average app CPU | Median caption delay | Captions | Audio dropped |
+| --- | ---: | ---: | ---: | ---: |
+| Closed | 27.11% | 5.75 s | 6 | 0.000 s |
+| Both open | 26.02% | 4.77 s | 6 | 0.000 s |

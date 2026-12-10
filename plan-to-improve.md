@@ -551,8 +551,8 @@ Sources: performance counters, logging, worker statistics and both diagnostic mo
 ### O2. Make CPU/RAM statistics easy to interpret — P1 / S–M
 
 - **Observed:** process CPU can exceed 100%; peak RAM belongs to the process lifetime. Paused wall time can dilute session averages, and final RAM after model unloading hides peak active usage.
-- **Ways:** A) show core-equivalent CPU plus machine-normalized CPU; B) separate capture/inference/pause/drain durations; C) rolling CPU/RAM/queue graphs later.
-- **Recommend:** A+B. For illustration, 331% process CPU is roughly 3.31 logical-core equivalents, not 331% of the entire computer. Label memory units and measurement scope. Graphs should use a bounded sample buffer, not unlimited history in memory.
+- **Implemented.** The performance window shows machine-normalized app CPU, working-set RAM and rolling queues for the current or latest recording. Charts keep up to 15 minutes in memory. Final totals and sampled peaks are saved with the conversation. Simple stats still show core-equivalent CPU, where 331% is roughly 3.31 logical cores.
+- **Remaining.** Separate capture, inference, pause and drain durations and measure the overhead of the diagnostic views on real hardware.
 
 Also separate overload skips, user cancellations, unsupported languages, Unknown speakers and actual engine errors in counters. Current failed totals can include intentionally skipped work; they should not be interpreted as accuracy scores or all as model failures.
 
@@ -564,7 +564,7 @@ Also separate overload skips, user cancellations, unsupported languages, Unknown
 
 ### O4. Strengthen logs without storing private content — P1–P2 / M
 
-- **Current:** rotation and native faulthandler tracing already exist. Bootstrap imports occur before logging setup, and native trace writes are outside the normal logger's rotation accounting.
+- **Current.** The modeless log viewer can follow the active file or page through a rotated backup. Bootstrap imports occur before logging setup, and native trace writes are outside the normal logger's rotation accounting.
 - **Ways:** A) earlier minimal crash logging plus session/job/thread IDs; B) central queued log writer with warning rate limits; C) opt-in diagnostic bundle with redaction and retention limits.
 - **Recommend:** A, then B if logging contention is measured. Preserve four roughly 2 MiB files; describe the cap as approximate when a single record/trace is large. Test unwritable logs, rollover failure, duplicate setup, crash tracing after rotation and exceptions that might contain sensitive strings.
 

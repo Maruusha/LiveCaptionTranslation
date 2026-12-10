@@ -24,6 +24,7 @@ from app.audio.pipeline import (
     MicrophoneCaptureError,
     OriginalCaption,
 )
+from app.core.performance import CaptureMetrics, PerformanceReport
 from app.core.state import (
     CaptureControls,
     RuntimeState,
@@ -41,8 +42,9 @@ from app.speakers.identification import (
     SPEAKER_MODEL_VERSION,
     SpeakerIdentification,
 )
+from app.speech.recognition import RecognitionStats
 from app.speech.vad import AudioGap, VAD_SAMPLE_RATE
-from app.translation.translator import LocalTranslator, TranslationResult, translation_target
+from app.translation.translator import LocalTranslator, TranslationResult, TranslationStats, translation_target
 
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,7 @@ def _capture_time(origin: datetime | None, offset_seconds: float) -> str | None:
 class ActiveCapture:
     device: AudioDevice | OutputAudioDevice
     monitor: CaptureSource
+    performance: CaptureMetrics = field(default_factory=CaptureMetrics, compare=False)
 
     @property
     def pipeline(self) -> CaptionPipeline:
@@ -77,6 +80,16 @@ class ActiveCapture:
     @property
     def label(self) -> str:
         return "Computer audio" if isinstance(self.device, OutputAudioDevice) else "Microphone"
+
+    def record_performance(
+        self,
+        report: PerformanceReport | None,
+        recognition: RecognitionStats | None,
+        translation: TranslationStats | None,
+    ) -> None:
+        if report is not None:
+            dropped = getattr(self.pipeline, "audio_drop_seconds", (None, None))
+            self.performance.record(report, recognition, translation, dropped)
 
 
 @dataclass(slots=True)
@@ -568,11 +581,18 @@ class SessionService:
         if session_id is not None:
             status = "incomplete" if error is not None else "completed"
             ended_at = local_timestamp()
+            pipeline = capture.pipeline
+            capture.record_performance(
+                getattr(pipeline, "performance_report", None),
+                getattr(pipeline, "recognition_stats", None),
+                getattr(pipeline, "translation_stats", None),
+            )
+            performance = capture.performance.summary
             with self._caption_write_lock:
                 self._write_history(
                     session_id, "Session finish", "",
                     lambda: self._history.finish_session(
-                        session_id, status=status, ended_at=ended_at
+                        session_id, status=status, ended_at=ended_at, performance=performance,
                     ),
                 )
             self.drain_captions()

@@ -283,6 +283,35 @@ def test_search_finds_titles_original_text_and_translations() -> None:
     assert [match.session_id for match in previous] == [lesson_id]
 
 
+def test_performance_summary_finishes_atomically_and_is_deleted_with_session(tmp_path) -> None:
+    from app.core.performance import CaptureMetrics, PerformanceReport
+
+    path = tmp_path / "history.sqlite3"
+    database = HistoryDatabase(path)
+    try:
+        session_id = create_session(database)
+        metrics = CaptureMetrics()
+        metrics.record(PerformanceReport(15, 50, 2, 4, 8), None, None, (0.25, 0.0))
+        with sqlite3.connect(path) as connection:
+            connection.execute("""CREATE TRIGGER reject_summary BEFORE INSERT ON session_performance
+                                  BEGIN SELECT RAISE(ABORT, 'summary write failed'); END""")
+            with pytest.raises(sqlite3.IntegrityError, match="summary write failed"):
+                database.finish_session(session_id, performance=metrics.summary)
+            assert database.get_session(session_id).status == "live"
+            assert [event.event_type for event in database.get_events(session_id)] == ["start"]
+            connection.execute("DROP TRIGGER reject_summary")
+
+        database.finish_session(session_id, performance=metrics.summary)
+        database.finish_session(session_id, performance=metrics.summary)
+        with database.reader() as reader:
+            assert reader.get_session_performance(session_id) == metrics.summary
+        assert [event.event_type for event in database.get_events(session_id)] == ["start", "stop"]
+        database.delete_session(session_id)
+        assert database.get_session_performance(session_id) is None
+    finally:
+        database.close()
+
+
 def test_rename_and_delete_rules_preserve_active_sessions() -> None:
     database = HistoryDatabase(":memory:")
     closed_id = create_session(database, "Old title")
@@ -473,7 +502,7 @@ def test_fresh_database_creates_complete_history_schema(tmp_path) -> None:
     assert not list(tmp_path.glob("*.backup*"))
 
 
-def test_version_five_history_without_completion_times_stays_readable(tmp_path):
+def test_version_five_history_without_optional_tables_stays_readable(tmp_path):
     database_path = tmp_path / "existing.sqlite3"
     database = HistoryDatabase(database_path)
     session_id = create_session(database)
@@ -483,6 +512,7 @@ def test_version_five_history_without_completion_times_stays_readable(tmp_path):
         original_text="Existing caption", target_language="fr", translated_text="Sous-titre existant",
     )
     database._connection.execute("DROP TABLE message_completion_times")
+    database._connection.execute("DROP TABLE session_performance")
     database.close()
 
     reopened = HistoryDatabase(database_path)
@@ -491,6 +521,7 @@ def test_version_five_history_without_completion_times_stays_readable(tmp_path):
         assert message.translated_text == "Sous-titre existant"
         assert message.caption_completed_at is None
         assert message.translation_completed_at is None
+        assert reopened.get_session_performance(session_id) is None
     finally:
         reopened.close()
 

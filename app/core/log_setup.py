@@ -9,6 +9,8 @@ from pathlib import Path
 
 
 LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+LOG_FILE = Path(__file__).resolve().parents[2] / "logs" / "application.log"
+LOG_BACKUP_COUNT = 3
 
 
 class DiagnosticFileHandler(RotatingFileHandler):
@@ -29,10 +31,8 @@ class DiagnosticFileHandler(RotatingFileHandler):
 
 def configure_logging() -> Path:
     """Log to the terminal and a bounded file inside the project."""
-    project_root = Path(__file__).resolve().parents[2]
-    log_directory = project_root / "logs"
-    log_directory.mkdir(parents=True, exist_ok=True)
-    log_file = log_directory / "application.log"
+    log_file = LOG_FILE
+    log_file.parent.mkdir(parents=True, exist_ok=True)
 
     root_logger = logging.getLogger()
     if getattr(root_logger, "_live_caption_configured", False):
@@ -47,7 +47,7 @@ def configure_logging() -> Path:
     file_handler = DiagnosticFileHandler(
         log_file,
         maxBytes=2 * 1024 * 1024,
-        backupCount=3,
+        backupCount=LOG_BACKUP_COUNT,
         encoding="utf-8",
     )
     file_handler.setFormatter(formatter)

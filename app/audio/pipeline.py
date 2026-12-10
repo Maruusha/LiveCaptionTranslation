@@ -271,6 +271,10 @@ class CaptionPipeline:
         return self.last_performance_report
 
     @property
+    def audio_drop_seconds(self) -> tuple[float, float]:
+        return self.audio_buffer.stats.dropped_seconds, self.processed_audio_buffer.stats.dropped_seconds
+
+    @property
     def voice_activity_stats(self) -> VoiceActivityStats | None:
         worker = self.voice_activity_worker
         return worker.stats if worker is not None else None

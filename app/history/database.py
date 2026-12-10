@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 from threading import RLock
 
+from app.core.performance import PerformanceSummary
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "history.sqlite3"
@@ -33,6 +35,12 @@ CREATE TABLE IF NOT EXISTS message_completion_times (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     caption_completed_at TEXT,
     translation_completed_at TEXT
+)
+"""
+_CAPTURE_PERFORMANCE_TABLE = """
+CREATE TABLE IF NOT EXISTS session_performance (
+    session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL
 )
 """
 _MESSAGES_WITH_COMPLETION_TIMES = """
@@ -202,6 +210,7 @@ class HistoryDatabase:
             self._initialize_schema()
             self._connection.executescript(f"""
                 {_MESSAGE_COMPLETION_TABLE};
+                {_CAPTURE_PERFORMANCE_TABLE};
                 CREATE INDEX IF NOT EXISTS messages_timeline_index
                 ON messages(session_id, {_MESSAGE_TIME}, id);
                 CREATE INDEX IF NOT EXISTS session_events_timeline_index
@@ -505,7 +514,8 @@ class HistoryDatabase:
             return session_id
 
     def finish_session(
-        self, session_id: int, status: str = "completed", *, ended_at: str | None = None
+        self, session_id: int, status: str = "completed", *, ended_at: str | None = None,
+        performance: PerformanceSummary | None = None,
     ) -> None:
         if status not in {"completed", "incomplete"}:
             raise ValueError(f"A finished session cannot have status: {status}")
@@ -525,6 +535,18 @@ class HistoryDatabase:
                 """,
                 (session_id, ended_at),
             )
+            if performance is not None:
+                self._connection.execute(
+                    "INSERT INTO session_performance(session_id, summary) VALUES (?, ?)",
+                    (session_id, json.dumps(asdict(performance))),
+                )
+
+    def get_session_performance(self, session_id: int) -> PerformanceSummary | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT summary FROM session_performance WHERE session_id = ?", (session_id,),
+            ).fetchone()
+        return PerformanceSummary(**json.loads(row["summary"])) if row is not None else None
 
     def pause_session(self, session_id: int, *, occurred_at: str | None = None) -> None:
         """Mark one open session paused and record its pause boundary."""

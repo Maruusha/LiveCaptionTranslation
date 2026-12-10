@@ -9,7 +9,7 @@ import sqlite3
 
 import numpy as np
 from PySide6.QtCore import QLockFile, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QFont, QResizeEvent, QStandardItemModel
+from PySide6.QtGui import QCloseEvent, QFont, QResizeEvent
 from PySide6.QtMultimedia import QMediaDevices
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -52,7 +52,8 @@ from app.audio.loopback import (
     list_output_devices,
     refresh_output_devices,
 )
-from app.core.performance import PerformanceReport, format_mebibytes
+from app.core.log_setup import LOG_FILE
+from app.core.performance import CaptureMetrics, PerformanceReport, format_mebibytes
 from app.core.session import (
     CAPTION_VIEW_BATCH,
     ActiveCapture,
@@ -100,6 +101,7 @@ from app.ui.history_sidebar import (
     ConversationSidebar, LIVE_ITEM_KEY, MESSAGE_MATCH_ROLE, message_result_item,
 )
 from app.ui.history_reader import HistoryReader
+from app.ui.log_window import LogWindow
 from app.ui.overlay_settings import (
     OverlaySettingsDialog,
     SettingsBackend,
@@ -110,6 +112,7 @@ from app.ui.overlay_settings import (
     save_overlay_geometry,
 )
 from app.ui.people_dialog import RememberedPeopleDialog
+from app.ui.performance_window import PerformanceWindow
 
 
 MonitorFactory = Callable[
@@ -242,6 +245,9 @@ class MainWindow(QMainWindow):
         self._close_after_history_retry = False
         self._unsaved_close_dialog: QMessageBox | None = None
         self._discard_history_on_close = False
+        self._performance_metrics: CaptureMetrics | None = None
+        self._performance_window: PerformanceWindow | None = None
+        self._log_window: LogWindow | None = None
         self._interface_settings = interface_settings or create_interface_settings()
         if recovered_sessions:
             logger.info(
@@ -726,14 +732,10 @@ class MainWindow(QMainWindow):
         self.performance_view_selector = QComboBox()
         self.performance_view_selector.setObjectName("performanceViewSelector")
         self.performance_view_selector.addItem("Simple stats")
-        self.performance_view_selector.addItem(
-            "Graphs and detailed metrics (planned)"
-        )
-        performance_model = self.performance_view_selector.model()
-        if isinstance(performance_model, QStandardItemModel):
-            planned_item = performance_model.item(1)
-            if planned_item is not None:
-                planned_item.setEnabled(False)
+        self.performance_view_selector.addItem("Graphs and detailed metrics")
+        self.performance_view_selector.currentIndexChanged.connect(self._select_performance_view)
+        self.open_logs_button = QPushButton("Open logs")
+        self.open_logs_button.clicked.connect(self._open_log_window)
 
         self.performance_summary = QLabel("No capture measured yet.")
         self.performance_summary.setObjectName("performanceSummary")
@@ -746,6 +748,7 @@ class MainWindow(QMainWindow):
             self.performance_view_selector,
             stretch=1,
         )
+        performance_selector_layout.addWidget(self.open_logs_button)
 
         performance_group = QGroupBox("Processing settings and performance")
         performance_layout = QVBoxLayout()
@@ -1062,6 +1065,7 @@ class MainWindow(QMainWindow):
         changed_chat = self._timeline_session_id != session_id
         if changed_chat:
             self._reset_chat_search()
+            self._refresh_saved_performance()
         self.search_chat_button.setEnabled(True)
         replacing = changed_chat or latest
         if replacing:
@@ -1263,6 +1267,7 @@ class MainWindow(QMainWindow):
         session_id = self._viewing_history_session_id
         if saved:
             self._timeline_cache.clear()
+            self._refresh_saved_performance()
             position = self.caption_chat.verticalScrollBar().value()
             self._refresh_conversation_sidebar(self.conversation_sidebar.selected_key())
             if session_id is not None:
@@ -1411,11 +1416,13 @@ class MainWindow(QMainWindow):
         if not self._showing_live_conversation:
             self._set_saved_conversation_title(session_id)
         self._render_saved_translation_button()
+        self._refresh_saved_performance()
         self._read_timeline_page(session_id, before=None, replacing=True, match=match)
 
     def _refresh_conversations_by_user(self) -> None:
         self._history_search_timer.stop()
         self._drain_queued_captions()
+        self._refresh_saved_performance()
         self._refresh_conversation_sidebar(
             reload_selected=True,
             sidebar_position=self.conversation_sidebar.list_widget.verticalScrollBar().value(),
@@ -1443,6 +1450,7 @@ class MainWindow(QMainWindow):
             self.search_chat_button.setEnabled(False)
             self.caption_chat.clear_messages()
             self._render_saved_translation_button()
+            self._refresh_saved_performance()
 
     def _rename_conversation(self, session_id: int) -> None:
         session = self._history.get_session(session_id)
@@ -1944,6 +1952,7 @@ class MainWindow(QMainWindow):
         self._showing_live_conversation = True
         self._viewing_history_session_id = self._session.history_session_id
         self._overlay_session_id = self._viewing_history_session_id
+        self._performance_metrics = capture.performance
         self.search_chat_button.setEnabled(self._viewing_history_session_id is not None)
         if not event.resumed:
             self._reset_chat_search()
@@ -1971,10 +1980,10 @@ class MainWindow(QMainWindow):
             self._overlay_caption_time = None
             self._performance_details.set_summary("Measuring performance…")
         self._performance_timer.start()
+        self._refresh_saved_performance()
+        self._render_performance_window()
 
     def _present_capture_stopping(self, event: CaptureStopping) -> None:
-        if not event.pausing:
-            self._performance_timer.stop()
         self.input_level.setValue(0)
         self._render_capture_controls()
         self.statusBar().showMessage(
@@ -2141,6 +2150,7 @@ class MainWindow(QMainWindow):
             self._refresh_conversation_sidebar(LIVE_ITEM_KEY)
             return
 
+        self._performance_timer.stop()
         self._show_processing_queues()
         pipeline = event.capture.pipeline
         self._show_performance_report(
@@ -2167,6 +2177,8 @@ class MainWindow(QMainWindow):
                         scroll_position=self.caption_chat.verticalScrollBar().value(),
                     )
             self._refresh_conversation_sidebar(self._viewing_history_session_id)
+        self._refresh_saved_performance()
+        self._render_performance_window()
 
         request = event.operation.request
         show_ready = not request.close_window and request.after_stop is None
@@ -2770,14 +2782,73 @@ class MainWindow(QMainWindow):
             self._render_capture_controls()
         recognition_stats = pipeline.recognition_stats
         translation_stats = pipeline.translation_stats
+        report = pipeline.performance_report
+        capture.record_performance(report, recognition_stats, translation_stats)
         self._show_processing_queues(recognition_stats, translation_stats)
         self._show_performance_report(
-            pipeline.performance_report,
+            report,
             pipeline.voice_activity_stats,
             recognition_stats,
             translation_stats,
             getattr(pipeline, "speaker_identification_stats", None),
         )
+        self._render_performance_window()
+
+    def _select_performance_view(self, index: int) -> None:
+        window = self._performance_window
+        if index == 0:
+            if window is not None:
+                window.hide()
+            self._history_reader.cancel("performance summary")
+            return
+        if window is None:
+            window = self._performance_window = PerformanceWindow(self)
+            window.closed.connect(lambda: self.performance_view_selector.setCurrentIndex(0))
+            window.source.currentIndexChanged.connect(self._change_performance_source)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        self._change_performance_source()
+
+    def _change_performance_source(self) -> None:
+        self._refresh_saved_performance()
+        self._render_performance_window()
+
+    def _render_performance_window(self) -> None:
+        window = self._performance_window
+        if window is not None and window.isVisible() and not window.isMinimized() and not window.viewing_saved:
+            state = "Latest recording" if self._session.capture is None else self.runtime_state.name.capitalize()
+            window.set_live(self._performance_metrics, state)
+
+    def _refresh_saved_performance(self) -> None:
+        self._history_reader.cancel("performance summary")
+        window = self._performance_window
+        if window is None or not window.isVisible() or not window.viewing_saved:
+            return
+        session_id = self._viewing_history_session_id
+        if session_id is None or self._showing_live_conversation:
+            window.set_saved("Select a saved conversation to view its performance summary.")
+            return
+        window.set_saved("Loading performance summary…")
+
+        def ready(result):
+            if result is None:
+                window.set_saved("Could not load the performance summary.")
+            elif result[0] is None:
+                window.set_saved("No performance summary recorded")
+            else:
+                window.set_saved(self.chat_group.title(), result[0])
+
+        self._history_reader.request(
+            "performance summary", lambda history: (history.get_session_performance(session_id),), ready,
+        )
+
+    def _open_log_window(self) -> None:
+        if self._log_window is None:
+            self._log_window = LogWindow(LOG_FILE, self)
+        self._log_window.show()
+        self._log_window.raise_()
+        self._log_window.activateWindow()
 
     def _show_processing_queues(
         self,
@@ -3055,6 +3126,10 @@ class MainWindow(QMainWindow):
         self._close_completed = True
         self._performance_timer.stop()
         self._stop_poll_timer.stop()
+        if self._performance_window is not None:
+            self._performance_window.close()
+        if self._log_window is not None:
+            self._log_window.close()
         self.caption_overlay.hide()
         super().closeEvent(event)
         self.application_exit_requested.emit()
