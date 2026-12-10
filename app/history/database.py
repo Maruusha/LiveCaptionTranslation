@@ -611,18 +611,21 @@ class HistoryDatabase:
         occurred_at: str,
         ended_at: str | None,
     ) -> HistoryEvent:
+        if not (
+            isfinite(start_offset_seconds)
+            and isfinite(end_offset_seconds)
+            and 0 <= start_offset_seconds < end_offset_seconds
+        ):
+            raise sqlite3.IntegrityError("Invalid audio gap time range.")
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             existing = self._connection.execute(
-                """SELECT id FROM session_events WHERE session_id = ? AND event_type = 'audio_gap'
+                """SELECT * FROM session_events WHERE session_id = ? AND event_type = 'audio_gap'
                    AND start_offset_seconds = ? AND end_offset_seconds = ?""",
                 (session_id, start_offset_seconds, end_offset_seconds),
             ).fetchone()
             if existing is not None:
-                return HistoryEvent(
-                    int(existing["id"]), session_id, "audio_gap", occurred_at, ended_at,
-                    start_offset_seconds, end_offset_seconds,
-                )
+                return self._event_from_row(existing)
             cursor = self._connection.execute(
                 """
                 INSERT INTO session_events(
@@ -1736,19 +1739,36 @@ class HistoryDatabase:
         """Check structure, foreign keys and caption ownership without changing data."""
 
         with self._lock:
-            details = self._quick_check()
-            if details != ("ok",):
-                return details
-            violation = self._connection.execute("PRAGMA foreign_key_check").fetchone()
-            if violation is not None:
-                return (f"Foreign key violation in {violation[0]} row {violation[1]}.",)
-            mismatch = self._connection.execute(
-                """SELECT messages.id FROM messages JOIN session_persons
-                       ON messages.session_person_id = session_persons.id
-                   WHERE messages.session_id != session_persons.session_id LIMIT 1"""
-            ).fetchone()
-            if mismatch is not None:
-                return (f"Caption {mismatch[0]} references a speaker from another conversation.",)
+            return self._check_integrity(self._connection)
+
+    @staticmethod
+    def _check_integrity(
+        connection: sqlite3.Connection, *, check_search: bool = False,
+    ) -> tuple[str, ...]:
+        details = tuple(str(row[0]) for row in connection.execute("PRAGMA quick_check"))
+        if details != ("ok",):
+            return details
+        violation = connection.execute("PRAGMA foreign_key_check").fetchone()
+        if violation is not None:
+            return (f"Foreign key violation in {violation[0]} row {violation[1]}.",)
+        mismatch = connection.execute(
+            """SELECT messages.id FROM messages JOIN session_persons
+                   ON messages.session_person_id = session_persons.id
+               WHERE messages.session_id != session_persons.session_id LIMIT 1"""
+        ).fetchone()
+        if mismatch is not None:
+            return (f"Caption {mismatch[0]} references a speaker from another conversation.",)
+        if check_search:
+            try:
+                with connection:
+                    connection.execute(
+                        """INSERT INTO messages_fts(messages_fts, rank)
+                           VALUES ('integrity-check', 1)"""
+                    )
+            except sqlite3.DatabaseError as error:
+                if error.sqlite_errorcode != sqlite3.SQLITE_CORRUPT_VTAB:
+                    raise
+                return ("The caption search index does not match the saved messages.",)
         return ("ok",)
 
     def _quick_check(self) -> tuple[str, ...]:
@@ -1770,19 +1790,8 @@ class HistoryDatabase:
         """Check integrity and reclaim unused SQLite pages when safe."""
 
         with self._lock:
-            details = self.integrity_check()
+            details = self._check_integrity(self._connection, check_search=True)
             size_before = self.database_size_bytes()
-            if details == ("ok",):
-                try:
-                    with self._connection:
-                        self._connection.execute(
-                            """INSERT INTO messages_fts(messages_fts, rank)
-                               VALUES ('integrity-check', 1)"""
-                        )
-                except sqlite3.DatabaseError as error:
-                    if error.sqlite_errorcode != sqlite3.SQLITE_CORRUPT_VTAB:
-                        raise
-                    details = ("The caption search index does not match the saved messages.",)
             if details != ("ok",):
                 return DatabaseMaintenanceResult(
                     integrity_ok=False,
@@ -1803,6 +1812,21 @@ class HistoryDatabase:
     def backup_to(self, destination: str | Path) -> Path:
         """Create a consistent SQLite backup without replacing an existing file."""
 
+        with self.reader() as source, source._lock:
+            return self._copy_history(source._connection, destination)
+
+    @classmethod
+    def restore_backup(cls, backup: str | Path, destination: str | Path) -> Path:
+        """Verify and restore a backup into a new file, keeping the source intact."""
+
+        source = sqlite3.connect(Path(backup).resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            return cls._copy_history(source, destination)
+        finally:
+            source.close()
+
+    @classmethod
+    def _copy_history(cls, source: sqlite3.Connection, destination: str | Path) -> Path:
         if str(destination) == ":memory:":
             raise ValueError("Backup destination must be a file.")
         destination_path = Path(destination)
@@ -1817,10 +1841,19 @@ class HistoryDatabase:
         try:
             backup_connection = sqlite3.connect(temporary_path)
             try:
-                with self._lock:
-                    self._connection.backup(backup_connection)
-                if backup_connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                    raise sqlite3.DatabaseError("The backup failed SQLite's consistency check.")
+                source.backup(backup_connection)
+                metadata = backup_connection.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                if metadata != (str(SCHEMA_VERSION),):
+                    raise sqlite3.DatabaseError(
+                        f"The history copy must use schema version {SCHEMA_VERSION}."
+                    )
+                details = cls._check_integrity(backup_connection, check_search=True)
+                if details != ("ok",):
+                    raise sqlite3.DatabaseError(" ".join(details))
+                # Publish a standalone file regardless of the source's journal mode.
+                backup_connection.execute("PRAGMA journal_mode = DELETE")
             finally:
                 backup_connection.close()
             if os.name == "nt":

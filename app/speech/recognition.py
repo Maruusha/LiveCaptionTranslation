@@ -7,21 +7,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
-from pathlib import Path
 from threading import Condition, Event, Thread
 from time import monotonic, perf_counter
 from typing import Protocol
 
+from app.core.model_assets import WHISPER
 from app.core.state import WorkerFailure, WorkerStage, deliver_worker_result, notify_worker
 from app.speech.vad import SpeechSegment, VAD_SAMPLE_RATE
 
-
-MODEL_DIRECTORY = (
-    Path(__file__).resolve().parents[2]
-    / "models"
-    / "speech"
-    / "faster-whisper-small"
-)
 
 CATCH_UP_AFTER_SECONDS = 60.0
 MAX_DEFERRED_SECONDS = 120
@@ -201,19 +194,19 @@ class RecognitionStats:
 
 def create_faster_whisper_model(cpu_threads: int = DEFAULT_WHISPER_THREADS) -> WhisperLikeModel:
     """Load the multilingual small model strictly from the project folder."""
-    if not (MODEL_DIRECTORY / "model.bin").is_file():
-        raise RecognitionError(
-            "The local speech-recognition model is missing from "
-            f"{MODEL_DIRECTORY}."
-        )
+    try:
+        WHISPER.require()
+    except ValueError as error:
+        raise RecognitionError(str(error)) from error
 
     from faster_whisper import WhisperModel
 
     return WhisperModel(
-        str(MODEL_DIRECTORY),
+        str(WHISPER.directory),
         device="cpu",
         compute_type="int8",
         cpu_threads=cpu_threads,
+        num_workers=1,
         local_files_only=True,
     )
 

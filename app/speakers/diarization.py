@@ -10,15 +10,11 @@ from typing import Protocol
 
 import numpy as np
 
+from app.core.model_assets import SPEAKER_EMBEDDING, SPEAKER_SEGMENTATION
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-SPEAKER_MODEL_ROOT = PROJECT_ROOT / "models" / "speakers"
-DEFAULT_SEGMENTATION_MODEL = (
-    SPEAKER_MODEL_ROOT
-    / "sherpa-onnx-pyannote-segmentation-3-0"
-    / "model.int8.onnx"
-)
-DEFAULT_EMBEDDING_MODEL = SPEAKER_MODEL_ROOT / "nemo_en_titanet_small.onnx"
+
+DEFAULT_SEGMENTATION_MODEL = SPEAKER_SEGMENTATION.directory / SPEAKER_SEGMENTATION.files[0]
+DEFAULT_EMBEDDING_MODEL = SPEAKER_EMBEDDING.directory / SPEAKER_EMBEDDING.files[0]
 SPEAKER_SAMPLE_RATE = 16_000
 
 

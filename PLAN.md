@@ -9,7 +9,7 @@ A Windows desktop app for local microphone/computer-audio captions, French ↔ E
 - Work and verify in small stages. Finish major runtime validation before the WhatsApp-inspired UI redesign, then package the app.
 - Use project-local environments, packages, models, caches, and helpers. Use `.venv`; use local `.conda` only if needed. Do not install globally.
 - Keep one Whisper worker: multiple workers previously harmed game performance on this PC.
-- Make Git changes only when requested. Keep the current branch, main, and develop locally.
+- Make Git changes only when requested.
 
 ## Stack and files
 
@@ -40,8 +40,7 @@ vendor/ or tools/      Future bundled helpers
 
 These generated/local directories stay outside Git. UI settings use Qt's application configuration directory unless LIVE_CAPTION_SETTINGS_PATH overrides it. LIVE_CAPTION_HISTORY_PATH overrides history. Tests use in-memory stores by default and temporary files for disk-specific checks.
 
-GitHub Desktop Git on this PC: `C:\Users\duong\AppData\Local\GitHubDesktop\app-3.6.7\resources\app\git\cmd\git.exe`.
-Locate the newest app-* copy after Desktop updates; never hardcode it in the application.
+Use Git from the shell or through the current GitHub Desktop installation.
 
 The [README](README.md) covers installation, launch and tests.
 

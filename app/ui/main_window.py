@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -78,7 +79,8 @@ from app.core.session import (
 )
 from app.core.state import CaptureControls, RuntimeState, WorkerFailure
 from app.history.database import (
-    HistoryDatabase, HistoryEvent, HistoryMessage, HistorySession, MessageMatch, PersonVoiceSignature,
+    DatabaseMaintenanceResult, HistoryDatabase, HistoryEvent, HistoryMessage, HistorySession,
+    MessageMatch, PersonVoiceSignature,
     TimelineKey, TimelinePage,
     configured_history_path,
 )
@@ -264,6 +266,8 @@ class MainWindow(QMainWindow):
         self._live_has_audio_gaps = False
         self._overlay_caption_time: float | None = None
         self._history_reader = HistoryReader(self._history, self)
+        self._history_operation: str | None = None
+        self._close_after_history_operation = False
         self._waiting_for_history_close = False
         self._history_reader.idle.connect(self._finish_close_after_history)
         self._timeline_session_id: int | None = None
@@ -724,6 +728,8 @@ class MainWindow(QMainWindow):
         self.conversation_sidebar.maintenance_requested.connect(
             self._maintain_history_database
         )
+        self.conversation_sidebar.backup_requested.connect(self._backup_history)
+        self.conversation_sidebar.restore_requested.connect(self._restore_history_copy)
         self.conversation_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.conversation_splitter.setObjectName("conversationSplitter")
         self.conversation_splitter.setChildrenCollapsible(False)
@@ -1261,9 +1267,8 @@ class MainWindow(QMainWindow):
         saved = session_id is not None and not self._showing_live_conversation
         button = self.finish_pending_translations_button
         button.setVisible(saved)
-        button.setEnabled(
-            saved and self._session.can_translate_saved(session_id)
-        )
+        if self.centralWidget().isEnabled():
+            button.setEnabled(saved and self._session.can_translate_saved(session_id))
 
     def _render_history_retry(self) -> None:
         pending, lost = self._session.pending_history_counts()
@@ -1574,6 +1579,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Deleted {deleted} conversation(s)")
 
     def _maintain_history_database(self) -> None:
+        if self._history_operation is not None:
+            return
         if (
             self.runtime_state not in {RuntimeState.IDLE, RuntimeState.PAUSED}
             or self._session.saved_translation is not None
@@ -1584,11 +1591,13 @@ class MainWindow(QMainWindow):
                 "Wait for caption processing or history writes to finish before database maintenance"
             )
             return
-        try:
-            report = self._history.maintain()
-        except sqlite3.Error as error:
-            QMessageBox.warning(self, "Maintenance failed", str(error))
-            return
+        self._run_history_operation(
+            "Maintenance", "Checking conversation history…",
+            lambda history: history.maintain(), self._show_history_maintenance_report,
+            exclusive=True,
+        )
+
+    def _show_history_maintenance_report(self, report: DatabaseMaintenanceResult) -> None:
         if not report.integrity_ok:
             details = "\n".join(report.integrity_details)
             QMessageBox.warning(
@@ -1613,6 +1622,86 @@ class MainWindow(QMainWindow):
             report.reclaimed_bytes,
         )
         self.statusBar().showMessage("History database is healthy")
+
+    def _backup_history(self) -> None:
+        if self._history_operation is not None:
+            return
+        destination, _ = QFileDialog.getSaveFileName(
+            self, "Back up conversation history", "history-backup.sqlite3",
+            "SQLite databases (*.sqlite3 *.db)", options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if destination:
+            self._run_history_operation(
+                "Backup", "Backing up conversation history…",
+                lambda history: history.backup_to(destination),
+                lambda path: self.statusBar().showMessage(f"History backup saved to {path}"),
+            )
+
+    def _restore_history_copy(self) -> None:
+        if self._history_operation is not None:
+            return
+        source, _ = QFileDialog.getOpenFileName(
+            self, "Choose a history backup", "", "SQLite databases (*.sqlite3 *.db)",
+        )
+        if not source:
+            return
+        destination, _ = QFileDialog.getSaveFileName(
+            self, "Restore history to a new file", "history-restored.sqlite3",
+            "SQLite databases (*.sqlite3 *.db)", options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if destination:
+            self._run_history_operation(
+                "Restore", "Checking and restoring the history backup…",
+                lambda history: history.restore_backup(source, destination),
+                lambda path: self.statusBar().showMessage(f"Restored history copy saved to {path}"),
+            )
+
+    def _run_history_operation(
+        self, name: str, progress: str,
+        operation: Callable[[HistoryDatabase], object], present: Callable, *, exclusive: bool = False,
+    ) -> None:
+        self._history_operation = name
+        if exclusive:
+            self.centralWidget().setEnabled(False)
+        for button in (
+            self.conversation_sidebar.maintenance_button,
+            self.conversation_sidebar.backup_button,
+            self.conversation_sidebar.restore_button,
+        ):
+            button.setEnabled(False)
+        self.statusBar().showMessage(progress)
+
+        def run(history: HistoryDatabase) -> object:
+            try:
+                return operation(history)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                return error
+
+        def ready(result: object) -> None:
+            self._history_operation = None
+            if exclusive:
+                self.centralWidget().setEnabled(True)
+            for button in (
+                self.conversation_sidebar.maintenance_button,
+                self.conversation_sidebar.backup_button,
+                self.conversation_sidebar.restore_button,
+            ):
+                button.setEnabled(True)
+            if self._close_after_history_operation:
+                self._close_after_history_operation = False
+                if result is not None and not isinstance(result, Exception):
+                    # The history reader must release its active slot before closing.
+                    QTimer.singleShot(0, self.close)
+                    return
+            if result is None or isinstance(result, Exception):
+                message = str(result) if result is not None else "The history operation could not finish."
+                self.statusBar().showMessage(f"{name} failed. {message}")
+                if self.isVisible():
+                    QMessageBox.warning(self, f"{name} failed", message)
+            else:
+                present(result)
+
+        self._history_reader.request("history operation", run, ready, use_writer=True)
 
     def refresh_microphones(
         self,
@@ -2111,22 +2200,22 @@ class MainWindow(QMainWindow):
                 default_seconds=5.0,
             )
         )
-        remaining = recognition_remaining + translation_remaining
-        if remaining <= 0:
-            dialog.update_progress(
-                remaining_captions=0,
-                estimated_seconds=None,
-            )
-            return
-
-        estimated_seconds = (
-            recognition_estimate
-            + translation_estimate
-            + (0 if dialog.translations_deferred else recognition_remaining * translation_average)
+        speaker_remaining, speaker_estimate, _ = self._queue_progress(
+            getattr(pipeline, "speaker_identification_stats", None),
+            queued_name="queued_segments",
+            active_name="active_segments",
+            elapsed_name="active_elapsed_seconds",
+            completed_name="completed_segments",
+            failed_name="failed_segments",
+            default_seconds=1.0,
         )
+        remaining = recognition_remaining + translation_remaining
+        if not (dialog.translations_deferred or dialog.captions_skipped):
+            translation_estimate += recognition_remaining * translation_average
         dialog.update_progress(
             remaining_captions=remaining,
-            estimated_seconds=estimated_seconds,
+            estimated_seconds=max(recognition_estimate + translation_estimate, speaker_estimate),
+            remaining_speaker_checks=speaker_remaining,
         )
 
     @staticmethod
@@ -3130,6 +3219,11 @@ class MainWindow(QMainWindow):
         if self._session.capture is not None:
             event.ignore()
             self._stop_microphone(StopRequest(close_window=True))
+            return
+        if self._history_operation is not None:
+            event.ignore()
+            self._close_after_history_operation = True
+            self.statusBar().showMessage("Waiting for the history operation to finish…")
             return
         pending, _ = self._session.pending_history_counts()
         if pending and not self._discard_history_on_close:

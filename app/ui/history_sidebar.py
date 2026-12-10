@@ -49,6 +49,8 @@ class ConversationSidebar(QWidget):
     delete_requested = Signal(int)
     delete_all_requested = Signal()
     maintenance_requested = Signal()
+    backup_requested = Signal()
+    restore_requested = Signal()
     hide_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -138,6 +140,15 @@ class ConversationSidebar(QWidget):
         database_actions.addWidget(self.delete_all_button)
         database_actions.addWidget(self.maintenance_button)
 
+        self.backup_button = QPushButton("Back up…")
+        self.backup_button.clicked.connect(self.backup_requested.emit)
+        self.restore_button = QPushButton("Restore copy…")
+        self.restore_button.clicked.connect(self.restore_requested.emit)
+        copy_actions = QHBoxLayout()
+        copy_actions.setSpacing(6)
+        copy_actions.addWidget(self.backup_button)
+        copy_actions.addWidget(self.restore_button)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
@@ -147,6 +158,7 @@ class ConversationSidebar(QWidget):
         layout.addWidget(self.list_widget, stretch=1)
         layout.addLayout(selected_actions)
         layout.addLayout(database_actions)
+        layout.addLayout(copy_actions)
         self._update_action_buttons()
 
     def set_database_warning(self, message: str | None) -> None:

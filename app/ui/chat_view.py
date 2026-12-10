@@ -355,7 +355,7 @@ class CaptionChatView(QScrollArea):
         if anchor is not None:
             row, offset = anchor
             if isValid(row) and row.isVisibleTo(self._content):
-                scrollbar.setValue(row.y() + offset)
+                scrollbar.setValue(row.y() + min(offset, row.height() - 1))
                 return
         scrollbar.setValue(
             scrollbar.maximum() if self._scroll_target is None else self._scroll_target
@@ -364,10 +364,17 @@ class CaptionChatView(QScrollArea):
     def set_display_mode(self, mode: str) -> None:
         if mode not in {"both", "original", "translation"}:
             raise ValueError(f"Unknown caption display mode: {mode}")
+        if mode == self._display_mode:
+            return
+        preserve_position = bool(self._rows) and not (self._loading or self._reload_pending)
+        anchor = self.reading_anchor() if preserve_position and not self.is_at_bottom() else None
+        position = self.verticalScrollBar().value() if anchor is not None else None
         self._display_mode = mode
         for _, _, bubble in self._rows:
             if bubble is not None:
                 bubble.set_display_mode(mode)
+        if preserve_position:
+            self.finish_reload(position, anchor=anchor)
 
     def clear_messages(self) -> None:
         self._scroll_timer.stop()

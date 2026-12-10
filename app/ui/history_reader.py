@@ -17,6 +17,7 @@ class HistoryRead:
     key: str
     query: Callable[[HistoryDatabase], object]
     ready: Callable
+    use_writer: bool = False
 
 
 class HistoryReader(QObject):
@@ -31,10 +32,10 @@ class HistoryReader(QObject):
         self._active: HistoryRead | None = None
         self._stopping = False
 
-    def request(self, key: str, query: Callable, ready: Callable) -> None:
+    def request(self, key: str, query: Callable, ready: Callable, *, use_writer: bool = False) -> None:
         if self._stopping:
             return
-        self._requests[key] = HistoryRead(key, query, ready)
+        self._requests[key] = HistoryRead(key, query, ready, use_writer)
         self._start_next()
 
     def cancel(self, key: str) -> None:
@@ -56,8 +57,11 @@ class HistoryReader(QObject):
 
     def _run(self, read: HistoryRead) -> None:
         try:
-            with self._history.reader() as history:
-                result = read.query(history)
+            if read.use_writer:
+                result = read.query(self._history)
+            else:
+                with self._history.reader() as history:
+                    result = read.query(history)
         except Exception:
             logger.exception("Could not read conversation history")
             self._finished.emit(read, None, False)

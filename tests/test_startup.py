@@ -1567,7 +1567,7 @@ def test_slow_stop_shows_caption_progress_without_blocking_the_window() -> None:
 
     dialog.finish_now_button.click()
     assert monitors[0].cancelled
-    assert "already in progress" in dialog.detail.text()
+    assert "already in progress" in dialog.message.text()
 
     release_stop.set()
     wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
@@ -2000,11 +2000,70 @@ def test_history_maintenance_control_reports_healthy_database() -> None:
 
     with patch("app.ui.main_window.QMessageBox.information") as information:
         window.conversation_sidebar.maintenance_button.click()
+        wait_until(lambda: information.called)
 
     information.assert_called_once()
     assert "healthy" in information.call_args.args[1].lower()
     assert window.statusBar().currentMessage() == "History database is healthy"
     window.close()
+
+
+def test_close_waits_for_background_history_maintenance(monkeypatch) -> None:
+    create_application(["history-maintenance-test"])
+    history = HistoryDatabase(":memory:")
+    window = MainWindow(device_provider=microphone_fixture, history_database=history)
+    entered, release = Event(), Event()
+    maintain = history.maintain
+
+    def blocked_maintenance():
+        entered.set()
+        assert release.wait(5)
+        return maintain()
+
+    monkeypatch.setattr(history, "maintain", blocked_maintenance)
+    try:
+        window.conversation_sidebar.maintenance_button.click()
+        wait_until(entered.is_set)
+        assert not window.start_stop_button.isEnabled()
+        window.close()
+        assert not window._close_completed
+        assert "Waiting for the history operation" in window.statusBar().currentMessage()
+    finally:
+        release.set()
+    wait_until(lambda: window._close_completed)
+    history.close()
+
+
+def test_window_backs_up_and_restores_to_a_separate_file(tmp_path, monkeypatch) -> None:
+    create_application(["history-copy-test"])
+    history_path = tmp_path / "active.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    with closing(HistoryDatabase(history_path)) as history:
+        session_id = history.create_session(
+            title="Backup conversation", audio_source="microphone", language_mode="automatic",
+            preferred_source_language=None, target_language=None,
+        )
+        history.finish_session(session_id)
+        window = MainWindow(device_provider=microphone_fixture, history_database=history)
+        destinations = iter((backup_path, restored_path))
+        monkeypatch.setattr(
+            "app.ui.main_window.QFileDialog.getSaveFileName",
+            lambda *args, **kwargs: (str(next(destinations)), ""),
+        )
+        monkeypatch.setattr(
+            "app.ui.main_window.QFileDialog.getOpenFileName", lambda *args: (str(backup_path), ""),
+        )
+        window.conversation_sidebar.backup_button.click()
+        wait_until(lambda: window.statusBar().currentMessage().startswith("History backup saved"))
+        history.rename_session(session_id, "Current conversation")
+        window.conversation_sidebar.restore_button.click()
+        wait_until(lambda: window.statusBar().currentMessage().startswith("Restored history copy saved"))
+        with closing(HistoryDatabase(restored_path)) as restored:
+            assert restored.get_session(session_id).title == "Backup conversation"
+        assert history.get_session(session_id).title == "Current conversation"
+        window.close()
+        wait_until(lambda: window._close_completed)
 
 
 def test_maintenance_waits_for_pending_caption_work() -> None:

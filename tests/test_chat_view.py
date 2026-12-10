@@ -44,6 +44,38 @@ def test_chat_view_updates_existing_bubbles_for_display_mode() -> None:
     assert bubble.message_label.text() == "EN: Hello"
 
 
+def test_display_mode_change_preserves_reading_anchor_and_bottom_follow() -> None:
+    application = create_application(["chat-reading-position-test"])
+    chat = CaptionChatView()
+    chat.resize(480, 280)
+    chat.show()
+    chat.begin_reload()
+    for index in range(24):
+        chat.add_message(
+            original_text=f"Caption {index}", source_language="en",
+            translated_text="Une traduction assez longue pour occuper plusieurs lignes. " * 4,
+            target_language="fr", message_id=index + 1,
+        )
+    chat.finish_reload()
+    application.processEvents()
+    application.processEvents()
+    scrollbar = chat.verticalScrollBar()
+    row, _ = chat.message_anchor(10)
+    scrollbar.setValue(row.y() + 8)
+    assert chat.reading_anchor() == (row, 8)
+
+    chat.set_display_mode("original")
+    application.processEvents()
+    application.processEvents()
+    assert chat.reading_anchor() == (row, 8)
+
+    chat.scroll_to_bottom()
+    chat.set_display_mode("both")
+    application.processEvents()
+    application.processEvents()
+    assert chat.is_at_bottom()
+
+
 def test_translation_mode_keeps_unsupported_language_original_visible() -> None:
     create_application(["live-caption-translation-test"])
     chat = CaptionChatView()

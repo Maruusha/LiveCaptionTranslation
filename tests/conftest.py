@@ -38,6 +38,7 @@ def isolated_test_window_lifetime(monkeypatch):
             or session.stop_operation is not None
             or session.saved_translation is not None
             or session.history_retry is not None
+            or getattr(widget, "_history_operation", None) is not None
             or getattr(widget, "_waiting_for_history_close", False)
         )
         for widget in widgets

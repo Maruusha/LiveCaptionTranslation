@@ -13,13 +13,13 @@ from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Protocol
 
+from app.core.model_assets import TRANSLATION_MODELS
 from app.core.state import WorkerFailure, WorkerStage, deliver_worker_result, notify_worker
 from app.speech.recognition import RecognitionResult
 from app.speakers.identification import SpeakerIdentification
 
 
-MODEL_ROOT = Path(__file__).resolve().parents[2] / "models" / "translation"
-TRANSLATION_TARGETS = {"en": "fr", "fr": "en"}
+TRANSLATION_TARGETS = {source: target for source, target in TRANSLATION_MODELS}
 LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*", re.ASCII)
 MAX_SOURCE_TOKENS = 160
 MAX_TRANSLATED_TOKENS = 256
@@ -128,28 +128,18 @@ def create_translation_model(
     target_language: str,
 ) -> TextTranslationModel:
     """Load one translation direction strictly from the project folder."""
-    if source_language not in TRANSLATION_TARGETS or TRANSLATION_TARGETS[source_language] != target_language:
+    assets = TRANSLATION_MODELS.get((source_language, target_language))
+    if assets is None:
         raise TranslationError(
             f"Unsupported translation direction: {source_language} to "
             f"{target_language}."
         )
 
-    model_directory = (
-        MODEL_ROOT
-        / f"opus-mt-{source_language}-{target_language}-ct2-int8"
-    )
-    required_files = ("config.json", "model.bin", "source.spm", "target.spm")
-    missing_files = [
-        filename
-        for filename in required_files
-        if not (model_directory / filename).is_file()
-    ]
-    if missing_files:
-        raise TranslationError(
-            f"The local {source_language}-to-{target_language} translation "
-            f"model is incomplete in {model_directory}."
-        )
-    return CTranslate2TranslationModel(model_directory)
+    try:
+        assets.require()
+    except ValueError as error:
+        raise TranslationError(str(error)) from error
+    return CTranslate2TranslationModel(assets.directory)
 
 
 def normalized_language(language: str | None) -> str:

@@ -50,6 +50,14 @@ models/translation/opus-mt-fr-en-ct2-int8/
 models/speakers/nemo_en_titanet_small.onnx  # optional speaker detection
 ```
 
+Check the installed files and recorded speaker-model checksums before starting the app:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.diagnostics.preflight --verify-checksums
+```
+
+The check reports missing or malformed model metadata, missing weights and optional speaker assets. It does not open audio devices or load the models for inference. A local Whisper tokenizer is required.
+
 See the [speaker model sources and checksums](app/speakers/MODELS.md) and the [project plan](PLAN.md).
 
 ## Data and tests
@@ -57,6 +65,8 @@ See the [speaker model sources and checksums](app/speakers/MODELS.md) and the [p
 Conversation history and voice signatures are stored locally in `data/history.sqlite3`. Raw audio is processed in memory and is not saved as a recording. Logs are stored in `logs/`.
 
 History uses SQLite write-ahead logging with normal synchronization. Committed captions survive an application crash. An operating-system crash or power loss can lose recent commits. Keep complete SQLite backups when preserving history. A backup can contain both transcripts and voice signatures.
+
+Use **Back up…** in Conversations to save a consistent snapshot. **Restore copy…** verifies a backup and writes it to a new file. To open that copy, close the app and start it with `LIVE_CAPTION_HISTORY_PATH` set to the restored file in the launch environment.
 
 Voice matching across conversations requires explicit approval. **Forget voice** removes reusable signatures and restores the original Person labels in linked conversations. Conversation-specific signatures stay with their saved conversations and are removed when those conversations are deleted. Existing backup files retain their copies.
 
