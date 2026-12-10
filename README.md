@@ -1,15 +1,13 @@
 # Live Caption Translation
 
-A Windows desktop app that creates live captions from a microphone or computer audio and translates between French and English. Speech and translation run locally after the models are installed. This is the first prototype version.
+A Windows desktop app for live French ↔ English captions. Choose a microphone or the sound playing through your speakers or headphones. Speech recognition and translation run locally after model installation.
 
 ## Features
 
-- Capture a microphone or the sound playing through a selected output device.
-- Show captions and translations as chat messages or in an overlay.
-- Pause and resume a recording, and revisit saved conversations.
-- Optionally label speakers and remember voices across conversations.
-
-The live speaker detector assigns one label per speech chunk. It does not reliably separate people speaking at the same time.
+- Read the original caption first. Its translation appears in the same bubble when ready. An optional overlay shows the latest caption.
+- Pause and resume the same recording while earlier captions finish. Reopen saved conversations, search all messages or search one chat, and finish pending translations later.
+- Turn on speaker labels or choose which voices to remember. Each chunk gets at most one label, including when people talk over each other.
+- Open **Graphs and detailed metrics** for CPU, memory, queue lengths and caption delays. Saved conversations retain a summary. **Open logs** shows recent diagnostic entries.
 
 ## Packages
 
@@ -25,7 +23,7 @@ The live speaker detector assigns one label per speech chunk. It does not reliab
 | silero-vad | 6.2.3 | Detects speech and silence |
 | faster-whisper | 1.2.1 | Converts speech to captions |
 | CTranslate2 | 4.8.3 | Runs speech recognition and translation models |
-| PyAV (`av`) | 16.0.1 | Audio support for faster-whisper |
+| PyAV (`av`) | 16.0.1 | Audio decoding for Whisper and local replay tools |
 | SentencePiece | 0.2.2 | Prepares text for translation |
 | sherpa-onnx | 1.12.33 | Speaker identification and offline diagnostics |
 
@@ -52,11 +50,25 @@ models/translation/opus-mt-fr-en-ct2-int8/
 models/speakers/nemo_en_titanet_small.onnx  # optional speaker detection
 ```
 
+Check the installed files and recorded speaker-model checksums before starting the app:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.diagnostics.preflight --verify-checksums
+```
+
+The check reports missing or malformed model metadata, missing weights and optional speaker assets. It does not open audio devices or load the models for inference. A local Whisper tokenizer is required.
+
 See the [speaker model sources and checksums](app/speakers/MODELS.md) and the [project plan](PLAN.md).
 
 ## Data and tests
 
 Conversation history and voice signatures are stored locally in `data/history.sqlite3`. Raw audio is processed in memory and is not saved as a recording. Logs are stored in `logs/`.
+
+History uses SQLite write-ahead logging with normal synchronization. Committed captions survive an application crash. An operating-system crash or power loss can lose recent commits. Keep complete SQLite backups when preserving history. A backup can contain both transcripts and voice signatures.
+
+Use **Back up…** in Conversations to save a consistent snapshot. **Restore copy…** verifies a backup and writes it to a new file. To open that copy, close the app and start it with `LIVE_CAPTION_HISTORY_PATH` set to the restored file in the launch environment.
+
+Voice matching across conversations requires explicit approval. **Forget voice** removes reusable signatures and restores the original Person labels in linked conversations. Conversation-specific signatures stay with their saved conversations and are removed when those conversations are deleted. Existing backup files retain their copies.
 
 To install test tools and run the tests:
 
@@ -65,4 +77,4 @@ To install test tools and run the tests:
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The [improvement plan](plan-to-improve.md) lists open work and how to verify each change.
+GitHub Actions runs the Windows tests on pull requests. To start them manually, choose **Actions → Tests → Run workflow**. For repeatable local measurements, see the [metrics and replay guide](Improvement-metrics.md). Open engineering work is in the [improvement plan](plan-to-improve.md).

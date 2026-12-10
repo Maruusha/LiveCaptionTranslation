@@ -70,6 +70,7 @@ class CaptionMessageBubble(QFrame):
         session_person_id: int | None = None,
         translation_state: str = "none",
         unsaved: bool = False,
+        display_mode: str = "both",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -121,7 +122,7 @@ class CaptionMessageBubble(QFrame):
             save_status.setObjectName("captionSaveStatus")
             save_status.setStyleSheet("color: #9c2c1a; font-weight: bold;")
             layout.addWidget(save_status)
-        self.set_display_mode("both")
+        self.set_display_mode(display_mode)
 
     def set_warning(self, warning: bool) -> None:
         self.warning = warning
@@ -227,8 +228,7 @@ class CaptionChatView(QScrollArea):
         bubble_key = message_id if message_id is not None else save_key
         if bubble_key is not None and bubble_key in self._bubbles_by_id:
             return self._bubbles_by_id[bubble_key]
-        scrollbar = self.verticalScrollBar()
-        was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
+        was_at_bottom = self.is_at_bottom()
         self._placeholder.hide()
 
         bubble = CaptionMessageBubble(
@@ -242,8 +242,8 @@ class CaptionChatView(QScrollArea):
             session_person_id=session_person_id,
             translation_state=translation_state,
             unsaved=save_key is not None,
+            display_mode=self._display_mode,
         )
-        bubble.set_display_mode(self._display_mode)
         bubble.setProperty("historyMessageId", message_id)
         bubble.remember_requested.connect(self.remember_requested.emit)
 
@@ -267,8 +267,7 @@ class CaptionChatView(QScrollArea):
         bubble = self._bubbles_by_id.get(message_id)
         if bubble is None:
             return
-        scrollbar = self.verticalScrollBar()
-        was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
+        was_at_bottom = self.is_at_bottom()
         bubble.translated_text = text
         bubble.translation_state = state
         if bubble.warning != warning:
@@ -295,8 +294,7 @@ class CaptionChatView(QScrollArea):
             if event_id in self._event_ids:
                 return None
             self._event_ids.add(event_id)
-        scrollbar = self.verticalScrollBar()
-        was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
+        was_at_bottom = self.is_at_bottom()
         self._placeholder.hide()
         label = QLabel(f"{text}  ·  {timestamp}" if timestamp else text)
         label.setTextFormat(Qt.TextFormat.PlainText)
@@ -357,7 +355,7 @@ class CaptionChatView(QScrollArea):
         if anchor is not None:
             row, offset = anchor
             if isValid(row) and row.isVisibleTo(self._content):
-                scrollbar.setValue(row.y() + offset)
+                scrollbar.setValue(row.y() + min(offset, row.height() - 1))
                 return
         scrollbar.setValue(
             scrollbar.maximum() if self._scroll_target is None else self._scroll_target
@@ -366,10 +364,17 @@ class CaptionChatView(QScrollArea):
     def set_display_mode(self, mode: str) -> None:
         if mode not in {"both", "original", "translation"}:
             raise ValueError(f"Unknown caption display mode: {mode}")
+        if mode == self._display_mode:
+            return
+        preserve_position = bool(self._rows) and not (self._loading or self._reload_pending)
+        anchor = self.reading_anchor() if preserve_position and not self.is_at_bottom() else None
+        position = self.verticalScrollBar().value() if anchor is not None else None
         self._display_mode = mode
         for _, _, bubble in self._rows:
             if bubble is not None:
                 bubble.set_display_mode(mode)
+        if preserve_position:
+            self.finish_reload(position, anchor=anchor)
 
     def clear_messages(self) -> None:
         self._scroll_timer.stop()

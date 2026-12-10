@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from app.audio.pipeline import CaptionPipeline
 from app.audio.processing import AudioProcessingWorker
 from app.core.queues import BoundedAudioFrameQueue
 from app.speech.vad import VoiceActivityWorker
@@ -79,4 +80,25 @@ def test_native_queue_drop_keeps_its_position_after_resampling() -> None:
     assert [(segment.start_sample, segment.end_sample) for segment in segments] == [
         (1_600, 3_200)
     ]
+
+
+def test_capture_validates_samples_and_keeps_downmix_and_timeline(monkeypatch):
+    levels, warnings = [], []
+    pipeline = CaptionPipeline(levels.append, warnings.append)
+    monkeypatch.setattr("app.audio.pipeline.monotonic", lambda: 10.0)
+    pipeline.accept_audio(np.ones((2, 2, 2)), 10)
+    pipeline.accept_audio(np.empty((0, 2)), 10)
+    pipeline.accept_audio(np.array([[np.nan, 0.0], [np.inf, 0.0]]), 10)
+    assert not levels
+    assert len(warnings) == 1
+    assert pipeline.audio_buffer.stats.dropped_frames == 1
+
+    source = np.array([[2.0, -2.0, 0.0], [2.0, 1.0, 0.0]], dtype=np.float32)
+    pipeline.accept_audio(source, 10)
+    frame = pipeline.audio_buffer.get_nowait()
+    assert frame.sequence == 1
+    assert frame.position.offset_seconds == pytest.approx(0.2)
+    assert frame.samples.tolist() == pytest.approx([0.0, 2 / 3])
+    assert source[0, 0] == 2.0
+    assert len(levels) == 1
 

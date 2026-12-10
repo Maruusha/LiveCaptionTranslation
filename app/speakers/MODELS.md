@@ -1,12 +1,8 @@
 # Local speaker models
 
-Live speaker labels use CPU-only `sherpa-onnx 1.12.33` with TitaNet
-embeddings (one CPU thread). Each completed VAD chunk receives one label;
-this live path does not yet split speaker changes inside a chunk or detect
-overlap. The segmentation model below is used by the separate offline
-diarization diagnostic (two CPU threads).
+Live speaker detection uses TitaNet and one CPU thread. It can assign one label per speech chunk. Short or unclear speech can remain Unknown, and live captioning can skip speaker checks when Whisper has a backlog.
 
-Ignored files under `models/speakers/`:
+Files are installed locally under `models/speakers/`. Only TitaNet is required for live speaker labels. The segmentation model and sample are for the offline diagnostic.
 
 - `sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx`
   - Source: `https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2`
@@ -18,5 +14,8 @@ Ignored files under `models/speakers/`:
   - Public sherpa-onnx evaluation sample
   - SHA-256: `F1C877DC01595E28BE7147BF2FE38E5268147A868BF3FDB5C37B97F5940E21F3`
 
-Raw user audio is never written here. Repeat the offline sample check with
-`.venv\Scripts\python.exe -m app.diagnostics.speaker_evaluation`.
+Run the offline speaker timeline check with the bundled evaluation sample or pass a local audio file. The default is two CPU threads.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.diagnostics.speaker_evaluation
+```

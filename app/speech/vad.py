@@ -247,24 +247,52 @@ class VoiceActivityWorker:
             previous_continuity: int | None = None
             capture_origin: datetime | None = None
 
+            def emit_chunks(end_sample: int, *, final: bool) -> None:
+                nonlocal segment_start, segment_sample_count, segment_parts
+                size = max(0, min(segment_sample_count, end_sample - segment_start))
+                if size == 0:
+                    segment_parts = []
+                    segment_sample_count = 0
+                    return
+                limit = self._max_segment_samples
+                emit_size = size if final else size - size % limit
+                audio = np.concatenate(segment_parts)
+                audio.setflags(write=False)
+                for offset in range(0, emit_size, limit):
+                    chunk = audio[offset:min(offset + limit, emit_size)]
+                    forced = not final or offset + limit < size
+                    if self._segment_callback is None:
+                        continue
+                    if not forced and chunk.size < self._min_segment_samples:
+                        with self._stats_lock:
+                            self._filtered_short_segments += 1
+                        continue
+                    start = segment_start + offset
+                    with self._stats_lock:
+                        self._completed_segments += 1
+                    self._segment_callback(SpeechSegment(chunk, start, start + chunk.size, forced, capture_origin))
+                segment_start += emit_size
+                segment_sample_count = size - emit_size
+                # Retain only the leftover samples while the next chunk fills.
+                segment_parts = [audio[emit_size:size].copy()] if segment_sample_count else []
+
             def finish_span() -> int:
+                nonlocal segment_sample_count
                 end_sample = total_samples + pending.size
                 if speech_active:
                     if pending.size:
-                        segment_parts.append(pending.copy())
+                        segment_parts.append(pending)
+                        segment_sample_count += pending.size
                     with self._stats_lock:
                         self._speech_ends += 1
                     self._event_callback(SpeechEvent("speech_end", end_sample))
-                    self._emit_segment(
-                        segment_parts, segment_start, end_sample,
-                        forced_split=False, capture_origin=capture_origin,
-                    )
+                    emit_chunks(end_sample, final=True)
                 return end_sample
 
             while True:
                 frame = self.source_queue.get(timeout=0.05)
                 if frame is None:
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self.source_queue.closed:
                         break
                     continue
 
@@ -345,33 +373,10 @@ class VoiceActivityWorker:
                         self._event_callback(
                             SpeechEvent("speech_end", segment_end)
                         )
-                        self._emit_segment(
-                            segment_parts,
-                            segment_start,
-                            segment_end,
-                            forced_split=False,
-                            capture_origin=capture_origin,
-                        )
-                        segment_parts = []
-                        segment_sample_count = 0
+                        emit_chunks(segment_end, final=True)
 
-                    while (
-                        speech_active
-                        and segment_sample_count >= self._max_segment_samples
-                    ):
-                        combined = np.concatenate(segment_parts)
-                        split_end = segment_start + self._max_segment_samples
-                        self._emit_segment(
-                            [combined[: self._max_segment_samples]],
-                            segment_start,
-                            split_end,
-                            forced_split=True,
-                            capture_origin=capture_origin,
-                        )
-                        remainder = combined[self._max_segment_samples :].copy()
-                        segment_parts = [remainder] if remainder.size else []
-                        segment_sample_count = remainder.size
-                        segment_start = split_end
+                    if speech_active and segment_sample_count >= self._max_segment_samples:
+                        emit_chunks(segment_start + segment_sample_count, final=False)
 
             total_samples = finish_span()
             end = self.source_queue.timeline_end
@@ -407,33 +412,3 @@ class VoiceActivityWorker:
             parts.append(samples[offset:])
         return parts
 
-    def _emit_segment(
-        self,
-        parts: list[np.ndarray],
-        start_sample: int,
-        end_sample: int,
-        forced_split: bool,
-        capture_origin: datetime | None = None,
-    ) -> None:
-        if self._segment_callback is None or not parts or end_sample <= start_sample:
-            return
-        samples = np.concatenate(parts)
-        wanted_samples = min(samples.size, end_sample - start_sample)
-        if wanted_samples <= 0:
-            return
-        if not forced_split and wanted_samples < self._min_segment_samples:
-            with self._stats_lock:
-                self._filtered_short_segments += 1
-            return
-        owned_samples = np.ascontiguousarray(samples[:wanted_samples], dtype=np.float32)
-        owned_samples.setflags(write=False)
-        segment = SpeechSegment(
-            samples=owned_samples,
-            start_sample=start_sample,
-            end_sample=start_sample + owned_samples.size,
-            forced_split=forced_split,
-            capture_origin=capture_origin,
-        )
-        with self._stats_lock:
-            self._completed_segments += 1
-        self._segment_callback(segment)

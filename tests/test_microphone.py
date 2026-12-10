@@ -4,14 +4,42 @@ import numpy as np
 from dataclasses import replace
 
 from app.audio import microphone
-from app.audio.pipeline import calculate_input_level
+from app.audio.pipeline import CaptionPipeline, calculate_input_level
 from app.speakers.identification import SpeakerIdentification
 from app.speech.recognition import RecognitionResult
+from app.speech.vad import SpeechSegment
 
 
 def test_level_calculation_covers_silence_and_full_scale() -> None:
     assert calculate_input_level(np.zeros((32, 1), dtype=np.float32)) == 0
     assert calculate_input_level(np.ones((32, 1), dtype=np.float32)) == 100
+
+
+def test_live_caption_backlog_sheds_optional_work_until_capture_pauses() -> None:
+    captions = []
+    originals = []
+    pipeline = CaptionPipeline(
+        lambda _level: None, lambda _warning: None, caption_callback=captions.append, speaker_profiles=(),
+    )
+    pipeline.original_caption_callback = originals.append
+    pipeline.begin_capture()
+    for index in range(5):
+        pipeline._handle_speech_segment(SpeechSegment(
+            np.ones(512, dtype=np.float32), index * 512, (index + 1) * 512,
+        ))
+    assert pipeline.recognition_stats.queued_segments == 5
+    assert pipeline.speaker_work_shed == 2
+    assert pipeline.speaker_identification_stats.queued_segments == 3
+
+    pipeline._handle_recognition_result(RecognitionResult(0, 512, "Hello", "en", 1.0, 0.1))
+    assert originals[0].recognition.text == "Hello"
+    assert captions[0].deferred
+    assert pipeline.translation_stats.priority_deferred_captions == 1
+    assert pipeline.translation_stats.queued_captions == 0
+
+    pipeline.pause()
+    pipeline._handle_recognition_result(RecognitionResult(512, 1024, "Goodbye", "en", 1.0, 0.1))
+    assert pipeline.translation_stats.queued_captions == 1
 
 
 def test_monitor_passes_maximum_chunk_length_to_vad() -> None:

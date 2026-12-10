@@ -1,5 +1,9 @@
 import pytest
+import os
+from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from time import perf_counter
 
 from app.history.database import CaptionSpeaker, HistoryDatabase, PersonVoiceSignature
@@ -53,6 +57,110 @@ def test_session_and_messages_are_saved_and_listed() -> None:
     assert messages[0].speaker_label == "Computer audio"
 
 
+def test_caption_validation_preserves_existing_history_and_reports_cross_session_links():
+    database = HistoryDatabase(":memory:")
+    session = create_session(database)
+    other_session = create_session(database)
+    person = database.upsert_session_person(
+        session_id=other_session, session_label="Person A", person_id=None, confidence=0.9,
+    )
+    caption = dict(
+        session_id=session, speaker_label="Microphone", start_offset_seconds=0.0,
+        end_offset_seconds=1.0, source_language="en", language_confidence=0.9,
+        original_text="Valid caption", target_language=None, translated_text=None,
+    )
+    message = database.add_message(**caption)
+    for fields, reason in (
+        ({"session_person_id": person}, "does not belong"),
+        ({"end_offset_seconds": -1}, "time range"),
+        ({"start_offset_seconds": float("nan")}, "time range"),
+        ({"language_confidence": 1.1}, "confidence"),
+    ):
+        with pytest.raises(sqlite3.IntegrityError, match=reason):
+            database.add_message(**(caption | fields))
+    assert [row.id for row in database.get_messages(session)] == [message]
+
+    with database._connection:
+        database._connection.execute(
+            "UPDATE messages SET session_person_id = ? WHERE id = ?", (person, message)
+        )
+    assert "another conversation" in database.integrity_check()[0]
+    assert not database.maintain().integrity_ok
+    database.close()
+
+
+def test_maintenance_detects_out_of_sync_caption_search_index():
+    database = HistoryDatabase(":memory:")
+    session_id = create_session(database)
+    database.add_message(
+        session_id=session_id, speaker_label="Microphone", start_offset_seconds=0,
+        end_offset_seconds=1, source_language="en", language_confidence=None,
+        original_text="Indexed text", target_language=None, translated_text=None,
+    )
+    with database._connection:
+        database._connection.execute("INSERT INTO messages_fts(messages_fts) VALUES ('delete-all')")
+    assert database.integrity_check() == ("ok",)
+    assert "search index" in database.maintain().integrity_details[0]
+    assert database.get_messages(session_id)[0].original_text == "Indexed text"
+    database.close()
+
+
+def test_abrupt_exit_keeps_committed_caption_and_rolls_back_uncommitted_update(tmp_path):
+    history_path = tmp_path / "interrupted.sqlite3"
+    database = HistoryDatabase(history_path)
+    session_id = create_session(database)
+    database.close()
+    script = """
+import os
+import sys
+from app.history.database import HistoryDatabase
+
+database = HistoryDatabase(sys.argv[1])
+session_id = int(sys.argv[2])
+message_id = database.add_message(
+    session_id=session_id, speaker_label="Microphone", start_offset_seconds=0,
+    end_offset_seconds=1, source_language="en", language_confidence=None,
+    original_text="Committed", target_language=None, translated_text=None,
+)
+database._connection.execute(
+    "UPDATE messages SET original_text = 'Abandoned' WHERE id = ?", (message_id,)
+)
+assert database._connection.in_transaction
+os._exit(19)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(history_path), str(session_id)], timeout=15,
+    )
+    assert child.returncode == 19
+    recovered = HistoryDatabase(history_path)
+    assert [row.original_text for row in recovered.get_messages(session_id)] == ["Committed"]
+    assert recovered.list_sessions("Committed")[0].id == session_id
+    assert not recovered.list_sessions("Abandoned")
+    assert recovered.maintain().integrity_ok
+    recovered.close()
+
+
+def test_malformed_voice_signature_is_ignored_without_losing_healthy_rows():
+    database = HistoryDatabase(":memory:")
+    session_id = create_session(database)
+    speaker_id = database.upsert_session_person(
+        session_id=session_id, session_label="Person A", person_id=None, confidence=0.9,
+    )
+    for payload in (b"\x00\x00\x80\x3f", b"bad"):
+        database.add_session_voice_signature(
+            session_person_id=speaker_id, embedding=payload, model_name="speaker",
+            model_version="1", dimensions=1, quality_score=0.9,
+        )
+    database.remember_session_person(speaker_id, "Alice")
+
+    [remembered] = database.list_person_profiles()
+    [local] = database.list_session_speaker_profiles(session_id)
+    assert len(remembered.signatures) == len(local.signatures) == 1
+    assert remembered.signatures == local.signatures
+    assert database.list_people()[0].signature_count == 2
+    database.close()
+
+
 def test_timeline_cursor_preserves_ties_and_capture_order_across_pages(tmp_path):
     database = HistoryDatabase(tmp_path / "timeline.sqlite3")
     try:
@@ -68,6 +176,8 @@ def test_timeline_cursor_preserves_ties_and_capture_order_across_pages(tmp_path)
             )
         with database.reader() as reader:
             assert reader is not database
+            assert reader.get_latest_message(session_id).original_text == "3"
+            assert reader.list_sessions()[0].preview == "3"
             latest = reader.get_timeline_page(session_id, limit=2)
             previous = reader.get_timeline_page(session_id, before=latest.older, limit=2)
             earliest = reader.get_timeline_page(session_id, before=previous.older, limit=2)
@@ -283,6 +393,35 @@ def test_search_finds_titles_original_text_and_translations() -> None:
     assert [match.session_id for match in previous] == [lesson_id]
 
 
+def test_performance_summary_finishes_atomically_and_is_deleted_with_session(tmp_path) -> None:
+    from app.core.performance import CaptureMetrics, PerformanceReport
+
+    path = tmp_path / "history.sqlite3"
+    database = HistoryDatabase(path)
+    try:
+        session_id = create_session(database)
+        metrics = CaptureMetrics()
+        metrics.record(PerformanceReport(15, 50, 2, 4, 8), None, None, (0.25, 0.0))
+        with sqlite3.connect(path) as connection:
+            connection.execute("""CREATE TRIGGER reject_summary BEFORE INSERT ON session_performance
+                                  BEGIN SELECT RAISE(ABORT, 'summary write failed'); END""")
+            with pytest.raises(sqlite3.IntegrityError, match="summary write failed"):
+                database.finish_session(session_id, performance=metrics.summary)
+            assert database.get_session(session_id).status == "live"
+            assert [event.event_type for event in database.get_events(session_id)] == ["start"]
+            connection.execute("DROP TRIGGER reject_summary")
+
+        database.finish_session(session_id, performance=metrics.summary)
+        database.finish_session(session_id, performance=metrics.summary)
+        with database.reader() as reader:
+            assert reader.get_session_performance(session_id) == metrics.summary
+        assert [event.event_type for event in database.get_events(session_id)] == ["start", "stop"]
+        database.delete_session(session_id)
+        assert database.get_session_performance(session_id) is None
+    finally:
+        database.close()
+
+
 def test_rename_and_delete_rules_preserve_active_sessions() -> None:
     database = HistoryDatabase(":memory:")
     closed_id = create_session(database, "Old title")
@@ -402,6 +541,124 @@ def test_backup_can_be_opened_as_a_complete_recovery_copy(tmp_path) -> None:
     recovered.close()
 
 
+def test_backup_keeps_destination_claimed_while_snapshot_is_in_progress(tmp_path, monkeypatch):
+    database = HistoryDatabase(":memory:")
+    backup_path = tmp_path / "raced.sqlite3"
+
+    if os.name == "nt":
+        publish = Path.rename
+
+        def claim_destination(source, target):
+            Path(target).write_bytes(b"already claimed")
+            return publish(source, target)
+
+        monkeypatch.setattr(Path, "rename", claim_destination)
+    else:
+        publish = os.link
+
+        def claim_destination(source, target):
+            Path(target).write_bytes(b"already claimed")
+            return publish(source, target)
+
+        monkeypatch.setattr(os, "link", claim_destination)
+
+    with pytest.raises(FileExistsError):
+        database.backup_to(backup_path)
+    assert backup_path.read_bytes() == b"already claimed"
+    assert list(tmp_path.iterdir()) == [backup_path]
+    database.close()
+
+
+def test_audio_gap_rejects_invalid_ranges_and_returns_committed_timing_on_replay():
+    database = HistoryDatabase(":memory:")
+    try:
+        session_id = create_session(database)
+        occurred_at = "2026-12-10T12:00:01+00:00"
+        ended_at = "2026-12-10T12:00:02+00:00"
+        for start, end in ((-1, 0), (1, 1), (2, 1), (float("nan"), 2), (1, float("inf"))):
+            with pytest.raises(sqlite3.IntegrityError, match="audio gap time range"):
+                database.add_audio_gap(session_id, start, end, occurred_at, ended_at)
+
+        gap = database.add_audio_gap(session_id, 1, 2, occurred_at, ended_at)
+        replay = database.add_audio_gap(session_id, 1, 2, "2026-12-10T12:00:03+00:00", None)
+        assert replay == gap
+        assert [event for event in database.get_events(session_id) if event.event_type == "audio_gap"] == [gap]
+    finally:
+        database.close()
+
+
+def test_restore_rejects_an_inconsistent_search_index_without_publishing(tmp_path):
+    source = tmp_path / "inconsistent.sqlite3"
+    destination = tmp_path / "restored.sqlite3"
+    database = HistoryDatabase(source)
+    session_id = create_session(database)
+    database.add_message(
+        session_id=session_id, speaker_label="Microphone", start_offset_seconds=0,
+        end_offset_seconds=1, source_language="en", language_confidence=None,
+        original_text="Transcript missing from search", target_language=None, translated_text=None,
+    )
+    with database._connection:
+        database._connection.execute("INSERT INTO messages_fts(messages_fts) VALUES ('delete-all')")
+    database.close()
+    before = source.read_bytes()
+
+    with pytest.raises(sqlite3.DatabaseError, match="search index"):
+        HistoryDatabase.restore_backup(source, destination)
+
+    assert source.read_bytes() == before
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".*.tmp*"))
+
+
+def test_process_exit_during_caption_write_rolls_back_related_data(tmp_path):
+    database_path = tmp_path / "interrupted.sqlite3"
+    database = HistoryDatabase(database_path)
+    session_id = create_session(database)
+    saved_id = database.add_message(
+        session_id=session_id, speaker_label="Microphone", start_offset_seconds=0,
+        end_offset_seconds=1, source_language="en", language_confidence=None,
+        original_text="Previously committed", target_language=None, translated_text=None,
+    )
+    database.close()
+
+    command = """
+import os
+import sys
+from app.history.database import CaptionSpeaker, HistoryDatabase
+
+database = HistoryDatabase(sys.argv[1])
+database._connection.create_function("interrupt_write", 0, lambda: os._exit(73))
+database._connection.execute('''
+    CREATE TEMP TRIGGER terminate_mid_write BEFORE INSERT ON message_completion_times
+    BEGIN SELECT interrupt_write(); END
+''')
+database.add_message(
+    session_id=int(sys.argv[2]), speaker_label="Person A", start_offset_seconds=1,
+    end_offset_seconds=2, source_language="en", language_confidence=None,
+    original_text="Interrupted transcript", target_language=None, translated_text=None,
+    live_chunk_key="16000:32000", caption_completed_at="2026-12-10T12:00:00+00:00",
+    speaker=CaptionSpeaker("Person A", "Person A", None, None, None),
+)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", command, str(database_path), str(session_id)],
+        capture_output=True, timeout=30,
+    )
+    assert child.returncode == 73, child.stderr.decode(errors="replace")
+
+    reopened = HistoryDatabase(database_path)
+    try:
+        assert reopened.recover_interrupted_sessions() == 1
+        assert reopened.get_session(session_id).status == "incomplete"
+        assert [message.id for message in reopened.get_messages(session_id)] == [saved_id]
+        assert reopened.list_session_speaker_profiles(session_id) == []
+        assert reopened.list_sessions("Interrupted transcript") == []
+        assert [session.id for session in reopened.list_sessions("Previously committed")] == [session_id]
+        assert reopened.maintain().integrity_ok
+    finally:
+        reopened.close()
+
+
 def test_fresh_database_creates_complete_history_schema(tmp_path) -> None:
     database_path = tmp_path / "history.sqlite3"
     database = HistoryDatabase(database_path)
@@ -473,7 +730,7 @@ def test_fresh_database_creates_complete_history_schema(tmp_path) -> None:
     assert not list(tmp_path.glob("*.backup*"))
 
 
-def test_version_five_history_without_completion_times_stays_readable(tmp_path):
+def test_version_five_history_without_optional_tables_stays_readable(tmp_path):
     database_path = tmp_path / "existing.sqlite3"
     database = HistoryDatabase(database_path)
     session_id = create_session(database)
@@ -483,6 +740,7 @@ def test_version_five_history_without_completion_times_stays_readable(tmp_path):
         original_text="Existing caption", target_language="fr", translated_text="Sous-titre existant",
     )
     database._connection.execute("DROP TABLE message_completion_times")
+    database._connection.execute("DROP TABLE session_performance")
     database.close()
 
     reopened = HistoryDatabase(database_path)
@@ -491,6 +749,7 @@ def test_version_five_history_without_completion_times_stays_readable(tmp_path):
         assert message.translated_text == "Sous-titre existant"
         assert message.caption_completed_at is None
         assert message.translation_completed_at is None
+        assert reopened.get_session_performance(session_id) is None
     finally:
         reopened.close()
 

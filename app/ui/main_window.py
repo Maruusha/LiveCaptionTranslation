@@ -3,18 +3,21 @@
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 import logging
 from pathlib import Path
 import sqlite3
+from unicodedata import normalize
 
 import numpy as np
-from PySide6.QtCore import QLockFile, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QFont, QResizeEvent, QStandardItemModel
+from PySide6.QtCore import QLockFile, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QFont, QResizeEvent
 from PySide6.QtMultimedia import QMediaDevices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -52,7 +55,8 @@ from app.audio.loopback import (
     list_output_devices,
     refresh_output_devices,
 )
-from app.core.performance import PerformanceReport, format_mebibytes
+from app.core.log_setup import LOG_FILE
+from app.core.performance import CaptureMetrics, PerformanceReport, format_mebibytes
 from app.core.session import (
     CAPTION_VIEW_BATCH,
     ActiveCapture,
@@ -75,7 +79,9 @@ from app.core.session import (
 )
 from app.core.state import CaptureControls, RuntimeState, WorkerFailure
 from app.history.database import (
-    HistoryDatabase, HistoryEvent, HistoryMessage, HistorySession, MessageMatch, TimelineKey, TimelinePage,
+    DatabaseMaintenanceResult, HistoryDatabase, HistoryEvent, HistoryMessage, HistorySession,
+    MessageMatch, PersonVoiceSignature,
+    TimelineKey, TimelinePage,
     configured_history_path,
 )
 from app.speech.recognition import RecognitionStats
@@ -100,6 +106,7 @@ from app.ui.history_sidebar import (
     ConversationSidebar, LIVE_ITEM_KEY, MESSAGE_MATCH_ROLE, message_result_item,
 )
 from app.ui.history_reader import HistoryReader
+from app.ui.log_window import LogWindow
 from app.ui.overlay_settings import (
     OverlaySettingsDialog,
     SettingsBackend,
@@ -108,8 +115,11 @@ from app.ui.overlay_settings import (
     load_overlay_geometry,
     save_overlay_appearance,
     save_overlay_geometry,
+    stored_bool,
+    stored_int,
 )
 from app.ui.people_dialog import RememberedPeopleDialog
+from app.ui.performance_window import PerformanceWindow
 
 
 MonitorFactory = Callable[
@@ -242,6 +252,9 @@ class MainWindow(QMainWindow):
         self._close_after_history_retry = False
         self._unsaved_close_dialog: QMessageBox | None = None
         self._discard_history_on_close = False
+        self._performance_metrics: CaptureMetrics | None = None
+        self._performance_window: PerformanceWindow | None = None
+        self._log_window: LogWindow | None = None
         self._interface_settings = interface_settings or create_interface_settings()
         if recovered_sessions:
             logger.info(
@@ -253,6 +266,8 @@ class MainWindow(QMainWindow):
         self._live_has_audio_gaps = False
         self._overlay_caption_time: float | None = None
         self._history_reader = HistoryReader(self._history, self)
+        self._history_operation: str | None = None
+        self._close_after_history_operation = False
         self._waiting_for_history_close = False
         self._history_reader.idle.connect(self._finish_close_after_history)
         self._timeline_session_id: int | None = None
@@ -336,12 +351,12 @@ class MainWindow(QMainWindow):
         )
 
         self._media_devices = QMediaDevices(self)
-        self._media_devices.audioInputsChanged.connect(
-            self._handle_connected_microphones_changed
-        )
-        self._media_devices.audioOutputsChanged.connect(
-            self._handle_connected_outputs_changed
-        )
+        input_refresh = QTimer(self, singleShot=True, interval=150)
+        input_refresh.timeout.connect(self._handle_connected_microphones_changed)
+        self._media_devices.audioInputsChanged.connect(input_refresh.start)
+        output_refresh = QTimer(self, singleShot=True, interval=150)
+        output_refresh.timeout.connect(self._handle_connected_outputs_changed)
+        self._media_devices.audioOutputsChanged.connect(output_refresh.start)
 
         self.setObjectName("mainWindow")
         self.setWindowTitle(APP_NAME)
@@ -713,6 +728,8 @@ class MainWindow(QMainWindow):
         self.conversation_sidebar.maintenance_requested.connect(
             self._maintain_history_database
         )
+        self.conversation_sidebar.backup_requested.connect(self._backup_history)
+        self.conversation_sidebar.restore_requested.connect(self._restore_history_copy)
         self.conversation_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.conversation_splitter.setObjectName("conversationSplitter")
         self.conversation_splitter.setChildrenCollapsible(False)
@@ -726,14 +743,10 @@ class MainWindow(QMainWindow):
         self.performance_view_selector = QComboBox()
         self.performance_view_selector.setObjectName("performanceViewSelector")
         self.performance_view_selector.addItem("Simple stats")
-        self.performance_view_selector.addItem(
-            "Graphs and detailed metrics (planned)"
-        )
-        performance_model = self.performance_view_selector.model()
-        if isinstance(performance_model, QStandardItemModel):
-            planned_item = performance_model.item(1)
-            if planned_item is not None:
-                planned_item.setEnabled(False)
+        self.performance_view_selector.addItem("Graphs and detailed metrics")
+        self.performance_view_selector.currentIndexChanged.connect(self._select_performance_view)
+        self.open_logs_button = QPushButton("Open logs")
+        self.open_logs_button.clicked.connect(self._open_log_window)
 
         self.performance_summary = QLabel("No capture measured yet.")
         self.performance_summary.setObjectName("performanceSummary")
@@ -746,6 +759,7 @@ class MainWindow(QMainWindow):
             self.performance_view_selector,
             stretch=1,
         )
+        performance_selector_layout.addWidget(self.open_logs_button)
 
         performance_group = QGroupBox("Processing settings and performance")
         performance_layout = QVBoxLayout()
@@ -805,6 +819,24 @@ class MainWindow(QMainWindow):
         self.refresh_microphones()
         self._restore_interface_settings()
         self._restore_device_selections()
+        self._settings_save_timer = QTimer(self, singleShot=True, interval=250)
+        self._settings_save_timer.timeout.connect(self._save_interface_settings)
+        for changed in (
+            self.caption_view_selector.currentIndexChanged,
+            self.language_selector.currentIndexChanged,
+            self.microphone_selector.activated,
+            self.output_selector.activated,
+            self.computer_audio_source_button.toggled,
+            self.speech_chunk_duration_slider.valueChanged,
+            self.speech_sensitivity_slider.valueChanged,
+            self.speaker_identification_checkbox.toggled,
+            self.speaker_match_slider.valueChanged,
+            self.overlay_toggle_button.toggled,
+            self.conversation_splitter.splitterMoved,
+            self.conversation_sidebar.hide_button.clicked,
+            self.show_conversations_button.clicked,
+        ):
+            changed.connect(self._schedule_interface_settings_save)
         self._render_capture_controls()
         self._refresh_conversation_sidebar()
         if self._history.startup_integrity != ("ok",):
@@ -1062,6 +1094,7 @@ class MainWindow(QMainWindow):
         changed_chat = self._timeline_session_id != session_id
         if changed_chat:
             self._reset_chat_search()
+            self._refresh_saved_performance()
         self.search_chat_button.setEnabled(True)
         replacing = changed_chat or latest
         if replacing:
@@ -1203,6 +1236,7 @@ class MainWindow(QMainWindow):
             timeline_time=self._history_sort_time(message.capture_started_at or message.created_at),
         )
         if not refresh:
+            self._record_chat_timing(message.id, translated=bool(bubble.translated_text))
             return
         if (
             bubble.translated_text != message.translated_text
@@ -1219,6 +1253,7 @@ class MainWindow(QMainWindow):
             self.caption_chat.update_speaker(
                 message.id, message.speaker_label, message.session_person_id
             )
+        self._record_chat_timing(message.id, translated=bool(bubble.translated_text))
 
     @staticmethod
     def _history_event_label(event: HistoryEvent) -> str:
@@ -1232,9 +1267,8 @@ class MainWindow(QMainWindow):
         saved = session_id is not None and not self._showing_live_conversation
         button = self.finish_pending_translations_button
         button.setVisible(saved)
-        button.setEnabled(
-            saved and self._session.can_translate_saved(session_id)
-        )
+        if self.centralWidget().isEnabled():
+            button.setEnabled(saved and self._session.can_translate_saved(session_id))
 
     def _render_history_retry(self) -> None:
         pending, lost = self._session.pending_history_counts()
@@ -1263,6 +1297,7 @@ class MainWindow(QMainWindow):
         session_id = self._viewing_history_session_id
         if saved:
             self._timeline_cache.clear()
+            self._refresh_saved_performance()
             position = self.caption_chat.verticalScrollBar().value()
             self._refresh_conversation_sidebar(self.conversation_sidebar.selected_key())
             if session_id is not None:
@@ -1411,11 +1446,13 @@ class MainWindow(QMainWindow):
         if not self._showing_live_conversation:
             self._set_saved_conversation_title(session_id)
         self._render_saved_translation_button()
+        self._refresh_saved_performance()
         self._read_timeline_page(session_id, before=None, replacing=True, match=match)
 
     def _refresh_conversations_by_user(self) -> None:
         self._history_search_timer.stop()
         self._drain_queued_captions()
+        self._refresh_saved_performance()
         self._refresh_conversation_sidebar(
             reload_selected=True,
             sidebar_position=self.conversation_sidebar.list_widget.verticalScrollBar().value(),
@@ -1443,6 +1480,7 @@ class MainWindow(QMainWindow):
             self.search_chat_button.setEnabled(False)
             self.caption_chat.clear_messages()
             self._render_saved_translation_button()
+            self._refresh_saved_performance()
 
     def _rename_conversation(self, session_id: int) -> None:
         session = self._history.get_session(session_id)
@@ -1541,16 +1579,25 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Deleted {deleted} conversation(s)")
 
     def _maintain_history_database(self) -> None:
-        if self.runtime_state not in {RuntimeState.IDLE, RuntimeState.PAUSED}:
+        if self._history_operation is not None:
+            return
+        if (
+            self.runtime_state not in {RuntimeState.IDLE, RuntimeState.PAUSED}
+            or self._session.saved_translation is not None
+            or self._session.history_retry is not None
+            or self._session.caption_work_pending()
+        ):
             self.statusBar().showMessage(
-                "Pause or stop captioning before database maintenance"
+                "Wait for caption processing or history writes to finish before database maintenance"
             )
             return
-        try:
-            report = self._history.maintain()
-        except sqlite3.Error as error:
-            QMessageBox.warning(self, "Maintenance failed", str(error))
-            return
+        self._run_history_operation(
+            "Maintenance", "Checking conversation history…",
+            lambda history: history.maintain(), self._show_history_maintenance_report,
+            exclusive=True,
+        )
+
+    def _show_history_maintenance_report(self, report: DatabaseMaintenanceResult) -> None:
         if not report.integrity_ok:
             details = "\n".join(report.integrity_details)
             QMessageBox.warning(
@@ -1575,6 +1622,86 @@ class MainWindow(QMainWindow):
             report.reclaimed_bytes,
         )
         self.statusBar().showMessage("History database is healthy")
+
+    def _backup_history(self) -> None:
+        if self._history_operation is not None:
+            return
+        destination, _ = QFileDialog.getSaveFileName(
+            self, "Back up conversation history", "history-backup.sqlite3",
+            "SQLite databases (*.sqlite3 *.db)", options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if destination:
+            self._run_history_operation(
+                "Backup", "Backing up conversation history…",
+                lambda history: history.backup_to(destination),
+                lambda path: self.statusBar().showMessage(f"History backup saved to {path}"),
+            )
+
+    def _restore_history_copy(self) -> None:
+        if self._history_operation is not None:
+            return
+        source, _ = QFileDialog.getOpenFileName(
+            self, "Choose a history backup", "", "SQLite databases (*.sqlite3 *.db)",
+        )
+        if not source:
+            return
+        destination, _ = QFileDialog.getSaveFileName(
+            self, "Restore history to a new file", "history-restored.sqlite3",
+            "SQLite databases (*.sqlite3 *.db)", options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if destination:
+            self._run_history_operation(
+                "Restore", "Checking and restoring the history backup…",
+                lambda history: history.restore_backup(source, destination),
+                lambda path: self.statusBar().showMessage(f"Restored history copy saved to {path}"),
+            )
+
+    def _run_history_operation(
+        self, name: str, progress: str,
+        operation: Callable[[HistoryDatabase], object], present: Callable, *, exclusive: bool = False,
+    ) -> None:
+        self._history_operation = name
+        if exclusive:
+            self.centralWidget().setEnabled(False)
+        for button in (
+            self.conversation_sidebar.maintenance_button,
+            self.conversation_sidebar.backup_button,
+            self.conversation_sidebar.restore_button,
+        ):
+            button.setEnabled(False)
+        self.statusBar().showMessage(progress)
+
+        def run(history: HistoryDatabase) -> object:
+            try:
+                return operation(history)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                return error
+
+        def ready(result: object) -> None:
+            self._history_operation = None
+            if exclusive:
+                self.centralWidget().setEnabled(True)
+            for button in (
+                self.conversation_sidebar.maintenance_button,
+                self.conversation_sidebar.backup_button,
+                self.conversation_sidebar.restore_button,
+            ):
+                button.setEnabled(True)
+            if self._close_after_history_operation:
+                self._close_after_history_operation = False
+                if result is not None and not isinstance(result, Exception):
+                    # The history reader must release its active slot before closing.
+                    QTimer.singleShot(0, self.close)
+                    return
+            if result is None or isinstance(result, Exception):
+                message = str(result) if result is not None else "The history operation could not finish."
+                self.statusBar().showMessage(f"{name} failed. {message}")
+                if self.isVisible():
+                    QMessageBox.warning(self, f"{name} failed", message)
+            else:
+                present(result)
+
+        self._history_reader.request("history operation", run, ready, use_writer=True)
 
     def refresh_microphones(
         self,
@@ -1615,16 +1742,22 @@ class MainWindow(QMainWindow):
         for device in devices:
             self.microphone_selector.addItem(device.display_name, userData=device)
 
-        if selected_key is not None:
-            for index, device in enumerate(devices):
-                if self._device_selection_key(device) == selected_key:
-                    self.microphone_selector.setCurrentIndex(index)
-                    break
+        matching = [index for index, device in enumerate(devices)
+                    if self._device_selection_key(device) == selected_key]
+        if len(matching) == 1:
+            self.microphone_selector.setCurrentIndex(matching[0])
 
         self._render_capture_controls()
         noun = "microphone" if len(devices) == 1 else "microphones"
         self.device_status.setText(f"Found {len(devices)} connected {noun}.")
         self.statusBar().showMessage("Ready")
+        if selected_key is not None and len(matching) != 1:
+            message = (
+                "The previous microphone is unavailable or ambiguous. "
+                f"Selected {self.microphone_selector.currentText()}."
+            )
+            self.device_status.setText(message)
+            self.statusBar().showMessage(message)
         if refreshed:
             logger.info(
                 "Microphone list refreshed: %d connected device(s): %s",
@@ -1648,6 +1781,10 @@ class MainWindow(QMainWindow):
         selected_id = (
             selected.id if isinstance(selected, OutputAudioDevice)
             else self._interface_settings.value("ui/output_device_id")
+        )
+        saved_name = (
+            "" if isinstance(selected, OutputAudioDevice)
+            else self._normalized_device_name(str(self._interface_settings.value("ui/output_device_name", "")))
         )
         self.output_selector.clear()
         try:
@@ -1673,11 +1810,16 @@ class MainWindow(QMainWindow):
 
         for device in devices:
             self.output_selector.addItem(device.display_name, userData=device)
-        if selected_id is not None:
-            for index, device in enumerate(devices):
-                if device.id == selected_id:
-                    self.output_selector.setCurrentIndex(index)
-                    break
+        retained = next((index for index, device in enumerate(devices) if device.id == selected_id), None)
+        if retained is None and saved_name:
+            matches = [
+                index for index, device in enumerate(devices)
+                if self._normalized_device_name(device.name) == saved_name
+            ]
+            if len(matches) == 1:
+                retained = matches[0]
+        if retained is not None:
+            self.output_selector.setCurrentIndex(retained)
 
         self._render_capture_controls()
         noun = "device" if len(devices) == 1 else "devices"
@@ -1685,6 +1827,12 @@ class MainWindow(QMainWindow):
             f"Found {len(devices)} connected computer audio {noun}."
         )
         self.statusBar().showMessage("Ready")
+        if (selected_id or saved_name) and retained is None:
+            message = (
+                f"The previous output is unavailable. Selected {self.output_selector.currentText()}."
+            )
+            self.device_status.setText(message)
+            self.statusBar().showMessage(message)
         if refreshed:
             logger.info(
                 "Computer audio list refreshed: %d connected device(s): %s",
@@ -1763,27 +1911,27 @@ class MainWindow(QMainWindow):
     def _speaker_match_threshold(self) -> float:
         return round(0.45 + self.speaker_match_slider.value() * 0.04, 2)
 
+    @staticmethod
+    def _compatible_embeddings(signatures: tuple[PersonVoiceSignature, ...]) -> tuple[np.ndarray, ...]:
+        return tuple(
+            np.frombuffer(signature.embedding, dtype="<f4")
+            for signature in signatures
+            if signature.model_name == SPEAKER_MODEL_NAME
+            and signature.model_version == SPEAKER_MODEL_VERSION
+        )
+
     def _remembered_speaker_profiles(
         self,
     ) -> tuple[RememberedSpeakerProfile, ...]:
         profiles = []
         for profile in self._history.list_person_profiles():
-            embeddings = []
-            for signature in profile.signatures:
-                if (
-                    signature.model_name != SPEAKER_MODEL_NAME
-                    or signature.model_version != SPEAKER_MODEL_VERSION
-                ):
-                    continue
-                embedding = np.frombuffer(signature.embedding, dtype="<f4")
-                if embedding.size == signature.dimensions:
-                    embeddings.append(embedding.copy())
+            embeddings = self._compatible_embeddings(profile.signatures)
             if embeddings:
                 profiles.append(
                     RememberedSpeakerProfile(
                         profile.id,
                         profile.name,
-                        tuple(embeddings),
+                        embeddings,
                     )
                 )
         return tuple(profiles)
@@ -1796,25 +1944,19 @@ class MainWindow(QMainWindow):
             return ()
         profiles = []
         for profile in self._history.list_session_speaker_profiles(session_id):
-            embeddings = []
-            for signature in profile.signatures:
-                if (
-                    signature.model_name != SPEAKER_MODEL_NAME
-                    or signature.model_version != SPEAKER_MODEL_VERSION
-                ):
-                    continue
-                embedding = np.frombuffer(signature.embedding, dtype="<f4")
-                if embedding.size == signature.dimensions:
-                    embeddings.append(embedding.copy())
-            if embeddings:
-                profiles.append(
-                    SessionSpeakerProfile(
-                        person_index(profile.session_label),
-                        profile.person_id,
-                        profile.display_name,
-                        tuple(embeddings),
-                    )
+            try:
+                speaker_index = person_index(profile.session_label)
+            except ValueError:
+                logger.warning("Ignoring invalid speaker label in session %d", session_id)
+                continue
+            profiles.append(
+                SessionSpeakerProfile(
+                    speaker_index,
+                    profile.person_id,
+                    profile.display_name,
+                    self._compatible_embeddings(profile.signatures),
                 )
+            )
         return tuple(profiles)
 
     def _create_selected_capture(self) -> ActiveCapture:
@@ -1826,12 +1968,13 @@ class MainWindow(QMainWindow):
             if self.speaker_identification_checkbox.isChecked()
             else None
         )
+        generation = object()
         common_arguments = (
             self.microphone_level_received.emit,
             self.microphone_warning_received.emit,
             self.speech_event_received.emit,
             self.speech_segment_received.emit,
-            self._session.queue_caption,
+            partial(self._session.queue_caption, generation=generation),
             self.language_selector.currentData(),
             float(self.speech_chunk_duration_slider.value()),
             self._speech_threshold(),
@@ -1844,23 +1987,20 @@ class MainWindow(QMainWindow):
                 "speaker_match_threshold": self._speaker_match_threshold(),
             }
         if computer_audio:
-            selected_output = self.output_selector.currentData()
-            if not isinstance(selected_output, OutputAudioDevice):
+            device = self.output_selector.currentData()
+            if not isinstance(device, OutputAudioDevice):
                 raise MicrophoneCaptureError(
                     "Select a computer audio device first."
                 )
             monitor = self._loopback_monitor_factory(
-                selected_output, *common_arguments, **speaker_options
+                device, *common_arguments, **speaker_options
             )
-            return ActiveCapture(selected_output, monitor)
-
-        selected_device = self.microphone_selector.currentData()
-        if not isinstance(selected_device, AudioDevice):
-            raise MicrophoneCaptureError("Select a microphone first.")
-        monitor = self._monitor_factory(
-            selected_device.input_indices, *common_arguments, **speaker_options
-        )
-        return ActiveCapture(selected_device, monitor)
+        else:
+            device = self.microphone_selector.currentData()
+            if not isinstance(device, AudioDevice):
+                raise MicrophoneCaptureError("Select a microphone first.")
+            monitor = self._monitor_factory(device.input_indices, *common_arguments, **speaker_options)
+        return ActiveCapture(device, monitor, generation=generation)
 
     def toggle_microphone(self) -> None:
         """Start a new caption session for the selected audio source."""
@@ -1944,6 +2084,7 @@ class MainWindow(QMainWindow):
         self._showing_live_conversation = True
         self._viewing_history_session_id = self._session.history_session_id
         self._overlay_session_id = self._viewing_history_session_id
+        self._performance_metrics = capture.performance
         self.search_chat_button.setEnabled(self._viewing_history_session_id is not None)
         if not event.resumed:
             self._reset_chat_search()
@@ -1971,10 +2112,10 @@ class MainWindow(QMainWindow):
             self._overlay_caption_time = None
             self._performance_details.set_summary("Measuring performance…")
         self._performance_timer.start()
+        self._refresh_saved_performance()
+        self._render_performance_window()
 
     def _present_capture_stopping(self, event: CaptureStopping) -> None:
-        if not event.pausing:
-            self._performance_timer.stop()
         self.input_level.setValue(0)
         self._render_capture_controls()
         self.statusBar().showMessage(
@@ -2059,22 +2200,22 @@ class MainWindow(QMainWindow):
                 default_seconds=5.0,
             )
         )
-        remaining = recognition_remaining + translation_remaining
-        if remaining <= 0:
-            dialog.update_progress(
-                remaining_captions=0,
-                estimated_seconds=None,
-            )
-            return
-
-        estimated_seconds = (
-            recognition_estimate
-            + translation_estimate
-            + (0 if dialog.translations_deferred else recognition_remaining * translation_average)
+        speaker_remaining, speaker_estimate, _ = self._queue_progress(
+            getattr(pipeline, "speaker_identification_stats", None),
+            queued_name="queued_segments",
+            active_name="active_segments",
+            elapsed_name="active_elapsed_seconds",
+            completed_name="completed_segments",
+            failed_name="failed_segments",
+            default_seconds=1.0,
         )
+        remaining = recognition_remaining + translation_remaining
+        if not (dialog.translations_deferred or dialog.captions_skipped):
+            translation_estimate += recognition_remaining * translation_average
         dialog.update_progress(
             remaining_captions=remaining,
-            estimated_seconds=estimated_seconds,
+            estimated_seconds=max(recognition_estimate + translation_estimate, speaker_estimate),
+            remaining_speaker_checks=speaker_remaining,
         )
 
     @staticmethod
@@ -2141,6 +2282,7 @@ class MainWindow(QMainWindow):
             self._refresh_conversation_sidebar(LIVE_ITEM_KEY)
             return
 
+        self._performance_timer.stop()
         self._show_processing_queues()
         pipeline = event.capture.pipeline
         self._show_performance_report(
@@ -2167,6 +2309,8 @@ class MainWindow(QMainWindow):
                         scroll_position=self.caption_chat.verticalScrollBar().value(),
                     )
             self._refresh_conversation_sidebar(self._viewing_history_session_id)
+        self._refresh_saved_performance()
+        self._render_performance_window()
 
         request = event.operation.request
         show_ready = not request.close_window and request.after_stop is None
@@ -2426,10 +2570,12 @@ class MainWindow(QMainWindow):
         )
         loaded = self._timeline_contains((event.capture_started_at or event.created_at, 1, event.message_id or 0))
         if (self._showing_live_conversation and loaded) or history_reload:
-            self.caption_chat.add_message(
+            bubble = self.caption_chat.add_message(
                 **message, session_person_id=event.session_person_id, save_key=event.save_key,
                 timeline_time=caption_time,
             )
+            if event.message_id is not None:
+                self._record_chat_timing(event.message_id, translated=bool(bubble.translated_text))
         if history_reload:
             return
         current_overlay_id = self.caption_overlay.message_id
@@ -2450,6 +2596,16 @@ class MainWindow(QMainWindow):
         self._invalidate_history_pages(session_id)
         if self._viewing_history_session_id == session_id:
             self.caption_chat.update_translation(message_id, text, state, warning)
+            if text and self.caption_chat.has_message(message_id):
+                self._record_chat_timing(message_id, translated=True)
+
+    def _record_chat_timing(self, message_id: int, *, translated: bool) -> None:
+        capture = self._session.capture
+        if (
+            capture is not None and self._showing_live_conversation
+            and self._viewing_history_session_id == self._session.history_session_id
+        ):
+            capture.performance.mark_chat_update(message_id, translated=translated)
 
     def _remember_speaker(self, session_person_id: int) -> None:
         session_person = self._history.get_session_person(session_person_id)
@@ -2529,11 +2685,9 @@ class MainWindow(QMainWindow):
         if not dialog.exec():
             return
         self.caption_overlay.apply_appearance(dialog.appearance)
-        save_overlay_appearance(
-            self._interface_settings,
-            self.caption_overlay.appearance,
-        )
-        self._interface_settings.sync()
+        if dialog.reset_position.isChecked():
+            self.caption_overlay.reset_position()
+        self._save_overlay_settings()
 
     def _save_overlay_settings(self) -> None:
         save_overlay_appearance(
@@ -2544,6 +2698,17 @@ class MainWindow(QMainWindow):
             self._interface_settings,
             self.caption_overlay.saveGeometry(),
         )
+        self._sync_interface_settings()
+
+    def _sync_interface_settings(self) -> None:
+        settings = self._interface_settings
+        settings.sync()
+        if isinstance(settings, QSettings) and settings.status() != QSettings.Status.NoError:
+            logger.warning("Interface settings could not be saved: %s", settings.status().name)
+            self.statusBar().showMessage("Could not save interface settings")
+
+    def _schedule_interface_settings_save(self) -> None:
+        self._settings_save_timer.start()
 
     def _handle_overlay_hidden_by_user(self) -> None:
         self.overlay_toggle_button.setChecked(False)
@@ -2572,21 +2737,6 @@ class MainWindow(QMainWindow):
         if move_focus:
             self.show_conversations_button.setFocus()
 
-    @staticmethod
-    def _safe_setting_int(value: object, default: int) -> int:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return default
-
-    @staticmethod
-    def _safe_setting_bool(value: object, default: bool) -> bool:
-        if value is None:
-            return default
-        if isinstance(value, str):
-            return value.strip().lower() in {"1", "true", "yes", "on"}
-        return bool(value)
-
     def _restore_interface_settings(self) -> None:
         geometry = self._interface_settings.value("ui/main_geometry")
         if hasattr(geometry, "isEmpty") and not geometry.isEmpty():
@@ -2603,19 +2753,19 @@ class MainWindow(QMainWindow):
             self.language_selector.setCurrentIndex(language_index)
 
         self.speech_chunk_duration_slider.setValue(
-            self._safe_setting_int(
+            stored_int(
                 self._interface_settings.value("ui/max_speech_chunk", 30),
                 30,
             )
         )
         self.speech_sensitivity_slider.setValue(
-            self._safe_setting_int(
+            stored_int(
                 self._interface_settings.value("ui/speech_sensitivity", 5),
                 5,
             )
         )
         self.speaker_identification_checkbox.setChecked(
-            self._safe_setting_bool(
+            stored_bool(
                 self._interface_settings.value(
                     "ui/speaker_identification",
                     False,
@@ -2624,7 +2774,7 @@ class MainWindow(QMainWindow):
             )
         )
         self.speaker_match_slider.setValue(
-            self._safe_setting_int(
+            stored_int(
                 self._interface_settings.value("ui/speaker_match", 5),
                 5,
             )
@@ -2637,7 +2787,7 @@ class MainWindow(QMainWindow):
         else:
             self.microphone_source_button.setChecked(True)
 
-        overlay_visible = self._safe_setting_bool(
+        overlay_visible = stored_bool(
             self._interface_settings.value("ui/overlay_visible", False),
             False,
         )
@@ -2646,13 +2796,13 @@ class MainWindow(QMainWindow):
             230,
             min(
                 320,
-                self._safe_setting_int(
+                stored_int(
                     self._interface_settings.value("ui/sidebar_width", 260),
                     260,
                 ),
             ),
         )
-        sidebar_visible = self._safe_setting_bool(
+        sidebar_visible = stored_bool(
             self._interface_settings.value("ui/sidebar_visible", True),
             True,
         )
@@ -2667,6 +2817,7 @@ class MainWindow(QMainWindow):
             str(self._interface_settings.value("ui/microphone_host_api", ""))
         )
         if microphone_name:
+            matching = []
             for index in range(self.microphone_selector.count()):
                 device = self.microphone_selector.itemData(index)
                 if not isinstance(device, AudioDevice):
@@ -2675,32 +2826,17 @@ class MainWindow(QMainWindow):
                 if name == microphone_name and (
                     not microphone_host_api or host_api == microphone_host_api
                 ):
-                    self.microphone_selector.setCurrentIndex(index)
-                    break
+                    matching.append(index)
+            if len(matching) == 1:
+                self.microphone_selector.setCurrentIndex(matching[0])
 
-        output_id = str(
-            self._interface_settings.value("ui/output_device_id", "")
-        )
-        output_name = self._normalized_device_name(
-            str(self._interface_settings.value("ui/output_device_name", ""))
-        )
-        fallback_index = -1
-        for index in range(self.output_selector.count()):
-            device = self.output_selector.itemData(index)
-            if not isinstance(device, OutputAudioDevice):
-                continue
-            if output_id and device.id == output_id:
-                self.output_selector.setCurrentIndex(index)
-                break
-            if (
-                fallback_index < 0
-                and output_name
-                and self._normalized_device_name(device.name) == output_name
-            ):
-                fallback_index = index
-        else:
-            if fallback_index >= 0:
-                self.output_selector.setCurrentIndex(fallback_index)
+            elif self.microphone_selector.currentData() and self.microphone_source_button.isChecked():
+                message = (
+                    "The saved microphone is unavailable or ambiguous. "
+                    f"Selected {self.microphone_selector.currentText()}."
+                )
+                self.device_status.setText(message)
+                self.statusBar().showMessage(message)
 
     def _save_interface_settings(self) -> None:
         sizes = self.conversation_splitter.sizes()
@@ -2770,14 +2906,73 @@ class MainWindow(QMainWindow):
             self._render_capture_controls()
         recognition_stats = pipeline.recognition_stats
         translation_stats = pipeline.translation_stats
+        report = pipeline.performance_report
+        capture.record_performance(report, recognition_stats, translation_stats)
         self._show_processing_queues(recognition_stats, translation_stats)
         self._show_performance_report(
-            pipeline.performance_report,
+            report,
             pipeline.voice_activity_stats,
             recognition_stats,
             translation_stats,
             getattr(pipeline, "speaker_identification_stats", None),
         )
+        self._render_performance_window()
+
+    def _select_performance_view(self, index: int) -> None:
+        window = self._performance_window
+        if index == 0:
+            if window is not None:
+                window.hide()
+            self._history_reader.cancel("performance summary")
+            return
+        if window is None:
+            window = self._performance_window = PerformanceWindow(self)
+            window.closed.connect(lambda: self.performance_view_selector.setCurrentIndex(0))
+            window.source.currentIndexChanged.connect(self._change_performance_source)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        self._change_performance_source()
+
+    def _change_performance_source(self) -> None:
+        self._refresh_saved_performance()
+        self._render_performance_window()
+
+    def _render_performance_window(self) -> None:
+        window = self._performance_window
+        if window is not None and window.isVisible() and not window.isMinimized() and not window.viewing_saved:
+            state = "Latest recording" if self._session.capture is None else self.runtime_state.name.capitalize()
+            window.set_live(self._performance_metrics, state)
+
+    def _refresh_saved_performance(self) -> None:
+        self._history_reader.cancel("performance summary")
+        window = self._performance_window
+        if window is None or not window.isVisible() or not window.viewing_saved:
+            return
+        session_id = self._viewing_history_session_id
+        if session_id is None or self._showing_live_conversation:
+            window.set_saved("Select a saved conversation to view its performance summary.")
+            return
+        window.set_saved("Loading performance summary…")
+
+        def ready(result):
+            if result is None:
+                window.set_saved("Could not load the performance summary.")
+            elif result[0] is None:
+                window.set_saved("No performance summary recorded")
+            else:
+                window.set_saved(self.chat_group.title(), result[0])
+
+        self._history_reader.request(
+            "performance summary", lambda history: (history.get_session_performance(session_id),), ready,
+        )
+
+    def _open_log_window(self) -> None:
+        if self._log_window is None:
+            self._log_window = LogWindow(LOG_FILE, self)
+        self._log_window.show()
+        self._log_window.raise_()
+        self._log_window.activateWindow()
 
     def _show_processing_queues(
         self,
@@ -2865,7 +3060,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _normalized_device_name(name: str) -> str:
-        return " ".join(name.casefold().split())
+        return " ".join(normalize("NFKC", name).casefold().split())
 
     @classmethod
     def _device_selection_key(cls, device: AudioDevice) -> tuple[str, str]:
@@ -3025,11 +3220,17 @@ class MainWindow(QMainWindow):
             event.ignore()
             self._stop_microphone(StopRequest(close_window=True))
             return
+        if self._history_operation is not None:
+            event.ignore()
+            self._close_after_history_operation = True
+            self.statusBar().showMessage("Waiting for the history operation to finish…")
+            return
         pending, _ = self._session.pending_history_counts()
         if pending and not self._discard_history_on_close:
             event.ignore()
             self._confirm_unsaved_history_close(pending)
             return
+        self._settings_save_timer.stop()
         self._save_interface_settings()
         if not self._history_reader.stop():
             self._waiting_for_history_close = True
@@ -3055,6 +3256,10 @@ class MainWindow(QMainWindow):
         self._close_completed = True
         self._performance_timer.stop()
         self._stop_poll_timer.stop()
+        if self._performance_window is not None:
+            self._performance_window.close()
+        if self._log_window is not None:
+            self._log_window.close()
         self.caption_overlay.hide()
         super().closeEvent(event)
         self.application_exit_requested.emit()

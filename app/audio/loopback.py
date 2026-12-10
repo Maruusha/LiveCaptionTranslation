@@ -97,12 +97,21 @@ def list_output_devices() -> list[OutputAudioDevice]:
     """Return connected playback endpoints with the Windows default first."""
     try:
         speakers = sc.all_speakers()
-        default_speaker = sc.default_speaker()
-        default_id = str(default_speaker.id)
     except Exception as error:
         raise MicrophoneCaptureError(
             "Windows speaker and headphone devices could not be read."
         ) from error
+    if not speakers:
+        return []
+
+    default_id = None
+    try:
+        default_speaker = sc.default_speaker()
+        if default_speaker is not None:
+            default_id = str(default_speaker.id)
+    except RuntimeError as error:
+        # A Windows endpoint may be available even when there is no default.
+        logger.debug("Could not read the default playback endpoint: %s", error)
 
     devices = {
         str(speaker.id): OutputAudioDevice(

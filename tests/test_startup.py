@@ -183,7 +183,7 @@ def test_main_window_starts_ready() -> None:
     assert window.microphone_selector.currentData().index == 12
     assert "Test Microphone" in window.microphone_selector.currentText()
     assert window.performance_view_selector.currentText() == "Simple stats"
-    assert not window.performance_view_selector.model().item(1).isEnabled()
+    assert window.performance_view_selector.model().item(1).isEnabled()
     assert window.performance_summary.text() == "No capture measured yet."
     assert window.language_selector.currentText() == "Automatic"
     assert window.caption_view_selector.currentText() == "Original and translation"
@@ -404,6 +404,38 @@ def test_main_interface_choices_persist_between_windows() -> None:
     restored.close()
 
 
+def test_setting_changes_reach_the_ini_file_while_window_is_open(tmp_path, monkeypatch):
+    create_application(["settings-save-test"])
+    settings_path = tmp_path / "settings.ini"
+    monkeypatch.setenv("LIVE_CAPTION_SETTINGS_PATH", str(settings_path))
+    window = MainWindow(device_provider=microphone_fixture)
+    window.speech_sensitivity_slider.setValue(8)
+    window.caption_view_selector.setCurrentIndex(1)
+
+    def saved():
+        return settings_path.is_file() and all(
+            setting in settings_path.read_text(encoding="utf-8")
+            for setting in ("speech_sensitivity=8", "caption_view=original")
+        )
+
+    wait_until(saved)
+    assert not window._close_completed
+    assert window.runtime_state is RuntimeState.IDLE
+    window.close()
+
+
+def test_unwritable_settings_report_a_save_failure(tmp_path, monkeypatch):
+    create_application(["settings-save-test"])
+    settings_path = tmp_path / "settings.ini"
+    settings_path.mkdir()
+    monkeypatch.setenv("LIVE_CAPTION_SETTINGS_PATH", str(settings_path))
+    window = MainWindow(device_provider=microphone_fixture)
+    window.speech_sensitivity_slider.setValue(8)
+
+    wait_until(lambda: window.statusBar().currentMessage() == "Could not save interface settings")
+    window.close()
+
+
 def test_audio_source_devices_and_overlay_visibility_persist() -> None:
     create_application(["live-caption-translation-test"])
     settings = MemorySettings()
@@ -470,6 +502,56 @@ def test_missing_saved_audio_device_falls_back_to_connected_default() -> None:
     assert window.computer_audio_source_button.isChecked()
     assert window.output_selector.currentData().id == "speaker-1"
     assert window.start_stop_button.isEnabled()
+    assert "previous output is unavailable" in window.statusBar().currentMessage()
+    window.close()
+
+
+def test_output_name_fallback_requires_a_unique_match_when_output_is_first_opened():
+    create_application(["device-selection-test"])
+    settings = MemorySettings()
+    settings.setValue("ui/output_device_id", "old-headphones")
+    settings.setValue("ui/output_device_name", "Casque E\u0301tage")
+    outputs = [
+        OutputAudioDevice("default", "Speakers", True),
+        OutputAudioDevice("new-headphones", "Casque Étage"),
+    ]
+    window = MainWindow(
+        device_provider=microphone_fixture,
+        output_device_provider=lambda: outputs,
+        interface_settings=settings,
+    )
+    window.computer_audio_source_button.click()
+    assert window.output_selector.currentData().id == "new-headphones"
+    window.close()
+
+    settings.setValue("ui/output_device_id", "old-headphones")
+    outputs.append(OutputAudioDevice("other-headphones", "Casque Étage"))
+    restored = MainWindow(
+        device_provider=microphone_fixture,
+        output_device_provider=lambda: outputs,
+        interface_settings=settings,
+    )
+    assert restored.output_selector.currentData().id == "default"
+    assert "previous output is unavailable" in restored.statusBar().currentMessage()
+    restored.close()
+
+
+def test_microphone_device_change_burst_refreshes_once():
+    create_application(["device-refresh-test"])
+    refreshes = []
+
+    def refresh():
+        refreshes.append(True)
+        return microphone_fixture()
+
+    window = MainWindow(device_provider=refresh)
+    assert refreshes == [True]
+    refreshes.clear()
+    for _ in range(5):
+        window._media_devices.audioInputsChanged.emit()
+    assert not refreshes
+    wait_until(lambda: bool(refreshes))
+    assert refreshes == [True]
     window.close()
 
 
@@ -557,6 +639,8 @@ def test_microphone_controls_start_update_and_stop() -> None:
                 language="fr",
                 language_probability=0.99,
                 processing_seconds=0.4,
+                speech_ended_monotonic=monotonic() - 0.8,
+                started_monotonic=monotonic() - 0.5,
             ),
             translated_text="Hello world",
             target_language="en",
@@ -586,6 +670,10 @@ def test_microphone_controls_start_update_and_stop() -> None:
     assert window.speech_sensitivity_slider.isEnabled()
     assert window._session.history_session_id is None
     assert window._history.list_sessions()[0].status == "completed"
+    performance = window._history.get_session_performance(window._history.list_sessions()[0].id)
+    assert performance.timings["speech_to_chat"]["samples"] == 1
+    assert performance.timings["chat_to_translation"]["median_seconds"] == 0
+    assert {"preparing", "listening", "draining"} <= performance.phase_seconds.keys()
     assert "Duration: 01:05" in window.performance_summary.text()
     assert "Average CPU: 2.5%" in window.performance_summary.text()
     assert "Memory: 104.0 MiB" in window.performance_summary.text()
@@ -599,6 +687,87 @@ def test_microphone_controls_start_update_and_stop() -> None:
     assert window.translation_queue_status.text() == "Translation queue: 0 waiting  ·  0 processing"
 
     window.close()
+
+
+def test_diagnostics_windows_follow_capture_and_saved_summary(tmp_path, monkeypatch) -> None:
+    create_application(["diagnostics-test"])
+    log_path = tmp_path / "application.log"
+    log_path.write_text("First entry\n", encoding="utf-8")
+    monkeypatch.setattr("app.ui.main_window.LOG_FILE", log_path)
+    history_path = tmp_path / "history.sqlite3"
+
+    with closing(HistoryDatabase(history_path)) as history:
+        window = MainWindow(
+            device_provider=microphone_fixture, monitor_factory=FakeMicrophoneMonitor,
+            history_database=history,
+        )
+        window.show()
+        start_capture(window)
+        session_id = window._session.history_session_id
+        monitor = window._session.capture.monitor
+        monitor.recognition_stats = replace(monitor.recognition_stats, queued_segments=3)
+        window._update_performance_stats()
+        window.performance_view_selector.setCurrentIndex(1)
+        window.open_logs_button.click()
+        metrics = window._performance_window
+        logs = window._log_window
+        wait_until(lambda: "First entry" in logs.text.toPlainText())
+        assert metrics.isVisible() and logs.isVisible()
+        assert "3 captions" in metrics.summary.text()
+
+        log_path.with_suffix(".log.1").write_text("Backup entry\n", encoding="utf-8")
+        logs._file.setCurrentIndex(1)
+        wait_until(lambda: "Backup entry" in logs.text.toPlainText())
+        assert not logs.follow_live.isEnabled()
+        logs._file.setCurrentIndex(2)
+        wait_until(lambda: "unavailable" in logs._status.text())
+        logs._file.setCurrentIndex(0)
+        log_path.write_text("New live entry\n", encoding="utf-8")
+        wait_until(lambda: "New live entry" in logs.text.toPlainText())
+        log_path.replace(log_path.with_suffix(".log.1"))
+        log_path.write_text("After rotation\n", encoding="utf-8")
+        wait_until(lambda: "After rotation" in logs.text.toPlainText())
+        assert "rotated" in logs._status.text()
+
+        metrics.close()
+        logs.close()
+        assert window.performance_view_selector.currentIndex() == 0
+        assert window.runtime_state is RuntimeState.LIVE
+        assert not logs._timer.isActive()
+        window.performance_view_selector.setCurrentIndex(1)
+        assert "3 captions" in metrics.summary.text()
+        window.pause_resume_button.click()
+        wait_until(lambda: window.runtime_state is RuntimeState.PAUSED)
+        assert window._performance_timer.isActive()
+        assert history.get_session_performance(session_id) is None
+        window.pause_resume_button.click()
+        wait_until(lambda: window.runtime_state is RuntimeState.LIVE)
+        assert len(window._performance_metrics.samples) == 1
+        monitor.performance_report = replace(monitor.performance_report, elapsed_seconds=70)
+        monitor.recognition_stats = replace(monitor.recognition_stats, queued_segments=0, completed_segments=3)
+        window.stop_button.click()
+        wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+        summary = history.get_session_performance(session_id)
+        assert summary.elapsed_seconds == 70
+        assert summary.peak_captions_waiting == 3
+        assert summary.captions_completed == 3
+        assert window._performance_metrics.samples[-1].captions_waiting == 0
+        assert "Latest recording" in metrics.summary.text()
+        window.close()
+        wait_until(lambda: window._close_completed)
+
+    with closing(HistoryDatabase(history_path)) as history:
+        reopened = MainWindow(device_provider=microphone_fixture, history_database=history)
+        reopened.show()
+        wait_until(lambda: reopened._viewing_history_session_id == session_id)
+        reopened.performance_view_selector.setCurrentIndex(1)
+        metrics = reopened._performance_window
+        metrics.source.setCurrentIndex(1)
+        wait_until(lambda: "Captions: 3 completed" in metrics.summary.text())
+        assert metrics._chart_panel.isHidden()
+        assert reopened._performance_metrics is None
+        reopened.close()
+        wait_until(lambda: reopened._close_completed)
 
 
 def test_saved_computer_audio_starts_ready_even_without_a_microphone() -> None:
@@ -619,6 +788,22 @@ def test_saved_computer_audio_starts_ready_even_without_a_microphone() -> None:
     window.computer_audio_source_button.click()
     assert window.start_stop_button.isEnabled()
     assert window.statusBar().currentMessage() == "Ready"
+    window.close()
+
+
+@pytest.mark.parametrize("audio_source", ["microphone", "computer_audio"])
+def test_capture_uses_four_whisper_threads_even_with_an_old_low_cpu_setting(audio_source) -> None:
+    create_application(["live-caption-translation-test"])
+    settings = MemorySettings()
+    settings.setValue("ui/audio_source", audio_source)
+    settings.setValue("ui/whisper_threads", 1)
+    window = MainWindow(
+        device_provider=microphone_fixture, output_device_provider=output_fixture,
+        interface_settings=settings,
+    )
+    capture = window._create_selected_capture()
+    assert capture.source == audio_source
+    assert capture.pipeline.recognition_worker._cpu_threads == 4
     window.close()
 
 
@@ -1382,7 +1567,7 @@ def test_slow_stop_shows_caption_progress_without_blocking_the_window() -> None:
 
     dialog.finish_now_button.click()
     assert monitors[0].cancelled
-    assert "already in progress" in dialog.detail.text()
+    assert "already in progress" in dialog.message.text()
 
     release_stop.set()
     wait_until(lambda: monitors[0].stopped and window._session.stop_operation is None)
@@ -1815,11 +2000,84 @@ def test_history_maintenance_control_reports_healthy_database() -> None:
 
     with patch("app.ui.main_window.QMessageBox.information") as information:
         window.conversation_sidebar.maintenance_button.click()
+        wait_until(lambda: information.called)
 
     information.assert_called_once()
     assert "healthy" in information.call_args.args[1].lower()
     assert window.statusBar().currentMessage() == "History database is healthy"
     window.close()
+
+
+def test_close_waits_for_background_history_maintenance(monkeypatch) -> None:
+    create_application(["history-maintenance-test"])
+    history = HistoryDatabase(":memory:")
+    window = MainWindow(device_provider=microphone_fixture, history_database=history)
+    entered, release = Event(), Event()
+    maintain = history.maintain
+
+    def blocked_maintenance():
+        entered.set()
+        assert release.wait(5)
+        return maintain()
+
+    monkeypatch.setattr(history, "maintain", blocked_maintenance)
+    try:
+        window.conversation_sidebar.maintenance_button.click()
+        wait_until(entered.is_set)
+        assert not window.start_stop_button.isEnabled()
+        window.close()
+        assert not window._close_completed
+        assert "Waiting for the history operation" in window.statusBar().currentMessage()
+    finally:
+        release.set()
+    wait_until(lambda: window._close_completed)
+    history.close()
+
+
+def test_window_backs_up_and_restores_to_a_separate_file(tmp_path, monkeypatch) -> None:
+    create_application(["history-copy-test"])
+    history_path = tmp_path / "active.sqlite3"
+    backup_path = tmp_path / "backup.sqlite3"
+    restored_path = tmp_path / "restored.sqlite3"
+    with closing(HistoryDatabase(history_path)) as history:
+        session_id = history.create_session(
+            title="Backup conversation", audio_source="microphone", language_mode="automatic",
+            preferred_source_language=None, target_language=None,
+        )
+        history.finish_session(session_id)
+        window = MainWindow(device_provider=microphone_fixture, history_database=history)
+        destinations = iter((backup_path, restored_path))
+        monkeypatch.setattr(
+            "app.ui.main_window.QFileDialog.getSaveFileName",
+            lambda *args, **kwargs: (str(next(destinations)), ""),
+        )
+        monkeypatch.setattr(
+            "app.ui.main_window.QFileDialog.getOpenFileName", lambda *args: (str(backup_path), ""),
+        )
+        window.conversation_sidebar.backup_button.click()
+        wait_until(lambda: window.statusBar().currentMessage().startswith("History backup saved"))
+        history.rename_session(session_id, "Current conversation")
+        window.conversation_sidebar.restore_button.click()
+        wait_until(lambda: window.statusBar().currentMessage().startswith("Restored history copy saved"))
+        with closing(HistoryDatabase(restored_path)) as restored:
+            assert restored.get_session(session_id).title == "Backup conversation"
+        assert history.get_session(session_id).title == "Current conversation"
+        window.close()
+        wait_until(lambda: window._close_completed)
+
+
+def test_maintenance_waits_for_pending_caption_work() -> None:
+    create_application(["history-maintenance-test"])
+    history = HistoryDatabase(":memory:")
+    window = MainWindow(device_provider=microphone_fixture, history_database=history)
+    with patch.object(window._session, "caption_work_pending", return_value=True), patch.object(
+        history, "maintain"
+    ) as maintain:
+        window.conversation_sidebar.maintenance_button.click()
+    maintain.assert_not_called()
+    assert "Wait for caption processing" in window.statusBar().currentMessage()
+    window.close()
+    history.close()
 
 
 def test_window_close_releases_only_the_database_it_owns() -> None:
@@ -2058,6 +2316,7 @@ def test_main_file_can_be_loaded_directly() -> None:
     result = subprocess.run(
         [sys.executable, "-I", "-c", command],
         cwd=project_root,
+        timeout=30,
         capture_output=True,
         check=False,
         text=True,
