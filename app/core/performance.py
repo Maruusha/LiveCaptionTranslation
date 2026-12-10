@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
+from math import ceil
 import os
+from statistics import median
 import sys
+from threading import Lock
 from time import monotonic, process_time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from app.speech.recognition import RecognitionStats
@@ -19,6 +23,23 @@ if TYPE_CHECKING:
 
 MAX_CHART_SAMPLES = 900
 CHART_HISTORY_SECONDS = 15 * 60
+MAX_LATENCY_SAMPLES = 512
+
+
+class TimingSummary(TypedDict):
+    samples: int
+    median_seconds: float
+    p95_seconds: float
+
+
+def summarize_timings(values: Iterable[float]) -> TimingSummary | None:
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    return TimingSummary(
+        samples=len(ordered), median_seconds=median(ordered),
+        p95_seconds=ordered[ceil(0.95 * len(ordered)) - 1],
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,17 +96,91 @@ class PerformanceSummary:
     translation_seconds: float
     capture_audio_dropped_seconds: float | None
     processed_audio_dropped_seconds: float | None
+    phase_seconds: dict[str, float] = field(default_factory=dict)
+    timings: dict[str, TimingSummary] = field(default_factory=dict)
+    recognition_model_load_seconds: float | None = None
+    oldest_waiting_peak_seconds: float | None = None
+    recognition_overload_skips: int | None = None
+    recognition_cancelled: int | None = None
+    recognition_engine_errors: int | None = None
+    speaker_work_shed: int | None = None
+    translation_work_deferred: int | None = None
+    translations_cancelled: int | None = None
+    unknown_speakers: int | None = None
+
+
+@dataclass(slots=True)
+class _CaptionTiming:
+    speech_ended_at: float
+    saved_at: float
+    original_applied_at: float | None = None
+    translated: bool = False
 
 
 class CaptureMetrics:
     """Keep chart samples and whole-recording totals on the session caller's thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock=monotonic) -> None:
         self.samples: deque[PerformanceSample] = deque(maxlen=MAX_CHART_SAMPLES)
         self.summary: PerformanceSummary | None = None
         self.active_captions = self.active_translations = 0
         self._logical_cpus = os.cpu_count() or 1
         self._last_cpu_time_percent_seconds = 0.0
+        self._clock = clock
+        self._phase: str | None = None
+        self._phase_started: float = 0.0
+        self._phases: dict[str, float] = {}
+        self._timing_lock = Lock()
+        self._caption_times: dict[int, _CaptionTiming] = {}
+        self._timings: dict[str, deque[float]] = {}
+
+    def set_phase(self, phase: str | None) -> None:
+        if self._phase == phase:
+            return
+        now = self._clock()
+        self._phases = self._phase_totals(now)
+        self._phase, self._phase_started = phase, now
+
+    def _phase_totals(self, now: float) -> dict[str, float]:
+        phases = self._phases.copy()
+        if self._phase is not None:
+            phases[self._phase] = phases.get(self._phase, 0.0) + max(0.0, now - self._phase_started)
+        return phases
+
+    def register_caption(
+        self, message_id: int, speech_ended_at: float, *,
+        whisper_started_at: float | None = None, save_seconds: float | None = None,
+    ) -> None:
+        with self._timing_lock:
+            if message_id in self._caption_times:
+                return
+            if len(self._caption_times) >= MAX_LATENCY_SAMPLES:
+                del self._caption_times[next(iter(self._caption_times))]
+            self._caption_times[message_id] = _CaptionTiming(speech_ended_at, self._clock())
+            if whisper_started_at is not None:
+                self._add_timing("before_whisper", whisper_started_at - speech_ended_at)
+            if save_seconds is not None:
+                self._add_timing("original_save", save_seconds)
+
+    def mark_chat_update(self, message_id: int, *, translated: bool) -> None:
+        now = self._clock()
+        with self._timing_lock:
+            timing = self._caption_times.get(message_id)
+            if timing is None:
+                return
+            if timing.original_applied_at is None:
+                timing.original_applied_at = now
+                self._add_timing("speech_to_chat", now - timing.speech_ended_at)
+                self._add_timing("save_to_chat", now - timing.saved_at)
+            if translated and not timing.translated:
+                timing.translated = True
+                self._add_timing("chat_to_translation", now - timing.original_applied_at)
+
+    def _add_timing(self, name: str, duration: float) -> None:
+        samples = self._timings.get(name)
+        if samples is None:
+            samples = self._timings[name] = deque(maxlen=MAX_LATENCY_SAMPLES)
+        samples.append(max(0.0, duration))
 
     def record(
         self,
@@ -93,6 +188,8 @@ class CaptureMetrics:
         recognition: RecognitionStats | None,
         translation: TranslationStats | None,
         audio_dropped_seconds: tuple[float | None, float | None],
+        speaker_work_shed: int | None = None,
+        unknown_speakers: int | None = None,
     ) -> None:
         previous = self.samples[-1] if self.samples else None
         elapsed = report.elapsed_seconds
@@ -124,6 +221,11 @@ class CaptureMetrics:
             ram = max(old.peak_sampled_ram_bytes, ram or 0)
         self.active_captions = recognition.active_segments if recognition is not None else 0
         self.active_translations = translation.active_captions if translation is not None else 0
+        age = getattr(recognition, "oldest_waiting_seconds", None)
+        if old is not None and old.oldest_waiting_peak_seconds is not None:
+            age = max(age or 0.0, old.oldest_waiting_peak_seconds)
+        with self._timing_lock:
+            timings = {name: summarize_timings(values) for name, values in self._timings.items()}
         self.summary = PerformanceSummary(
             elapsed_seconds=elapsed,
             average_app_cpu_percent=running_average,
@@ -141,6 +243,17 @@ class CaptureMetrics:
             translation_seconds=translation.processing_seconds if translation is not None else 0.0,
             capture_audio_dropped_seconds=audio_dropped_seconds[0],
             processed_audio_dropped_seconds=audio_dropped_seconds[1],
+            phase_seconds=self._phase_totals(self._clock()),
+            timings={name: timing for name, timing in timings.items() if timing is not None},
+            recognition_model_load_seconds=getattr(recognition, "model_load_seconds", None),
+            oldest_waiting_peak_seconds=age,
+            recognition_overload_skips=getattr(recognition, "overload_skips", None),
+            recognition_cancelled=getattr(recognition, "cancelled_segments", None),
+            recognition_engine_errors=getattr(recognition, "engine_errors", None),
+            speaker_work_shed=speaker_work_shed,
+            translation_work_deferred=getattr(translation, "priority_deferred_captions", None),
+            translations_cancelled=getattr(translation, "cancelled_captions", None),
+            unknown_speakers=unknown_speakers,
         )
 
 

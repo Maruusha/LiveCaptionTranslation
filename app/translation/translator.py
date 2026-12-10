@@ -56,6 +56,8 @@ class TranslationStats:
     failed_captions: int
     processing_seconds: float
     deferred_captions: int = 0
+    priority_deferred_captions: int = 0
+    cancelled_captions: int = 0
 
 
 class CTranslate2TranslationModel:
@@ -194,6 +196,8 @@ class TranslationWorker:
         self._unsupported_captions = 0
         self._failed_captions = 0
         self._deferred_captions = 0
+        self._priority_deferred_captions = 0
+        self._cancelled_captions = 0
         self._processing_seconds = 0.0
         self._active_started_at: float | None = None
         self._cancel_as_deferred: bool | None = None
@@ -219,6 +223,8 @@ class TranslationWorker:
                 failed_captions=self._failed_captions,
                 processing_seconds=self._processing_seconds,
                 deferred_captions=self._deferred_captions,
+                priority_deferred_captions=self._priority_deferred_captions,
+                cancelled_captions=self._cancelled_captions,
             )
 
     def start(self) -> None:
@@ -239,6 +245,7 @@ class TranslationWorker:
         self,
         recognition: RecognitionResult,
         speaker: SpeakerIdentification | None = None,
+        *, defer_for_captions: bool = False,
     ) -> bool:
         """Queue a final caption, preserving captions that cannot be translated."""
         sequence = None
@@ -280,12 +287,17 @@ class TranslationWorker:
         with self._stats_lock:
             cancelled = self._cancel_as_deferred
             if cancelled is None:
-                try:
-                    self._queue.put_nowait((sequence, recognition, speaker))
-                    return True
-                except Full:
-                    pass
-        if cancelled is None:
+                if defer_for_captions:
+                    self._priority_deferred_captions += 1
+                else:
+                    try:
+                        self._queue.put_nowait((sequence, recognition, speaker))
+                        return True
+                    except Full:
+                        pass
+        if cancelled is None and defer_for_captions:
+            self._finish_untranslated(sequence, recognition, speaker, True)
+        elif cancelled is None:
             message = "Translation is behind. One caption was saved to translate later."
             notify_worker(self._warning_callback, message)
             self._finish_untranslated(sequence, recognition, speaker, True, message)
@@ -333,6 +345,7 @@ class TranslationWorker:
                 self._deferred_captions += 1
             else:
                 self._failed_captions += 1
+                self._cancelled_captions += 1
         self._complete_result(
             sequence,
             TranslationResult(

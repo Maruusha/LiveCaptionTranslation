@@ -129,12 +129,14 @@ class CaptionPipeline:
         self._fatal_failure: WorkerFailure | None = None
         self._reported_failures: set[WorkerStage] = set()
         self._speech_segment_callback = speech_segment_callback
-        self._caption_callback = caption_callback
+        self.caption_callback = caption_callback
         self.original_caption_callback: Callable[[OriginalCaption], None] | None = None
         self.caption_speaker_callback: Callable[[CaptionSpeakerUpdate], None] | None = None
         self.audio_gap_callback: Callable[[AudioGap], None] | None = None
         self._caption_count_lock = Lock()
         self._pending_caption_count = 0
+        self._speaker_work_shed = 0
+        self._live_audio_active = Event()
         self._last_level_update = 0.0
         self._capture_origin: float | None = None
         self._wall_origin: datetime | None = None
@@ -295,6 +297,18 @@ class CaptionPipeline:
         return worker.stats if worker is not None else None
 
     @property
+    def speaker_work_shed(self) -> int:
+        with self._caption_count_lock:
+            return self._speaker_work_shed
+
+    def _caption_priority_active(self) -> bool:
+        worker = self.recognition_worker
+        return (
+            self.original_caption_callback is not None and self._live_audio_active.is_set()
+            and worker is not None and worker.live_backlogged
+        )
+
+    @property
     def has_pending_captions(self) -> bool:
         with self._caption_count_lock:
             return self._pending_caption_count > 0
@@ -316,6 +330,7 @@ class CaptionPipeline:
 
     def begin_capture(self) -> None:
         """Mark the next captured block as the start of an active run."""
+        self._live_audio_active.set()
         with self._failure_lock:
             self._new_run = True
 
@@ -413,9 +428,11 @@ class CaptionPipeline:
 
     def pause(self) -> Exception | None:
         """Flush accepted audio but leave caption-model workers running."""
+        self._live_audio_active.clear()
         return self._stop_workers(self.processing_worker, self.voice_activity_worker)
 
     def stop(self) -> Exception | None:
+        self._live_audio_active.clear()
         stop_error = self._stop_workers(
             self.processing_worker, self.voice_activity_worker,
             self.recognition_worker, self.speaker_worker,
@@ -476,12 +493,16 @@ class CaptionPipeline:
             self.recognition_worker.submit(segment, audio_ended_at=audio_end)
             and self.speaker_worker is not None
         ):
-            self.speaker_worker.submit(segment)
+            if self._caption_priority_active():
+                with self._caption_count_lock:
+                    self._speaker_work_shed += 1
+            else:
+                self.speaker_worker.submit(segment)
 
     def _handle_caption_result(self, result: TranslationResult) -> None:
         try:
-            if self._caption_callback is not None:
-                self._caption_callback(result)
+            if self.caption_callback is not None:
+                self.caption_callback(result)
         finally:
             with self._caption_count_lock:
                 self._pending_caption_count -= result.recognition.chunk_count
@@ -491,7 +512,11 @@ class CaptionPipeline:
             return
         if self.original_caption_callback is not None:
             key = (result.start_sample, result.end_sample)
-            result = replace(result, live_chunk_key=f"{key[0]}:{key[1]}")
+            audio_end = (
+                None if self._capture_origin is None
+                else self._capture_origin + result.end_sample / VAD_SAMPLE_RATE
+            )
+            result = replace(result, live_chunk_key=f"{key[0]}:{key[1]}", speech_ended_monotonic=audio_end)
             with self._speaker_join_lock:
                 speaker = self._pending_speaker_results.pop(key, None)
             deliver_worker_result(
@@ -509,7 +534,10 @@ class CaptionPipeline:
                             self._awaiting_speaker.pop(next(iter(self._awaiting_speaker)))
                 if late_speaker is not None:
                     self._deliver_speaker_update(key, late_speaker)
-            self.translation_worker.submit(result)
+            if self._caption_priority_active():
+                self.translation_worker.submit(result, defer_for_captions=True)
+            else:
+                self.translation_worker.submit(result)
             return
         if self.speaker_worker is None:
             self.translation_worker.submit(result)

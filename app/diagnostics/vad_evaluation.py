@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from time import perf_counter
 import numpy as np
 
 from app.core.queues import BoundedAudioFrameQueue
+from app.diagnostics.audio_input import read_clip
 from app.speech.vad import (
     SpeechEvent,
     SpeechSegment,
@@ -106,14 +108,15 @@ def build_evaluation_cases(speech: np.ndarray) -> list[tuple[str, np.ndarray]]:
 
 
 def main() -> int:
-    from faster_whisper.audio import decode_audio
-
     project_root = Path(__file__).resolve().parents[2]
-    sample_path = project_root / ".cache" / "test-audio" / "silero-en.wav"
-    if not sample_path.is_file():
-        raise SystemExit(f"Missing local test sample: {sample_path}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("audio", nargs="?", type=Path, default=project_root / ".cache" / "test-audio" / "silero-en.wav")
+    args = parser.parse_args()
 
-    speech = decode_audio(str(sample_path), sampling_rate=VAD_SAMPLE_RATE)
+    try:
+        speech = read_clip(args.audio, limit_seconds=120)
+    except ValueError as error:
+        parser.exit(1, f"Speech evaluation failed. {error}\n")
     results: list[VadEvaluationResult] = []
     first_segments: list[SpeechSegment] = []
     for name, samples in build_evaluation_cases(speech):

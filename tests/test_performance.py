@@ -60,6 +60,36 @@ def test_capture_metrics_use_interval_cpu_and_keep_peaks_after_samples_expire(mo
     assert metrics.samples[-1].ram_bytes is None
 
 
+def test_capture_metrics_separate_phase_time_save_time_and_chat_updates() -> None:
+    now = [1.0]
+    metrics = CaptureMetrics(clock=lambda: now[0])
+    metrics.set_phase("preparing")
+    now[0] = 3.0
+    metrics.set_phase("listening")
+    now[0] = 6.0
+    metrics.register_caption(20, 4.0, whisper_started_at=5.0, save_seconds=0.25)
+    now[0] = 7.0
+    metrics.mark_chat_update(20, translated=False)
+    metrics.set_phase("paused")
+    now[0] = 8.0
+    metrics.mark_chat_update(20, translated=True)
+    metrics.mark_chat_update(20, translated=True)
+    metrics.mark_chat_update(99, translated=True)
+    now[0] = 10.0
+    metrics.set_phase("draining")
+    now[0] = 12.0
+    metrics.set_phase(None)
+    metrics.record(PerformanceReport(11, 40, None, None, None), None, None, (None, None))
+    assert metrics.summary.phase_seconds == {"preparing": 2.0, "listening": 4.0, "paused": 3.0, "draining": 2.0}
+    assert metrics.summary.timings == {
+        "before_whisper": {"samples": 1, "median_seconds": 1.0, "p95_seconds": 1.0},
+        "original_save": {"samples": 1, "median_seconds": 0.25, "p95_seconds": 0.25},
+        "speech_to_chat": {"samples": 1, "median_seconds": 3.0, "p95_seconds": 3.0},
+        "save_to_chat": {"samples": 1, "median_seconds": 1.0, "p95_seconds": 1.0},
+        "chat_to_translation": {"samples": 1, "median_seconds": 1.0, "p95_seconds": 1.0},
+    }
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows process counters")
 def test_windows_snapshot_reads_process_memory() -> None:
     snapshot = take_process_snapshot()

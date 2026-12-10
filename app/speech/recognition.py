@@ -27,9 +27,12 @@ CATCH_UP_AFTER_SECONDS = 60.0
 MAX_DEFERRED_SECONDS = 120
 MAX_DEFERRED_BYTES = 8 * 1024 * 1024
 MAX_DEFERRED_SEGMENTS = 32
+DEFAULT_WHISPER_THREADS = 4
+WHISPER_THREAD_OPTIONS = (1, 2, DEFAULT_WHISPER_THREADS)
 LANGUAGE_LOCK_CHUNKS = 5
 LANGUAGE_RECHECK_CHUNKS = 5
 LANGUAGE_RETRY_FAILURES = 3
+LIVE_PRIORITY_WAITING_CHUNKS = 4
 LANGUAGE_LOCK_MIN_PROBABILITY = 0.90
 WEAK_TRANSCRIPTION_LOG_PROB = -1.0
 
@@ -174,6 +177,8 @@ class RecognitionResult:
     unadmitted: bool = False
     chunk_count: int = 1
     completed_at: str | None = None
+    speech_ended_monotonic: float | None = None
+    started_monotonic: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,9 +192,14 @@ class RecognitionStats:
     deferred_segments: int = 0
     deferred_audio_seconds: float = 0.0
     deferred_ranges: tuple[tuple[float, float], ...] = ()
+    oldest_waiting_seconds: float = 0.0
+    model_load_seconds: float | None = None
+    overload_skips: int = 0
+    cancelled_segments: int = 0
+    engine_errors: int = 0
 
 
-def create_faster_whisper_model(cpu_threads: int = 4) -> WhisperLikeModel:
+def create_faster_whisper_model(cpu_threads: int = DEFAULT_WHISPER_THREADS) -> WhisperLikeModel:
     """Load the multilingual small model strictly from the project folder."""
     if not (MODEL_DIRECTORY / "model.bin").is_file():
         raise RecognitionError(
@@ -230,11 +240,12 @@ class RecognitionWorker:
         self._failure_callback = failure_callback or (
             lambda failure: warning_callback(failure.description)
         )
-        self._model_factory = model_factory or create_faster_whisper_model
+        self._model_factory = model_factory
+        self._cpu_threads = DEFAULT_WHISPER_THREADS
         self._language = language
         self._max_queued_segments = max_queued_segments
         self._live_jobs: deque[RecognitionJob] = deque()
-        self._deferred_jobs: deque[SpeechSegment] = deque()
+        self._deferred_jobs: deque[RecognitionJob] = deque()
         self._deferred_samples = 0
         self._deferred_bytes = 0
         self._prefer_latest = False
@@ -248,7 +259,10 @@ class RecognitionWorker:
         self._pending_results: dict[int, RecognitionResult | None] = {}
         self._last_rejected_range: int | None = None
         self._completed_segments = 0
-        self._failed_segments = 0
+        self._overload_skips = 0
+        self._cancelled_segments = 0
+        self._engine_errors = 0
+        self._model_load_seconds: float | None = None
         self._processing_seconds = 0.0
         self._active_started_at: float | None = None
         self._model_error: str | None = None
@@ -259,21 +273,35 @@ class RecognitionWorker:
         thread = self._thread
         return thread is not None and thread.is_alive()
 
+    def set_cpu_threads(self, count: int) -> None:
+        if count not in WHISPER_THREAD_OPTIONS:
+            raise ValueError(f"Whisper CPU threads must be one of {WHISPER_THREAD_OPTIONS}.")
+        if self.is_running:
+            raise RecognitionError("Whisper CPU threads can only change between recordings.")
+        self._cpu_threads = count
+
     @property
     def is_ready(self) -> bool:
         return self._model_ready.is_set()
 
     @property
+    def live_backlogged(self) -> bool:
+        with self._condition:
+            return len(self._live_jobs) >= LIVE_PRIORITY_WAITING_CHUNKS
+
+    @property
     def stats(self) -> RecognitionStats:
         with self._condition:
             active_started_at = self._active_started_at
+            now = monotonic()
+            oldest = min((jobs[0].audio_ended_at for jobs in (self._live_jobs, self._deferred_jobs) if jobs), default=now)
             return RecognitionStats(
                 queued_segments=len(self._live_jobs) + len(self._deferred_jobs),
                 deferred_segments=len(self._deferred_jobs),
                 deferred_audio_seconds=self._deferred_samples / VAD_SAMPLE_RATE,
                 deferred_ranges=tuple(
-                    (segment.start_sample / VAD_SAMPLE_RATE, segment.end_sample / VAD_SAMPLE_RATE)
-                    for segment in self._deferred_jobs
+                    (job.segment.start_sample / VAD_SAMPLE_RATE, job.segment.end_sample / VAD_SAMPLE_RATE)
+                    for job in self._deferred_jobs
                 ),
                 active_segments=int(active_started_at is not None),
                 active_elapsed_seconds=(
@@ -282,8 +310,13 @@ class RecognitionWorker:
                     else 0.0
                 ),
                 completed_segments=self._completed_segments,
-                failed_segments=self._failed_segments,
+                failed_segments=self._overload_skips + self._cancelled_segments + self._engine_errors,
                 processing_seconds=self._processing_seconds,
+                oldest_waiting_seconds=max(0.0, now - oldest),
+                model_load_seconds=self._model_load_seconds,
+                overload_skips=self._overload_skips,
+                cancelled_segments=self._cancelled_segments,
+                engine_errors=self._engine_errors,
             )
 
     def start(self) -> None:
@@ -293,6 +326,7 @@ class RecognitionWorker:
         with self._condition:
             self._stopping = False
             self._model_error = None
+            self._model_load_seconds = None
             self._cancel_requested = False
         thread = Thread(
             target=self._run,
@@ -321,12 +355,14 @@ class RecognitionWorker:
                     self._condition.notify_all()
                     return True
 
-            self._failed_segments += 1
             if cancelled:
+                self._cancelled_segments += 1
                 result = self._cancelled_result(segment)
             elif model_error is not None:
+                self._engine_errors += 1
                 result = self._unavailable_result(segment, model_error)
             else:
+                self._overload_skips += 1
                 result = self._overload_result(segment)
             new_range = self._record_rejection(sequence, replace(result, unadmitted=True))
         self._deliver_ready_results()
@@ -353,12 +389,12 @@ class RecognitionWorker:
             and samples <= MAX_DEFERRED_SECONDS * VAD_SAMPLE_RATE
             and bytes_used <= MAX_DEFERRED_BYTES
         ):
-            self._deferred_jobs.append(segment)
+            self._deferred_jobs.append(job)
             self._deferred_samples = samples
             self._deferred_bytes = bytes_used
             self._pending_results[job.sequence] = None
         else:
-            self._failed_segments += 1
+            self._overload_skips += 1
             self._record_rejection(job.sequence, self._overload_result(segment))
 
     def _next_job(self) -> tuple[int, SpeechSegment, bool] | None:
@@ -373,7 +409,7 @@ class RecognitionWorker:
                 self._prefer_latest = False
                 return job.sequence, job.segment, False
             if self._deferred_jobs:
-                segment = self._deferred_jobs.popleft()
+                segment = self._deferred_jobs.popleft().segment
                 self._deferred_samples -= segment.samples.size
                 self._deferred_bytes -= segment.samples.nbytes
                 sequence = self._next_sequence
@@ -438,6 +474,7 @@ class RecognitionWorker:
         with self._condition:
             self._cancel_requested = True
             cancelled = self._finish_waiting(self._cancelled_result)
+            self._cancelled_segments += cancelled
         self._deliver_ready_results()
         return cancelled
 
@@ -447,11 +484,10 @@ class RecognitionWorker:
             job = self._live_jobs.popleft()
             self._pending_results[job.sequence] = outcome(job.segment)
         while self._deferred_jobs:
-            self._pending_results[self._next_sequence] = outcome(self._deferred_jobs.popleft())
+            self._pending_results[self._next_sequence] = outcome(self._deferred_jobs.popleft().segment)
             self._next_sequence += 1
         self._deferred_samples = self._deferred_bytes = 0
         self._prefer_latest = False
-        self._failed_segments += count
         return count
 
     @staticmethod
@@ -465,12 +501,19 @@ class RecognitionWorker:
         )
 
     def _run(self) -> None:
+        load_started = perf_counter()
         try:
-            model = self._model_factory()
+            if self._model_factory is None:
+                logger.info("Starting Whisper with %d CPU thread(s)", self._cpu_threads)
+                model = create_faster_whisper_model(self._cpu_threads)
+            else:
+                model = self._model_factory()
         except Exception as error:
             with self._condition:
                 self._model_error = "The local speech-recognition model could not load."
-                self._finish_waiting(lambda segment: self._unavailable_result(segment, self._model_error))
+                self._engine_errors += self._finish_waiting(
+                    lambda segment: self._unavailable_result(segment, self._model_error)
+                )
             notify_worker(
                 self._failure_callback,
                 WorkerFailure(
@@ -481,6 +524,8 @@ class RecognitionWorker:
             self._deliver_ready_results()
             return
 
+        with self._condition:
+            self._model_load_seconds = perf_counter() - load_started
         self._model_ready.set()
         automatic = _AutomaticLanguage() if self._language is None else None
         previous_sequence: int | None = None
@@ -491,6 +536,7 @@ class RecognitionWorker:
             sequence, segment, deferred = job
 
             started = perf_counter()
+            started_monotonic = monotonic()
             with self._condition:
                 self._active_started_at = started
             try:
@@ -518,13 +564,14 @@ class RecognitionWorker:
                         datetime.now(timezone.utc).isoformat(timespec="microseconds")
                         if transcription.text else None
                     ),
+                    started_monotonic=started_monotonic,
                 )
             finally:
                 with self._condition:
                     self._active_started_at = None
             with self._condition:
                 self._completed_segments += int(error is None)
-                self._failed_segments += int(error is not None)
+                self._engine_errors += int(error is not None)
                 self._processing_seconds += processing_seconds
                 self._pending_results[sequence] = result
             self._deliver_ready_results()

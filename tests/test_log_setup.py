@@ -66,3 +66,25 @@ assert not faulthandler.is_enabled()
     )
     assert result.returncode == 0, result.stderr
     assert "<string>" in (tmp_path / "application.log").read_text(encoding="utf-8")
+
+
+def test_logging_falls_back_to_one_console_handler_when_file_is_unavailable(tmp_path) -> None:
+    blocker = tmp_path / "not_a_directory"
+    blocker.write_text("block", encoding="utf-8")
+    script = """
+import logging
+from pathlib import Path
+import sys
+from app.core import log_setup
+log_setup.LOG_FILE = Path(sys.argv[1]) / 'application.log'
+log_setup.configure_logging()
+log_setup.configure_logging()
+logging.getLogger('fallback-test').info('console still works')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(blocker)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Application log could not be opened") == 1
+    assert result.stderr.count("[MainThread] console still works") == 1

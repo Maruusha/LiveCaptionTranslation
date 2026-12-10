@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import wave
 
 import numpy as np
-import soxr
 
 from app.core.performance import (
     build_performance_report,
     format_mebibytes,
     take_process_snapshot,
 )
+from app.diagnostics.audio_input import read_clip
 from app.speakers.diarization import SPEAKER_SAMPLE_RATE, SpeakerDiarizer
 
 
@@ -28,20 +27,7 @@ DEFAULT_SAMPLE = (
 
 
 def read_wave(path: Path) -> tuple[np.ndarray, int]:
-    with wave.open(str(path), "rb") as source:
-        channels = source.getnchannels()
-        sample_width = source.getsampwidth()
-        sample_rate = source.getframerate()
-        frames = source.readframes(source.getnframes())
-    if sample_width != 2:
-        raise ValueError("The evaluation WAV must contain 16-bit PCM audio.")
-    samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32_768.0
-    if channels > 1:
-        samples = samples.reshape(-1, channels).mean(axis=1)
-    if sample_rate != SPEAKER_SAMPLE_RATE:
-        samples = soxr.resample(samples, sample_rate, SPEAKER_SAMPLE_RATE)
-        sample_rate = SPEAKER_SAMPLE_RATE
-    return np.ascontiguousarray(samples, dtype=np.float32), sample_rate
+    return read_clip(path, limit_seconds=30 * 60), SPEAKER_SAMPLE_RATE
 
 
 def main() -> int:
@@ -52,7 +38,10 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=2)
     arguments = parser.parse_args()
 
-    samples, sample_rate = read_wave(arguments.audio)
+    try:
+        samples, sample_rate = read_wave(arguments.audio)
+    except ValueError as error:
+        parser.exit(1, f"Speaker evaluation failed. {error}\n")
     if sample_rate != SPEAKER_SAMPLE_RATE:
         raise RuntimeError(f"Expected {SPEAKER_SAMPLE_RATE} Hz audio.")
     start = take_process_snapshot()

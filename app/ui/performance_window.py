@@ -129,7 +129,12 @@ class PerformanceWindow(QWidget):
         minutes, seconds = divmod(remainder, 60)
         capture_drop = summary.capture_audio_dropped_seconds
         processed_drop = summary.processed_audio_dropped_seconds
-        return "\n".join((
+        translation_failures = summary.translations_failed - (summary.translations_cancelled or 0)
+        translation_outcome = (
+            f"{translation_failures} failed, {summary.translations_cancelled} cancelled"
+            if summary.translations_cancelled is not None else f"{translation_failures} failed or skipped"
+        )
+        lines = [
             f"Elapsed {hours:02d}:{minutes:02d}:{seconds:02d}  ·  "
             f"Average app CPU {summary.average_app_cpu_percent:.1f}%  ·  "
             f"Peak sampled RAM {format_mebibytes(summary.peak_sampled_ram_bytes)}",
@@ -137,13 +142,51 @@ class PerformanceWindow(QWidget):
             f"{summary.peak_translations_waiting} translations",
             f"Captions: {summary.captions_completed} completed, {summary.captions_failed_or_skipped} failed or skipped, "
             f"{summary.older_captions_waiting} older chunks waiting",
-            f"Translations: {summary.translations_completed} completed, {summary.translations_failed} failed, "
+            f"Translations: {summary.translations_completed} completed, {translation_outcome}, "
             f"{summary.translations_unsupported} unsupported, {summary.translations_deferred} deferred",
             f"Model processing time: Whisper {summary.recognition_seconds:.2f} s, "
             f"translation {summary.translation_seconds:.2f} s",
             "Dropped audio: capture " + (f"{capture_drop:.3f} s" if capture_drop is not None else "unavailable")
             + ", audio processing " + (f"{processed_drop:.3f} s" if processed_drop is not None else "unavailable"),
-        ))
+        ]
+        if summary.phase_seconds:
+            phase_names = {
+                "preparing": "Preparing", "listening": "Listening", "paused": "Paused", "draining": "Finishing",
+            }
+            lines.append("Session time · " + "  |  ".join(
+                f"{label} {summary.phase_seconds[name]:.1f} s"
+                for name, label in phase_names.items() if name in summary.phase_seconds
+            ))
+        timing_names = {
+            "speech_to_chat": "Speech end to chat update",
+            "chat_to_translation": "Original to translation update",
+            "before_whisper": "Speech end to Whisper start · VAD and queue",
+            "original_save": "Save and reload original",
+            "save_to_chat": "Saved original to chat update",
+        }
+        for name, label in timing_names.items():
+            if timing := summary.timings.get(name):
+                lines.append(
+                    f"{label} · median {timing['median_seconds']:.2f} s  |  "
+                    f"p95 {timing['p95_seconds']:.2f} s  |  {timing['samples']} samples"
+                )
+        if summary.recognition_model_load_seconds is not None:
+            lines.append(f"Whisper load {summary.recognition_model_load_seconds:.2f} s")
+        if summary.oldest_waiting_peak_seconds is not None:
+            lines.append(f"Peak sampled age of waiting audio {summary.oldest_waiting_peak_seconds:.2f} s")
+        if summary.recognition_overload_skips is not None:
+            lines.append(
+                f"Caption outcomes · {summary.recognition_overload_skips} overload skips  |  "
+                f"{summary.recognition_cancelled} cancelled  |  {summary.recognition_engine_errors} engine errors"
+            )
+        if summary.speaker_work_shed or summary.translation_work_deferred:
+            lines.append(
+                f"Caption priority · {summary.speaker_work_shed or 0} speaker checks skipped  |  "
+                f"{summary.translation_work_deferred or 0} translations saved for later"
+            )
+        if summary.unknown_speakers is not None:
+            lines.append(f"Unknown speaker results {summary.unknown_speakers}")
+        return "\n".join(lines)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         super().closeEvent(event)

@@ -3,17 +3,19 @@
 from contextlib import closing
 from datetime import datetime, timezone
 from queue import Queue
+from types import SimpleNamespace
 
 import pytest
 
 from app.audio.devices import AudioDevice
-from app.audio.pipeline import OriginalCaption
+from app.audio.pipeline import CaptionSpeakerUpdate, OriginalCaption
 from app.core.session import (
     MAX_PENDING_HISTORY_WRITES, ActiveCapture, CaptionAdded, CaptionTranslated, SessionService,
 )
 from app.core.state import RuntimeState
 from app.history.database import HistoryDatabase
 from app.speech.recognition import RecognitionResult
+from app.speakers.identification import SpeakerIdentification
 from app.speech.vad import AudioGap
 from app.translation.translator import TranslationResult
 
@@ -136,3 +138,123 @@ def test_read_only_history_retries_a_bounded_set_in_the_original_session():
         assert service.pending_history_counts() == (0, 1)
         assert len(history.get_messages(session_id)) == MAX_PENDING_HISTORY_WRITES
         assert history.get_messages(next_session) == []
+
+
+def test_worker_callbacks_stay_with_their_capture_when_chunk_keys_repeat() -> None:
+    class CaptureMonitor:
+        def __init__(self):
+            self.pipeline = SimpleNamespace(
+                fatal_failure=None, has_running_workers=False, capture_wall_time=lambda: None,
+            )
+            self.is_running = False
+
+        def start(self, **kwargs):
+            self.is_running = True
+
+        def enable_audio(self):
+            pass
+
+        def is_active(self):
+            return self.is_running
+
+        def pause(self):
+            self.is_running = False
+
+        def stop(self):
+            self.is_running = False
+
+    def caption(text, start=0, end=16_000):
+        return RecognitionResult(start, end, text, "en", 0.99, 0.3, live_chunk_key=f"{start}:{end}")
+
+    device = AudioDevice(1, "Test mic", "Test API", 1, 16_000)
+    preparations = Queue()
+    with closing(HistoryDatabase(":memory:")) as history:
+        service = SessionService(history, lambda *_: None, preparations.put, lambda *_: None, lambda: None)
+        old = CaptureMonitor()
+        service.start(ActiveCapture(device, old), "en")
+        service.finish_preparation(preparations.get(timeout=3))
+        old_session = service.history_session_id
+        old_caption = caption("Old caption")
+        old.pipeline.original_caption_callback(OriginalCaption(old_caption, None))
+        service.request_stop()
+        service.stop_operation.thread.join(timeout=3)
+        service.poll_stop()
+
+        current = CaptureMonitor()
+        service.start(ActiveCapture(device, current), "en")
+        service.finish_preparation(preparations.get(timeout=3))
+        current_session = service.history_session_id
+        current_caption = caption("Current caption")
+        current.pipeline.original_caption_callback(OriginalCaption(current_caption, None))
+
+        old.pipeline.original_caption_callback(OriginalCaption(caption("Stale original", 16_000, 32_000), None))
+        old.pipeline.caption_callback(TranslationResult(old_caption, "Stale translation", "fr", 0.1))
+        old.pipeline.caption_speaker_callback(CaptionSpeakerUpdate(
+            "0:16000", SpeakerIdentification(0, 16_000, "Stale speaker", None, None, 1.0, None),
+        ))
+        old.pipeline.audio_gap_callback(AudioGap(16_000, 32_000, None))
+
+        [message] = history.get_messages(current_session)
+        assert message.original_text == "Current caption"
+        assert message.translated_text is None and message.speaker_label == "Microphone"
+        assert len(history.get_messages(old_session)) == 1
+        assert all(event.event_type != "audio_gap" for event in history.get_events(current_session))
+
+        service.toggle_pause()
+        service.stop_operation.thread.join(timeout=3)
+        service.poll_stop()
+        current.pipeline.caption_callback(TranslationResult(current_caption, "Traduction actuelle", "fr", 0.1))
+        assert history.get_messages(current_session)[0].translated_text == "Traduction actuelle"
+        service.request_stop()
+        service.stop_operation.thread.join(timeout=3)
+        service.poll_stop()
+
+
+def test_history_retry_saves_independent_captions_and_keeps_failed_dependencies() -> None:
+    def original(text):
+        return RecognitionResult(0, 16_000, text, "en", 0.99, 0.3, live_chunk_key="0:16000")
+
+    finished = Queue()
+    with closing(HistoryDatabase(":memory:")) as history:
+        service = SessionService(history, lambda *_: None, lambda *_: None, lambda *_: None, lambda: None)
+        first, second = (
+            history.create_session(title=title, audio_source="microphone", language_mode="en",
+                                   preferred_source_language="en", target_language="fr")
+            for title in ("First", "Second")
+        )
+        history._connection.execute("""
+            CREATE TRIGGER reject_caption BEFORE INSERT ON messages
+            WHEN NEW.original_text = 'Bad caption'
+            BEGIN SELECT RAISE(ABORT, 'record constraint'); END
+        """)
+        service.history_session_id = first
+        bad = original("Bad caption")
+        service.queue_caption(OriginalCaption(bad, None))
+        service.queue_caption(TranslationResult(bad, "Première traduction", "fr", 0.1))
+        history._connection.execute("PRAGMA query_only = ON")
+        service.history_session_id = second
+        good = original("Good caption")
+        service.queue_caption(OriginalCaption(good, None))
+        service.queue_caption(TranslationResult(good, "Seconde traduction", "fr", 0.1))
+
+        def retry(expected):
+            assert service.start_history_retry(finished.put)
+            assert finished.get(timeout=3) == expected
+            service.finish_history_retry()
+
+        retry(0)
+        assert service.pending_history_counts() == (4, 0)
+        history._connection.execute("PRAGMA query_only = OFF")
+        retry(2)
+        assert service.pending_history_counts() == (2, 0)
+        assert history.get_messages(first) == []
+        [good_message] = history.get_messages(second)
+        assert good_message.translated_text == "Seconde traduction"
+        retry(0)
+        assert [message.id for message in history.get_messages(second)] == [good_message.id]
+
+        history._connection.execute("DROP TRIGGER reject_caption")
+        retry(2)
+        assert service.pending_history_counts() == (0, 0)
+        [recovered] = history.get_messages(first)
+        assert recovered.translated_text == "Première traduction"

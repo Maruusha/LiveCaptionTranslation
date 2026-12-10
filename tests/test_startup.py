@@ -557,6 +557,8 @@ def test_microphone_controls_start_update_and_stop() -> None:
                 language="fr",
                 language_probability=0.99,
                 processing_seconds=0.4,
+                speech_ended_monotonic=monotonic() - 0.8,
+                started_monotonic=monotonic() - 0.5,
             ),
             translated_text="Hello world",
             target_language="en",
@@ -586,7 +588,10 @@ def test_microphone_controls_start_update_and_stop() -> None:
     assert window.speech_sensitivity_slider.isEnabled()
     assert window._session.history_session_id is None
     assert window._history.list_sessions()[0].status == "completed"
-    assert window._history.get_session_performance(window._history.list_sessions()[0].id) is not None
+    performance = window._history.get_session_performance(window._history.list_sessions()[0].id)
+    assert performance.timings["speech_to_chat"]["samples"] == 1
+    assert performance.timings["chat_to_translation"]["median_seconds"] == 0
+    assert {"preparing", "listening", "draining"} <= performance.phase_seconds.keys()
     assert "Duration: 01:05" in window.performance_summary.text()
     assert "Average CPU: 2.5%" in window.performance_summary.text()
     assert "Memory: 104.0 MiB" in window.performance_summary.text()
@@ -701,6 +706,22 @@ def test_saved_computer_audio_starts_ready_even_without_a_microphone() -> None:
     window.computer_audio_source_button.click()
     assert window.start_stop_button.isEnabled()
     assert window.statusBar().currentMessage() == "Ready"
+    window.close()
+
+
+@pytest.mark.parametrize("audio_source", ["microphone", "computer_audio"])
+def test_capture_uses_four_whisper_threads_even_with_an_old_low_cpu_setting(audio_source) -> None:
+    create_application(["live-caption-translation-test"])
+    settings = MemorySettings()
+    settings.setValue("ui/audio_source", audio_source)
+    settings.setValue("ui/whisper_threads", 1)
+    window = MainWindow(
+        device_provider=microphone_fixture, output_device_provider=output_fixture,
+        interface_settings=settings,
+    )
+    capture = window._create_selected_capture()
+    assert capture.source == audio_source
+    assert capture.pipeline.recognition_worker._cpu_threads == 4
     window.close()
 
 

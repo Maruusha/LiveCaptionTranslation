@@ -18,7 +18,7 @@ A Windows desktop app for local microphone/computer-audio captions, French ↔ E
 | UI | PySide6 widgets |
 | Microphone / computer output | sounddevice / SoundCard WASAPI loopback |
 | Conversion / speech detection | soxr to mono 16 kHz / package-bundled Silero ONNX VAD |
-| Captions | faster-whisper small, CPU INT8, four CPU threads, one worker |
+| Captions | faster-whisper small, CPU INT8, one worker with four CPU threads |
 | Translation | Marian OPUS-MT FR→EN and EN→FR through CTranslate2 INT8 |
 | Live speaker labels | sherpa-onnx TitaNet embeddings, one CPU thread |
 | Offline speaker diagnostic | sherpa-onnx segmentation + embeddings, two CPU threads |
@@ -99,7 +99,7 @@ Microphone OR selected computer output
 - Simple stats cover wall duration, average process CPU, memory/change/process peak, VAD timing, queues, captions, translations, speakers. CPU above 100% reflects multiple cores; peak memory belongs to the entire process.
 - Computer-audio Start has an intermittent Windows access violation. Capture a native trace if it recurs and check repeated Start and Stop with real audio.
 
-See the [improvement plan](plan-to-improve.md) for engineering priorities and the [metrics sheet](TODO_improvement-metrics.md) for measured baselines.
+See the [improvement plan](plan-to-improve.md) for engineering priorities and the [metrics sheet](Improvement-metrics.md) for measured baselines.
 
 ## Stages and remaining work
 

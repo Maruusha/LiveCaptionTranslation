@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 import logging
 from pathlib import Path
 import sqlite3
@@ -1207,6 +1208,7 @@ class MainWindow(QMainWindow):
             timeline_time=self._history_sort_time(message.capture_started_at or message.created_at),
         )
         if not refresh:
+            self._record_chat_timing(message.id, translated=bool(bubble.translated_text))
             return
         if (
             bubble.translated_text != message.translated_text
@@ -1223,6 +1225,7 @@ class MainWindow(QMainWindow):
             self.caption_chat.update_speaker(
                 message.id, message.speaker_label, message.session_person_id
             )
+        self._record_chat_timing(message.id, translated=bool(bubble.translated_text))
 
     @staticmethod
     def _history_event_label(event: HistoryEvent) -> str:
@@ -1834,12 +1837,13 @@ class MainWindow(QMainWindow):
             if self.speaker_identification_checkbox.isChecked()
             else None
         )
+        generation = object()
         common_arguments = (
             self.microphone_level_received.emit,
             self.microphone_warning_received.emit,
             self.speech_event_received.emit,
             self.speech_segment_received.emit,
-            self._session.queue_caption,
+            partial(self._session.queue_caption, generation=generation),
             self.language_selector.currentData(),
             float(self.speech_chunk_duration_slider.value()),
             self._speech_threshold(),
@@ -1852,23 +1856,20 @@ class MainWindow(QMainWindow):
                 "speaker_match_threshold": self._speaker_match_threshold(),
             }
         if computer_audio:
-            selected_output = self.output_selector.currentData()
-            if not isinstance(selected_output, OutputAudioDevice):
+            device = self.output_selector.currentData()
+            if not isinstance(device, OutputAudioDevice):
                 raise MicrophoneCaptureError(
                     "Select a computer audio device first."
                 )
             monitor = self._loopback_monitor_factory(
-                selected_output, *common_arguments, **speaker_options
+                device, *common_arguments, **speaker_options
             )
-            return ActiveCapture(selected_output, monitor)
-
-        selected_device = self.microphone_selector.currentData()
-        if not isinstance(selected_device, AudioDevice):
-            raise MicrophoneCaptureError("Select a microphone first.")
-        monitor = self._monitor_factory(
-            selected_device.input_indices, *common_arguments, **speaker_options
-        )
-        return ActiveCapture(selected_device, monitor)
+        else:
+            device = self.microphone_selector.currentData()
+            if not isinstance(device, AudioDevice):
+                raise MicrophoneCaptureError("Select a microphone first.")
+            monitor = self._monitor_factory(device.input_indices, *common_arguments, **speaker_options)
+        return ActiveCapture(device, monitor, generation=generation)
 
     def toggle_microphone(self) -> None:
         """Start a new caption session for the selected audio source."""
@@ -2438,10 +2439,12 @@ class MainWindow(QMainWindow):
         )
         loaded = self._timeline_contains((event.capture_started_at or event.created_at, 1, event.message_id or 0))
         if (self._showing_live_conversation and loaded) or history_reload:
-            self.caption_chat.add_message(
+            bubble = self.caption_chat.add_message(
                 **message, session_person_id=event.session_person_id, save_key=event.save_key,
                 timeline_time=caption_time,
             )
+            if event.message_id is not None:
+                self._record_chat_timing(event.message_id, translated=bool(bubble.translated_text))
         if history_reload:
             return
         current_overlay_id = self.caption_overlay.message_id
@@ -2462,6 +2465,16 @@ class MainWindow(QMainWindow):
         self._invalidate_history_pages(session_id)
         if self._viewing_history_session_id == session_id:
             self.caption_chat.update_translation(message_id, text, state, warning)
+            if text and self.caption_chat.has_message(message_id):
+                self._record_chat_timing(message_id, translated=True)
+
+    def _record_chat_timing(self, message_id: int, *, translated: bool) -> None:
+        capture = self._session.capture
+        if (
+            capture is not None and self._showing_live_conversation
+            and self._viewing_history_session_id == self._session.history_session_id
+        ):
+            capture.performance.mark_chat_update(message_id, translated=translated)
 
     def _remember_speaker(self, session_person_id: int) -> None:
         session_person = self._history.get_session_person(session_person_id)
