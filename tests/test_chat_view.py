@@ -16,12 +16,12 @@ def test_chat_view_adds_timestamped_bilingual_bubble() -> None:
         source_language="fr",
         translated_text="Hello world",
         target_language="en",
-        timestamp="14:32",
+        timestamp="14:32:07",
     )
 
     assert len(chat.messages) == 1
     assert bubble.speaker_label.text() == "Computer audio"
-    assert bubble.time_label.text() == "14:32"
+    assert bubble.time_label.text() == "14:32:07"
     assert bubble.message_label.text() == "FR: Bonjour le monde\nEN: Hello world"
     assert chat._placeholder.isHidden()
 
@@ -108,6 +108,33 @@ def test_scroll_to_bottom_moves_to_newest_message() -> None:
     chat.scroll_to_bottom()
 
     assert scrollbar.value() == scrollbar.maximum()
+    chat.close()
+
+
+def test_long_conversation_scroll_ends_at_last_wrapped_bubble() -> None:
+    application = create_application(["live-caption-translation-test"])
+    chat = CaptionChatView()
+    chat.resize(715, 240)
+    chat.show()
+    chat.begin_reload()
+    for index in range(203):
+        last_bubble = chat.add_message(
+            original_text="Un message de test qui contient assez de texte pour occuper plusieurs lignes. " * 3,
+            source_language="fr",
+            translated_text="An example caption with a few lines of text to reproduce wrapped conversation bubbles. " * 3,
+            target_language="en",
+            message_id=index + 1,
+        )
+    chat.finish_reload()
+    application.processEvents()
+    application.processEvents()
+
+    last_row = last_bubble.parentWidget()
+    bottom_margin = chat.widget().layout().contentsMargins().bottom()
+    assert chat.widget().height() - (last_row.geometry().bottom() + 1) == bottom_margin
+    assert last_bubble.height() >= last_bubble.heightForWidth(last_bubble.width())
+    chat.scroll_to_bottom()
+    assert chat.viewport().rect().contains(last_bubble.mapTo(chat.viewport(), last_bubble.rect().bottomLeft()))
     chat.close()
 
 

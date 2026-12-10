@@ -5,19 +5,21 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Protocol
 
-from app.core.state import WorkerFailure, WorkerStage
+from app.core.state import WorkerFailure, WorkerStage, deliver_worker_result, notify_worker
 from app.speech.recognition import RecognitionResult
 from app.speakers.identification import SpeakerIdentification
 
 
 MODEL_ROOT = Path(__file__).resolve().parents[2] / "models" / "translation"
 SUPPORTED_LANGUAGES = {"en", "fr"}
+MAX_COMBINED_RESULT_WAITING = 32
 logger = logging.getLogger(__name__)
 
 
@@ -40,6 +42,8 @@ class TranslationResult:
     error: str | None = None
     skipped: bool = False
     speaker: SpeakerIdentification | None = None
+    deferred: bool = False
+    completed_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +55,7 @@ class TranslationStats:
     unsupported_captions: int
     failed_captions: int
     processing_seconds: float
+    deferred_captions: int = 0
 
 
 class CTranslate2TranslationModel:
@@ -121,6 +126,37 @@ def create_translation_model(
     return CTranslate2TranslationModel(model_directory)
 
 
+def normalized_language(language: str | None) -> str:
+    return (language or "").casefold().split("-", 1)[0]
+
+
+def translation_target(language: str | None) -> str | None:
+    return {"en": "fr", "fr": "en"}.get(normalized_language(language))
+
+
+class LocalTranslator:
+    """Keep local models warm for one live worker or one saved conversation run."""
+
+    def __init__(
+        self,
+        model_factory: Callable[[str, str], TextTranslationModel] = create_translation_model,
+    ) -> None:
+        self._model_factory = model_factory
+        self._models: dict[tuple[str, str], TextTranslationModel] = {}
+
+    def translate(self, text: str, source: str | None, target: str) -> str:
+        direction = (normalized_language(source), target)
+        if set(direction) != SUPPORTED_LANGUAGES:
+            raise TranslationError("Unsupported translation direction.")
+        model = self._models.get(direction)
+        if model is None:
+            model = self._models[direction] = self._model_factory(*direction)
+        translated = model.translate(text).strip()
+        if not translated:
+            raise TranslationError("The translation model returned empty text.")
+        return translated
+
+
 class TranslationWorker:
     """Translate final captions without blocking recognition or the interface."""
 
@@ -144,20 +180,23 @@ class TranslationWorker:
         )
         self._model_factory = model_factory
         self._queue: Queue[
-            tuple[int, RecognitionResult, SpeakerIdentification | None]
+            tuple[int | None, RecognitionResult, SpeakerIdentification | None]
         ] = Queue(maxsize=max_queued_captions)
         self._stop_event = Event()
         self._thread: Thread | None = None
         self._stats_lock = Lock()
         self._result_lock = Lock()
+        self._delivering = False
         self._next_sequence = 0
         self._next_result_sequence = 0
         self._pending_results: dict[int, TranslationResult] = {}
         self._completed_captions = 0
         self._unsupported_captions = 0
         self._failed_captions = 0
+        self._deferred_captions = 0
         self._processing_seconds = 0.0
         self._active_started_at: float | None = None
+        self._cancel_as_deferred: bool | None = None
 
     @property
     def is_running(self) -> bool:
@@ -179,12 +218,15 @@ class TranslationWorker:
                 unsupported_captions=self._unsupported_captions,
                 failed_captions=self._failed_captions,
                 processing_seconds=self._processing_seconds,
+                deferred_captions=self._deferred_captions,
             )
 
     def start(self) -> None:
         if self.is_running:
             return
         self._stop_event.clear()
+        with self._stats_lock:
+            self._cancel_as_deferred = None
         thread = Thread(
             target=self._run,
             name="caption-translation-worker",
@@ -199,9 +241,14 @@ class TranslationWorker:
         speaker: SpeakerIdentification | None = None,
     ) -> bool:
         """Queue a final caption, preserving captions that cannot be translated."""
-        with self._result_lock:
-            sequence = self._next_sequence
-            self._next_sequence += 1
+        sequence = None
+        if recognition.live_chunk_key is None:
+            with self._result_lock:
+                if self._next_sequence - self._next_result_sequence < MAX_COMBINED_RESULT_WAITING:
+                    sequence = self._next_sequence
+                    self._next_sequence += 1
+                # When the ordered slots are full, deliver the original with its
+                # outcome as soon as possible. Keyed live updates always do this.
         if recognition.skipped or recognition.error or not recognition.text.strip():
             self._complete_result(
                 sequence,
@@ -209,7 +256,7 @@ class TranslationWorker:
             )
             return False
 
-        source_language = self._normalize_language(recognition.language)
+        source_language = normalized_language(recognition.language)
         if source_language not in SUPPORTED_LANGUAGES:
             with self._stats_lock:
                 self._unsupported_captions += 1
@@ -230,27 +277,21 @@ class TranslationWorker:
             )
             return False
 
-        try:
-            self._queue.put_nowait((sequence, recognition, speaker))
-            return True
-        except Full:
-            message = "Translation is behind; one caption was not translated."
-            self._warning_callback(message)
-            with self._stats_lock:
-                self._failed_captions += 1
-            self._complete_result(
-                sequence,
-                TranslationResult(
-                    recognition,
-                    None,
-                    None,
-                    0.0,
-                    error=message,
-                    skipped=True,
-                    speaker=speaker,
-                )
-            )
-            return False
+        with self._stats_lock:
+            cancelled = self._cancel_as_deferred
+            if cancelled is None:
+                try:
+                    self._queue.put_nowait((sequence, recognition, speaker))
+                    return True
+                except Full:
+                    pass
+        if cancelled is None:
+            message = "Translation is behind. One caption was saved to translate later."
+            notify_worker(self._warning_callback, message)
+            self._finish_untranslated(sequence, recognition, speaker, True, message)
+        else:
+            self._finish_untranslated(sequence, recognition, speaker, cancelled)
+        return False
 
     def stop(self, timeout: float | None = 60.0) -> None:
         """Finish accepted captions before stopping."""
@@ -263,8 +304,12 @@ class TranslationWorker:
             raise TranslationError("Translation did not stop in time.")
         self._thread = None
 
-    def cancel_pending(self) -> int:
-        """Discard translations which have not started while preserving captions."""
+    def cancel_pending(self, *, defer: bool = False) -> int:
+        """Apply one stop choice to queued and later submissions."""
+        with self._stats_lock:
+            if self._cancel_as_deferred is not None:
+                return 0
+            self._cancel_as_deferred = defer
         cancelled = 0
         while True:
             try:
@@ -272,25 +317,40 @@ class TranslationWorker:
             except Empty:
                 break
             cancelled += 1
-            self._complete_result(
-                sequence,
-                TranslationResult(
-                    recognition,
-                    None,
-                    None,
-                    0.0,
-                    error="Queued translation was cancelled by the user.",
-                    skipped=True,
-                    speaker=speaker,
-                )
-            )
-        if cancelled:
-            with self._stats_lock:
-                self._failed_captions += cancelled
+            self._finish_untranslated(sequence, recognition, speaker, defer)
         return cancelled
 
+    def _finish_untranslated(
+        self,
+        sequence: int | None,
+        recognition: RecognitionResult,
+        speaker: SpeakerIdentification | None,
+        deferred: bool,
+        error: str | None = None,
+    ) -> None:
+        with self._stats_lock:
+            if deferred:
+                self._deferred_captions += 1
+            else:
+                self._failed_captions += 1
+        self._complete_result(
+            sequence,
+            TranslationResult(
+                recognition,
+                None,
+                translation_target(recognition.language),
+                0.0,
+                error=error or (
+                    None if deferred else "Queued translation was cancelled by the user."
+                ),
+                skipped=True,
+                speaker=speaker,
+                deferred=deferred,
+            ),
+        )
+
     def _run(self) -> None:
-        models: dict[tuple[str, str], TextTranslationModel] = {}
+        translator = LocalTranslator(self._model_factory)
         while True:
             try:
                 sequence, recognition, speaker = self._queue.get(timeout=0.05)
@@ -299,20 +359,21 @@ class TranslationWorker:
                     break
                 continue
 
-            source_language = self._normalize_language(recognition.language)
-            target_language = "fr" if source_language == "en" else "en"
+            source_language = normalized_language(recognition.language)
+            target_language = translation_target(source_language)
+            assert target_language is not None
             started = perf_counter()
             with self._stats_lock:
-                self._active_started_at = started
+                cancelled = self._cancel_as_deferred
+                if cancelled is None:
+                    self._active_started_at = started
+            if cancelled is not None:
+                self._finish_untranslated(sequence, recognition, speaker, cancelled)
+                continue
             try:
-                direction = (source_language, target_language)
-                model = models.get(direction)
-                if model is None:
-                    model = self._model_factory(*direction)
-                    models[direction] = model
-                translated_text = model.translate(recognition.text)
-                if not translated_text:
-                    raise TranslationError("The translation model returned empty text.")
+                translated_text = translator.translate(
+                    recognition.text, source_language, target_language
+                )
                 processing_seconds = perf_counter() - started
                 result = TranslationResult(
                     recognition,
@@ -320,13 +381,15 @@ class TranslationWorker:
                     target_language,
                     processing_seconds,
                     speaker=speaker,
+                    completed_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
                 )
                 with self._stats_lock:
                     self._completed_captions += 1
                     self._processing_seconds += processing_seconds
             except Exception as error:
                 processing_seconds = perf_counter() - started
-                self._failure_callback(
+                notify_worker(
+                    self._failure_callback,
                     WorkerFailure(
                         WorkerStage.TRANSLATION,
                         f"{source_language.upper()} → {target_language.upper()}. {error}",
@@ -348,15 +411,30 @@ class TranslationWorker:
                     self._active_started_at = None
             self._complete_result(sequence, result)
 
-    def _complete_result(self, sequence: int, result: TranslationResult) -> None:
-        """Keep warnings and unsupported captions behind earlier translations."""
+    def _complete_result(self, sequence: int | None, result: TranslationResult) -> None:
+        """Publish keyed updates directly and preserve order for combined captions."""
+        if sequence is None:
+            self._deliver_result(result)
+            return
         with self._result_lock:
             self._pending_results[sequence] = result
-            while self._next_result_sequence in self._pending_results:
+            if self._delivering:
+                return
+            self._delivering = True
+        while True:
+            with self._result_lock:
+                if self._next_result_sequence not in self._pending_results:
+                    self._delivering = False
+                    return
                 ready = self._pending_results.pop(self._next_result_sequence)
                 self._next_result_sequence += 1
-                self._result_callback(ready)
+            self._deliver_result(ready)
 
-    @staticmethod
-    def _normalize_language(language: str | None) -> str:
-        return (language or "").casefold().split("-", 1)[0]
+    def _deliver_result(self, result: TranslationResult) -> None:
+        deliver_worker_result(
+            self._result_callback, result, self._failure_callback,
+            stage=WorkerStage.TRANSLATION,
+            start_sample=result.recognition.start_sample,
+            end_sample=result.recognition.end_sample,
+        )
+

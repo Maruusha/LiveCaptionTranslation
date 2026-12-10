@@ -30,10 +30,10 @@ def test_overlay_formats_latest_caption_and_display_modes() -> None:
         source_language="fr",
         translated_text="Hello world",
         target_language="en",
-        timestamp="14:32",
+        timestamp="14:32:07",
     )
 
-    assert overlay.header_label.text() == "Computer audio · 14:32"
+    assert overlay.header_label.text() == "Computer audio · 14:32:07"
     assert overlay.caption_label.text() == (
         "FR: Bonjour le monde\nEN: Hello world"
     )

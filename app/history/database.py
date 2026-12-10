@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
@@ -13,13 +15,41 @@ from threading import RLock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "history.sqlite3"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
+
+_SESSION_SUMMARY_SELECT = """
+    SELECT sessions.*,
+           COALESCE((SELECT original_text FROM messages WHERE session_id = sessions.id
+                     ORDER BY id DESC LIMIT 1), 'No captions yet') AS preview,
+           (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) AS message_count
+    FROM sessions
+"""
+
+_MESSAGE_TIME = "COALESCE(capture_started_at, created_at)"
+_EVENT_PRIORITY = "CASE WHEN event_type = 'resume' THEN 0 ELSE 2 END"
+_TIMELINE_EVENTS = "event_type IN ('pause', 'resume', 'audio_gap')"
+_MESSAGE_COMPLETION_TABLE = """
+CREATE TABLE IF NOT EXISTS message_completion_times (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    caption_completed_at TEXT,
+    translation_completed_at TEXT
+)
+"""
+_MESSAGES_WITH_COMPLETION_TIMES = """
+messages LEFT JOIN message_completion_times ON message_completion_times.message_id = messages.id
+"""
+_MESSAGE_SELECT = f"SELECT * FROM {_MESSAGES_WITH_COMPLETION_TIMES}"
+TimelineKey = tuple[str, int, int]
 
 
-def local_timestamp() -> str:
+def local_timestamp(*, timespec: str = "seconds") -> str:
     """Return a portable UTC timestamp; the UI converts it to local time."""
 
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec=timespec)
+
+
+def configured_history_path() -> str:
+    return os.environ.get("LIVE_CAPTION_HISTORY_PATH", str(DEFAULT_DATABASE_PATH))
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +83,12 @@ class HistoryMessage:
     translated_text: str | None
     warning: bool
     error_text: str | None
+    translation_state: str = "none"
+    capture_started_at: str | None = None
+    capture_ended_at: str | None = None
+    live_chunk_key: str | None = None
+    caption_completed_at: str | None = None
+    translation_completed_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +97,29 @@ class HistoryEvent:
     session_id: int
     event_type: str
     occurred_at: str
+    ended_at: str | None = None
+    start_offset_seconds: float | None = None
+    end_offset_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TimelinePage:
+    entries: tuple[tuple[TimelineKey, HistoryMessage | HistoryEvent], ...]
+    older: TimelineKey | None
+    newer: TimelineKey | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MessageMatch:
+    session_id: int
+    title: str
+    message_id: int
+    timestamp: str
+    snippet: str
+
+    @property
+    def key(self) -> TimelineKey:
+        return self.timestamp, 1, self.message_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +129,15 @@ class PersonVoiceSignature:
     model_version: str
     dimensions: int
     quality_score: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionSpeaker:
+    label: str
+    session_label: str
+    person_id: int | None
+    confidence: float | None
+    signature: PersonVoiceSignature | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,45 +190,87 @@ class HistoryDatabase:
     """Small synchronous repository used from the Qt interface thread."""
 
     def __init__(self, path: str | Path | None = None) -> None:
-        configured_path = path or os.environ.get(
-            "LIVE_CAPTION_HISTORY_PATH",
-            str(DEFAULT_DATABASE_PATH),
-        )
+        configured_path = path or configured_history_path()
         self.path = str(configured_path)
-        database_file = None if self.path == ":memory:" else Path(self.path)
-        self._database_preexisted = bool(
-            database_file is not None
-            and database_file.is_file()
-            and database_file.stat().st_size > 0
-        )
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(self.path, check_same_thread=False)
-        self._connection.row_factory = sqlite3.Row
-        self._connection.execute("PRAGMA foreign_keys = ON")
-        if self.path != ":memory:":
-            self._connection.execute("PRAGMA journal_mode = WAL")
-            self._connection.execute("PRAGMA synchronous = NORMAL")
         self._lock = RLock()
-        self._create_schema()
-        self._apply_migrations()
-        self.startup_integrity = self.integrity_check()
+        self._connection = sqlite3.connect(self.path, check_same_thread=False)
+        try:
+            self._connection.row_factory = sqlite3.Row
+            self._connection.execute("PRAGMA foreign_keys = ON")
+            self._initialize_schema()
+            self._connection.executescript(f"""
+                {_MESSAGE_COMPLETION_TABLE};
+                CREATE INDEX IF NOT EXISTS messages_timeline_index
+                ON messages(session_id, {_MESSAGE_TIME}, id);
+                CREATE INDEX IF NOT EXISTS session_events_timeline_index
+                ON session_events(session_id, occurred_at, {_EVENT_PRIORITY}, id)
+                WHERE {_TIMELINE_EVENTS};
+            """)
+            if self.path != ":memory:":
+                self._connection.execute("PRAGMA journal_mode = WAL")
+                self._connection.execute("PRAGMA synchronous = NORMAL")
+            self.startup_integrity = self.integrity_check()
+        except Exception:
+            self._connection.close()
+            raise
 
     def close(self) -> None:
         with self._lock:
             self._connection.close()
 
+    @contextmanager
+    def reader(self) -> Iterator[HistoryDatabase]:
+        """A separate SQLite reader lets on-disk searches overlap live writes."""
+        if self.path in {"", ":memory:"}:
+            yield self
+            return
+        read_only = object.__new__(HistoryDatabase)
+        read_only.path = self.path
+        read_only._lock = RLock()
+        read_only._connection = sqlite3.connect(
+            Path(self.path).resolve().as_uri() + "?mode=ro", uri=True
+        )
+        read_only._connection.row_factory = sqlite3.Row
+        try:
+            yield read_only
+        finally:
+            read_only.close()
+
+    def _initialize_schema(self) -> None:
+        objects = self._connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1"
+        ).fetchone()
+        if objects is None:
+            self._create_schema()
+            return
+
+        metadata = self._connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_meta'"
+        ).fetchone()
+        if metadata is None:
+            raise sqlite3.DatabaseError("This file has no history schema metadata.")
+        row = self._connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        version = row["value"] if row is not None else "unknown"
+        if version != str(SCHEMA_VERSION):
+            raise sqlite3.DatabaseError(
+                f"History schema version {version} is incompatible. "
+                f"This app requires version {SCHEMA_VERSION}."
+            )
+
     def _create_schema(self) -> None:
         with self._lock, self._connection:
             self._connection.executescript(
                 """
+                BEGIN IMMEDIATE;
+
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
-
-                INSERT OR IGNORE INTO schema_meta(key, value)
-                VALUES ('schema_version', '1');
 
                 CREATE TABLE IF NOT EXISTS persons (
                     id INTEGER PRIMARY KEY,
@@ -191,7 +301,10 @@ class HistoryDatabase:
                     session_id INTEGER NOT NULL REFERENCES sessions(id)
                         ON DELETE CASCADE,
                     event_type TEXT NOT NULL,
-                    occurred_at TEXT NOT NULL
+                    occurred_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    start_offset_seconds REAL,
+                    end_offset_seconds REAL
                 );
 
                 CREATE TABLE IF NOT EXISTS session_persons (
@@ -250,7 +363,13 @@ class HistoryDatabase:
                     recognition_confidence REAL,
                     overlap_status TEXT NOT NULL DEFAULT 'none',
                     warning INTEGER NOT NULL DEFAULT 0,
-                    error_text TEXT
+                    error_text TEXT,
+                    live_chunk_key TEXT,
+                    translation_state TEXT NOT NULL DEFAULT 'none' CHECK (
+                        translation_state IN ('none', 'pending', 'complete', 'failed', 'skipped')
+                    ),
+                    capture_started_at TEXT,
+                    capture_ended_at TEXT
                 );
 
                 CREATE INDEX IF NOT EXISTS sessions_started_at_index
@@ -261,42 +380,7 @@ class HistoryDatabase:
                     ON session_events(session_id, id);
                 CREATE INDEX IF NOT EXISTS session_signatures_person_index
                     ON session_voice_signatures(session_person_id, id);
-                """
-            )
 
-    def _apply_migrations(self) -> None:
-        row = self._connection.execute(
-            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-        ).fetchone()
-        current_version = int(row["value"]) if row is not None else 1
-        if current_version > SCHEMA_VERSION:
-            raise sqlite3.DatabaseError(
-                f"History database version {current_version} is newer than "
-                f"supported version {SCHEMA_VERSION}."
-            )
-
-        migrations = {
-            2: self._migrate_to_version_2,
-            3: self._migrate_to_version_3,
-        }
-        while current_version < SCHEMA_VERSION:
-            next_version = current_version + 1
-            if self._database_preexisted:
-                self._create_pre_migration_backup(next_version)
-            migrations[next_version]()
-            with self._connection:
-                self._connection.execute(
-                    "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
-                    (str(next_version),),
-                )
-            current_version = next_version
-
-    def _migrate_to_version_2(self) -> None:
-        """Add indexed text search and relationship indexes."""
-
-        with self._connection:
-            self._connection.executescript(
-                """
                 CREATE INDEX IF NOT EXISTS messages_created_at_index
                     ON messages(created_at);
                 CREATE INDEX IF NOT EXISTS session_persons_session_index
@@ -305,6 +389,13 @@ class HistoryDatabase:
                     ON session_persons(person_id);
                 CREATE INDEX IF NOT EXISTS person_signatures_person_index
                     ON person_voice_signatures(person_id, id);
+
+                CREATE UNIQUE INDEX IF NOT EXISTS session_persons_label_index
+                    ON session_persons(session_id, session_label);
+                CREATE UNIQUE INDEX IF NOT EXISTS messages_live_chunk_index
+                    ON messages(session_id, live_chunk_key) WHERE live_chunk_key IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS messages_pending_translation_index
+                    ON messages(session_id, id) WHERE translation_state IN ('pending', 'failed');
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                     original_text,
@@ -357,31 +448,11 @@ class HistoryDatabase:
                 END;
                 """
             )
+            self._connection.execute(_MESSAGE_COMPLETION_TABLE)
             self._connection.execute(
-                "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')"
+                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
             )
-
-    def _migrate_to_version_3(self) -> None:
-        """Guarantee one row for each temporary label in a session."""
-
-        with self._connection:
-            self._connection.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS session_persons_label_index
-                ON session_persons(session_id, session_label)
-                """
-            )
-
-    def _create_pre_migration_backup(self, target_version: int) -> Path:
-        source = Path(self.path)
-        base = source.with_name(f"{source.name}.pre-v{target_version}.backup")
-        destination = base
-        suffix = 1
-        while destination.exists():
-            destination = base.with_name(f"{base.name}.{suffix}")
-            suffix += 1
-        self.backup_to(destination)
-        return destination
 
     def recover_interrupted_sessions(self) -> int:
         """Mark sessions left live or paused by an earlier exit as incomplete."""
@@ -433,15 +504,20 @@ class HistoryDatabase:
             )
             return session_id
 
-    def finish_session(self, session_id: int, status: str = "completed") -> None:
+    def finish_session(
+        self, session_id: int, status: str = "completed", *, ended_at: str | None = None
+    ) -> None:
         if status not in {"completed", "incomplete"}:
             raise ValueError(f"A finished session cannot have status: {status}")
-        ended_at = local_timestamp()
+        ended_at = ended_at or local_timestamp()
         with self._lock, self._connection:
-            self._connection.execute(
-                "UPDATE sessions SET status = ?, ended_at = ? WHERE id = ?",
+            cursor = self._connection.execute(
+                """UPDATE sessions SET status = ?, ended_at = ?
+                   WHERE id = ? AND status IN ('live', 'paused')""",
                 (status, ended_at, session_id),
             )
+            if not cursor.rowcount:
+                return
             self._connection.execute(
                 """
                 INSERT INTO session_events(session_id, event_type, occurred_at)
@@ -450,7 +526,7 @@ class HistoryDatabase:
                 (session_id, ended_at),
             )
 
-    def pause_session(self, session_id: int) -> None:
+    def pause_session(self, session_id: int, *, occurred_at: str | None = None) -> None:
         """Mark one open session paused and record its pause boundary."""
 
         self._set_open_session_status(
@@ -458,9 +534,10 @@ class HistoryDatabase:
             expected_status="live",
             new_status="paused",
             event_type="pause",
+            occurred_at=occurred_at,
         )
 
-    def resume_session(self, session_id: int) -> None:
+    def resume_session(self, session_id: int, *, occurred_at: str | None = None) -> None:
         """Mark one paused session live and record its resume boundary."""
 
         self._set_open_session_status(
@@ -468,6 +545,7 @@ class HistoryDatabase:
             expected_status="paused",
             new_status="live",
             event_type="resume",
+            occurred_at=occurred_at,
         )
 
     def _set_open_session_status(
@@ -476,8 +554,9 @@ class HistoryDatabase:
         expected_status: str,
         new_status: str,
         event_type: str,
+        occurred_at: str | None,
     ) -> None:
-        occurred_at = local_timestamp()
+        occurred_at = occurred_at or datetime.now(timezone.utc).isoformat(timespec="microseconds")
         with self._lock, self._connection:
             cursor = self._connection.execute(
                 """
@@ -498,6 +577,40 @@ class HistoryDatabase:
                 (session_id, event_type, occurred_at),
             )
 
+    def add_audio_gap(
+        self,
+        session_id: int,
+        start_offset_seconds: float,
+        end_offset_seconds: float,
+        occurred_at: str,
+        ended_at: str | None,
+    ) -> HistoryEvent:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            existing = self._connection.execute(
+                """SELECT id FROM session_events WHERE session_id = ? AND event_type = 'audio_gap'
+                   AND start_offset_seconds = ? AND end_offset_seconds = ?""",
+                (session_id, start_offset_seconds, end_offset_seconds),
+            ).fetchone()
+            if existing is not None:
+                return HistoryEvent(
+                    int(existing["id"]), session_id, "audio_gap", occurred_at, ended_at,
+                    start_offset_seconds, end_offset_seconds,
+                )
+            cursor = self._connection.execute(
+                """
+                INSERT INTO session_events(
+                    session_id, event_type, occurred_at, ended_at,
+                    start_offset_seconds, end_offset_seconds
+                ) VALUES (?, 'audio_gap', ?, ?, ?, ?)
+                """,
+                (session_id, occurred_at, ended_at, start_offset_seconds, end_offset_seconds),
+            )
+            return HistoryEvent(
+                int(cursor.lastrowid), session_id, "audio_gap", occurred_at, ended_at,
+                start_offset_seconds, end_offset_seconds,
+            )
+
     def add_message(
         self,
         *,
@@ -514,16 +627,32 @@ class HistoryDatabase:
         warning: bool = False,
         error_text: str | None = None,
         created_at: str | None = None,
+        live_chunk_key: str | None = None,
+        translation_state: str | None = None,
+        capture_started_at: str | None = None,
+        capture_ended_at: str | None = None,
+        speaker: CaptionSpeaker | None = None,
+        caption_completed_at: str | None = None,
+        translation_completed_at: str | None = None,
     ) -> int:
         with self._lock, self._connection:
+            if live_chunk_key is not None:
+                # Take the write lock before checking for a replay, including across connections.
+                self._connection.execute("BEGIN IMMEDIATE")
+                existing_id = self.live_caption_id(session_id, live_chunk_key)
+                if existing_id is not None:
+                    return existing_id
+            if speaker is not None:
+                speaker_label, session_person_id = self._store_caption_speaker(session_id, speaker)
             cursor = self._connection.execute(
                 """
                 INSERT INTO messages(
                     session_id, session_person_id, speaker_label, start_offset_seconds,
                     end_offset_seconds, created_at, source_language,
                     language_confidence, original_text, target_language,
-                    translated_text, warning, error_text
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    translated_text, warning, error_text, live_chunk_key, translation_state,
+                    capture_started_at, capture_ended_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -539,22 +668,119 @@ class HistoryDatabase:
                     translated_text,
                     int(warning),
                     error_text,
+                    live_chunk_key,
+                    translation_state or ("complete" if translated_text else "none"),
+                    capture_started_at,
+                    capture_ended_at,
                 ),
             )
-            return int(cursor.lastrowid)
+            message_id = int(cursor.lastrowid)
+            if caption_completed_at is not None or translation_completed_at is not None:
+                self._connection.execute(
+                    """INSERT INTO message_completion_times(
+                           message_id, caption_completed_at, translation_completed_at
+                       ) VALUES (?, ?, ?)""",
+                    (message_id, caption_completed_at, translation_completed_at),
+                )
+            return message_id
 
-    def list_sessions(self, search_text: str = "") -> list[HistorySession]:
+    def live_caption_id(self, session_id: int, chunk_key: str) -> int | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT id FROM messages WHERE session_id = ? AND live_chunk_key = ?",
+                (session_id, chunk_key),
+            ).fetchone()
+        return int(row["id"]) if row else None
+
+    def pending_translations(
+        self, session_id: int, *, after_id: int = 0, limit: int = 32
+    ) -> list[HistoryMessage]:
+        with self._lock:
+            rows = self._connection.execute(
+                f"""{_MESSAGE_SELECT} WHERE session_id = ? AND id > ?
+                   AND translation_state IN ('pending', 'failed') ORDER BY id LIMIT ?""",
+                (session_id, after_id, limit),
+            ).fetchall()
+        return [self._message_from_row(row) for row in rows]
+
+    def has_pending_translations(self, session_id: int) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                """SELECT 1 FROM messages WHERE session_id = ?
+                   AND translation_state IN ('pending', 'failed') LIMIT 1""",
+                (session_id,),
+            ).fetchone() is not None
+
+    def update_caption_translation(
+        self,
+        session_id: int,
+        message_id: int,
+        *,
+        state: str,
+        translated_text: str | None = None,
+        error: str | None = None,
+        translation_completed_at: str | None = None,
+    ) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """UPDATE messages SET translated_text = ?, translation_state = ?,
+                          warning = ?, error_text = ?
+                   WHERE session_id = ? AND id = ?
+                         AND translation_state IN ('pending', 'failed')""",
+                (translated_text, state, int(error is not None), error, session_id, message_id),
+            )
+            updated = cursor.rowcount == 1
+            if updated and state == "complete" and translation_completed_at is not None:
+                self._connection.execute(
+                    """INSERT INTO message_completion_times(message_id, translation_completed_at)
+                       VALUES (?, ?) ON CONFLICT(message_id) DO UPDATE SET
+                       translation_completed_at = excluded.translation_completed_at""",
+                    (message_id, translation_completed_at),
+                )
+            return updated
+
+    def update_caption_speaker(
+        self, session_id: int, message_id: int, label: str, speaker: CaptionSpeaker | None
+    ) -> HistoryMessage | None:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            message = self.get_message(session_id, message_id)
+            # The live pipeline supplies one speaker result per chunk. Keep the saved assignment
+            # on replay, even if its signature has since been replaced by newer samples.
+            if message is None or message.session_person_id is not None:
+                return message
+            person_id = None
+            if speaker is not None:
+                label, person_id = self._store_caption_speaker(session_id, speaker)
+            self._connection.execute(
+                """UPDATE messages SET speaker_label = ?, session_person_id = ?
+                   WHERE session_id = ? AND id = ?""",
+                (label, person_id, session_id, message_id),
+            )
+            return self.get_message(session_id, message_id)
+
+    def get_message(self, session_id: int, message_id: int) -> HistoryMessage | None:
+        with self._lock:
+            row = self._connection.execute(
+                f"{_MESSAGE_SELECT} WHERE session_id = ? AND id = ?", (session_id, message_id)
+            ).fetchone()
+        return self._message_from_row(row) if row is not None else None
+
+    def list_sessions(
+        self, search_text: str = "", *, before: tuple[str, int] | None = None,
+        limit: int = -1, only_id: int | None = None, excluding: int | None = None,
+        titles_only: bool = False,
+    ) -> list[HistorySession]:
         search_text = search_text.strip()
         where_clause = ""
-        parameters: tuple[str, ...] = ()
+        parameters: tuple[str | int, ...] = ()
         if search_text:
-            escaped_like = (
-                search_text.replace("\\", "\\\\")
-                .replace("%", "\\%")
-                .replace("_", "\\_")
-            )
+            like_value = self._contains_pattern(search_text)
             fts_query = self._fts_prefix_query(search_text)
-            if fts_query:
+            if titles_only:
+                where_clause = "WHERE LOWER(sessions.title) LIKE LOWER(?) ESCAPE '\\'"
+                parameters = (like_value,)
+            elif fts_query:
                 where_clause = """
                     WHERE LOWER(sessions.title) LIKE LOWER(?) ESCAPE '\\'
                        OR EXISTS (
@@ -568,7 +794,7 @@ class HistoryDatabase:
                              )
                        )
                 """
-                parameters = (f"%{escaped_like}%", fts_query)
+                parameters = (like_value, fts_query)
             else:
                 where_clause = """
                     WHERE LOWER(sessions.title) LIKE LOWER(?) ESCAPE '\\'
@@ -584,63 +810,77 @@ class HistoryDatabase:
                              )
                        )
                 """
-                like_value = f"%{escaped_like}%"
                 parameters = (like_value, like_value, like_value)
+        filters = [f"({where_clause.strip().removeprefix('WHERE').strip()})"] if where_clause else []
+        if before is not None:
+            filters.append("(started_at, id) < (?, ?)")
+            parameters += before
+        if only_id is not None:
+            filters.append("id = ?")
+            parameters += (only_id,)
+        if excluding is not None:
+            filters.append("id <> ?")
+            parameters += (excluding,)
+        where_clause = "WHERE " + " AND ".join(filters) if filters else ""
         with self._lock:
             rows = self._connection.execute(
-                f"""
-                SELECT
-                    sessions.*,
-                    COALESCE(
-                        (
-                            SELECT original_text
-                            FROM messages
-                            WHERE messages.session_id = sessions.id
-                            ORDER BY messages.id DESC
-                            LIMIT 1
-                        ),
-                        'No captions yet'
-                    ) AS preview,
-                    (
-                        SELECT COUNT(*)
-                        FROM messages
-                        WHERE messages.session_id = sessions.id
-                    ) AS message_count
-                FROM sessions
-                {where_clause}
-                ORDER BY started_at DESC, id DESC
-                """,
-                parameters,
+                f"{_SESSION_SUMMARY_SELECT} {where_clause} ORDER BY started_at DESC, id DESC LIMIT ?",
+                (*parameters, limit),
             ).fetchall()
         return [self._session_from_row(row) for row in rows]
+
+    def search_messages(
+        self, text: str, *, session_id: int | None = None,
+        before: TimelineKey | None = None, limit: int = 64,
+    ) -> list[MessageMatch]:
+        text = text.strip()
+        if not text:
+            return []
+        fts_query = self._fts_prefix_query(text)
+        filters = []
+        parameters: tuple[str | int, ...]
+        if fts_query:
+            source = "messages_fts JOIN messages ON messages.id = messages_fts.rowid"
+            excerpt = "snippet(messages_fts, -1, '', '', '…', 18)"
+            filters.append("messages_fts MATCH ?")
+            parameters = (fts_query,)
+        else:
+            source = "messages"
+            excerpt = "CASE WHEN original_text LIKE ? ESCAPE '\\' THEN original_text ELSE translated_text END"
+            filters.append("(original_text LIKE ? ESCAPE '\\' OR translated_text LIKE ? ESCAPE '\\')")
+            parameters = (self._contains_pattern(text),) * 3
+        if session_id is not None:
+            filters.append("messages.session_id = ?")
+            parameters += (session_id,)
+        if before is not None:
+            filters.append(f"({_MESSAGE_TIME}, messages.id) < (?, ?)")
+            parameters += (before[0], before[2])
+        where = " AND ".join(filters)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""SELECT messages.session_id, sessions.title, messages.id,
+                           {_MESSAGE_TIME} AS captured_at, {excerpt} AS excerpt
+                    FROM {source} JOIN sessions ON sessions.id = messages.session_id
+                    WHERE {where}
+                    ORDER BY captured_at DESC, messages.id DESC LIMIT ?""",
+                (*parameters, limit),
+            ).fetchall()
+        return [MessageMatch(*row) for row in rows]
 
     def get_session(self, session_id: int) -> HistorySession | None:
         with self._lock:
             row = self._connection.execute(
-                """
-                SELECT
-                    sessions.*,
-                    COALESCE(
-                        (
-                            SELECT original_text
-                            FROM messages
-                            WHERE messages.session_id = sessions.id
-                            ORDER BY messages.id DESC
-                            LIMIT 1
-                        ),
-                        'No captions yet'
-                    ) AS preview,
-                    (
-                        SELECT COUNT(*)
-                        FROM messages
-                        WHERE messages.session_id = sessions.id
-                    ) AS message_count
-                FROM sessions
-                WHERE sessions.id = ?
-                """,
+                f"{_SESSION_SUMMARY_SELECT} WHERE sessions.id = ?",
                 (session_id,),
             ).fetchone()
         return self._session_from_row(row) if row is not None else None
+
+    def has_closed_sessions(self, *, excluding: int | None = None) -> bool:
+        with self._lock:
+            return self._connection.execute(
+                """SELECT 1 FROM sessions WHERE status IN ('completed', 'incomplete')
+                   AND id IS NOT ? LIMIT 1""", (excluding,),
+            ).fetchone() is not None
 
     def rename_session(self, session_id: int, title: str) -> None:
         normalized_title = " ".join(title.split())
@@ -687,32 +927,133 @@ class HistoryDatabase:
     def get_messages(self, session_id: int) -> list[HistoryMessage]:
         with self._lock:
             rows = self._connection.execute(
-                """
-                SELECT * FROM messages
+                f"""
+                {_MESSAGE_SELECT}
                 WHERE session_id = ?
                 ORDER BY id
                 """,
                 (session_id,),
             ).fetchall()
-        return [
-            HistoryMessage(
-                id=int(row["id"]),
-                session_id=int(row["session_id"]),
-                session_person_id=row["session_person_id"],
-                created_at=str(row["created_at"]),
-                speaker_label=str(row["speaker_label"]),
-                start_offset_seconds=float(row["start_offset_seconds"]),
-                end_offset_seconds=float(row["end_offset_seconds"]),
-                source_language=row["source_language"],
-                language_confidence=row["language_confidence"],
-                original_text=str(row["original_text"]),
-                target_language=row["target_language"],
-                translated_text=row["translated_text"],
-                warning=bool(row["warning"]),
-                error_text=row["error_text"],
-            )
-            for row in rows
-        ]
+        return [self._message_from_row(row) for row in rows]
+
+    def get_timeline_page(
+        self, session_id: int, *, before: TimelineKey | None = None,
+        after: TimelineKey | None = None, limit: int = 64,
+    ) -> TimelinePage:
+        if limit < 1:
+            raise ValueError("Timeline page size must be positive.")
+        entries = []
+        with self._lock:
+            for table, timestamp, priority, event_filter, decode in (
+                (_MESSAGES_WITH_COMPLETION_TIMES, _MESSAGE_TIME, "1", "", self._message_from_row),
+                ("session_events", "occurred_at", _EVENT_PRIORITY,
+                 f"AND {_TIMELINE_EVENTS}", self._event_from_row),
+            ):
+                direction = "ASC" if after is not None else "DESC"
+                order = f"{timestamp} {direction}, id {direction}"
+                if event_filter:
+                    order = f"{timestamp} {direction}, {priority} {direction}, id {direction}"
+                bound = ""
+                parameters: tuple = (session_id,)
+                if before is not None:
+                    bound = f"AND {timestamp} <= ? AND ({timestamp}, {priority}, id) < (?, ?, ?)"
+                    parameters += (before[0], *before)
+                elif after is not None:
+                    bound = f"AND {timestamp} >= ? AND ({timestamp}, {priority}, id) > (?, ?, ?)"
+                    parameters += (after[0], *after)
+                rows = self._connection.execute(
+                    f"""SELECT *, {timestamp} AS timeline_time, {priority} AS timeline_priority
+                        FROM {table} WHERE session_id = ? {event_filter} {bound}
+                        ORDER BY {order} LIMIT ?""",
+                    (*parameters, limit + 1),
+                ).fetchall()
+                entries.extend(
+                    ((row["timeline_time"], row["timeline_priority"], row["id"]), decode(row))
+                    for row in rows
+                )
+        entries.sort(key=lambda entry: entry[0], reverse=after is None)
+        next_key = entries[limit - 1][0] if len(entries) > limit else None
+        if after is not None:
+            return TimelinePage(tuple(entries[:limit]), None, next_key)
+        return TimelinePage(tuple(reversed(entries[:limit])), next_key)
+
+    def get_timeline_context(self, match: MessageMatch, *, limit: int) -> TimelinePage:
+        older = self.get_timeline_page(
+            match.session_id, before=(match.timestamp, 1, match.message_id + 1), limit=limit // 2,
+        )
+        newer = self.get_timeline_page(match.session_id, after=match.key, limit=limit // 2)
+        return TimelinePage(older.entries + newer.entries, older.older, newer.newer)
+
+    def get_messages_by_spans(
+        self, session_id: int, spans: tuple[tuple[int, int], ...]
+    ) -> list[HistoryMessage]:
+        if not spans:
+            return []
+        ranges = ", ".join("(?, ?)" for _ in spans)
+        parameters = tuple(endpoint for span in spans for endpoint in span)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""WITH changed(first_id, last_id) AS (VALUES {ranges})
+                    SELECT messages.*, message_completion_times.*
+                    FROM changed CROSS JOIN {_MESSAGES_WITH_COMPLETION_TIMES}
+                    WHERE messages.session_id = ?
+                      AND messages.id BETWEEN changed.first_id AND changed.last_id
+                    ORDER BY messages.id""",
+                (*parameters, session_id),
+            ).fetchall()
+        return [self._message_from_row(row) for row in rows]
+
+    def get_latest_message(self, session_id: int) -> HistoryMessage | None:
+        with self._lock:
+            row = self._connection.execute(
+                f"""{_MESSAGE_SELECT} WHERE session_id = ?
+                   ORDER BY COALESCE(capture_started_at, created_at) DESC, id DESC LIMIT 1""",
+                (session_id,),
+            ).fetchone()
+        return self._message_from_row(row) if row is not None else None
+
+    def get_message_range(
+        self, session_id: int, first_id: int, last_id: int, *, limit: int
+    ) -> list[HistoryMessage]:
+        with self._lock:
+            rows = self._connection.execute(
+                f"""
+                {_MESSAGE_SELECT} WHERE session_id = ? AND id BETWEEN ? AND ?
+                ORDER BY id LIMIT ?
+                """,
+                (session_id, first_id, last_id, limit),
+            ).fetchall()
+        return [self._message_from_row(row) for row in rows]
+
+    @staticmethod
+    def _contains_pattern(text: str) -> str:
+        escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"%{escaped}%"
+
+    @staticmethod
+    def _message_from_row(row: sqlite3.Row) -> HistoryMessage:
+        return HistoryMessage(
+            id=int(row["id"]),
+            session_id=int(row["session_id"]),
+            session_person_id=row["session_person_id"],
+            created_at=str(row["created_at"]),
+            speaker_label=str(row["speaker_label"]),
+            start_offset_seconds=float(row["start_offset_seconds"]),
+            end_offset_seconds=float(row["end_offset_seconds"]),
+            source_language=row["source_language"],
+            language_confidence=row["language_confidence"],
+            original_text=str(row["original_text"]),
+            target_language=row["target_language"],
+            translated_text=row["translated_text"],
+            warning=bool(row["warning"]),
+            error_text=row["error_text"],
+            translation_state=str(row["translation_state"]),
+            capture_started_at=row["capture_started_at"],
+            capture_ended_at=row["capture_ended_at"],
+            live_chunk_key=row["live_chunk_key"],
+            caption_completed_at=row["caption_completed_at"],
+            translation_completed_at=row["translation_completed_at"],
+        )
 
     def upsert_session_person(
         self,
@@ -725,46 +1066,51 @@ class HistoryDatabase:
         """Create or update one session-local speaker without duplicating it."""
 
         with self._lock, self._connection:
-            display_name = None
-            if person_id is not None:
-                row = self._connection.execute(
-                    "SELECT name FROM persons WHERE id = ?",
-                    (person_id,),
-                ).fetchone()
-                display_name = row["name"] if row is not None else None
-            self._connection.execute(
-                """
-                INSERT INTO session_persons(
-                    session_id, person_id, session_label,
-                    session_display_name, confidence
-                ) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(session_id, session_label) DO UPDATE SET
-                    person_id = COALESCE(
-                        excluded.person_id,
-                        session_persons.person_id
-                    ),
-                    session_display_name = COALESCE(
-                        excluded.session_display_name,
-                        session_persons.session_display_name
-                    ),
-                    confidence = excluded.confidence
-                """,
-                (
-                    session_id,
-                    person_id,
-                    session_label,
-                    display_name,
-                    confidence,
-                ),
-            )
+            return self._upsert_session_person(session_id, session_label, person_id, confidence)
+
+    def _upsert_session_person(
+        self, session_id: int, session_label: str, person_id: int | None, confidence: float | None
+    ) -> int:
+        display_name = None
+        if person_id is not None:
             row = self._connection.execute(
-                """
-                SELECT id FROM session_persons
-                WHERE session_id = ? AND session_label = ?
-                """,
-                (session_id, session_label),
+                "SELECT name FROM persons WHERE id = ?",
+                (person_id,),
             ).fetchone()
-            return int(row["id"])
+            display_name = row["name"] if row is not None else None
+        self._connection.execute(
+            """
+            INSERT INTO session_persons(
+                session_id, person_id, session_label,
+                session_display_name, confidence
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, session_label) DO UPDATE SET
+                person_id = COALESCE(
+                    excluded.person_id,
+                    session_persons.person_id
+                ),
+                session_display_name = COALESCE(
+                    excluded.session_display_name,
+                    session_persons.session_display_name
+                ),
+                confidence = excluded.confidence
+            """,
+            (
+                session_id,
+                person_id,
+                session_label,
+                display_name,
+                confidence,
+            ),
+        )
+        row = self._connection.execute(
+            """
+            SELECT id FROM session_persons
+            WHERE session_id = ? AND session_label = ?
+            """,
+            (session_id, session_label),
+        ).fetchone()
+        return int(row["id"])
 
     def add_session_voice_signature(
         self,
@@ -779,86 +1125,109 @@ class HistoryDatabase:
     ) -> int:
         if max_signatures <= 0:
             raise ValueError("max_signatures must be greater than zero.")
+        signature = PersonVoiceSignature(
+            embedding, model_name, model_version, dimensions, quality_score
+        )
         with self._lock, self._connection:
-            rows = self._connection.execute(
-                """
-                SELECT id FROM session_voice_signatures
-                WHERE session_person_id = ? ORDER BY id
-                """,
-                (session_person_id,),
-            ).fetchall()
-            excess = len(rows) - max_signatures + 1
-            if excess > 0:
-                self._connection.executemany(
-                    "DELETE FROM session_voice_signatures WHERE id = ?",
-                    ((int(row["id"]),) for row in rows[:excess]),
-                )
-            cursor = self._connection.execute(
-                """
-                INSERT INTO session_voice_signatures(
-                    session_person_id, embedding, model_name, model_version,
-                    dimensions, quality_score, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    session_person_id,
-                    embedding,
-                    model_name,
-                    model_version,
-                    dimensions,
-                    quality_score,
-                    local_timestamp(),
-                ),
+            return self._store_session_signature(session_person_id, signature, max_signatures)
+
+    def _store_caption_speaker(self, session_id: int, speaker: CaptionSpeaker) -> tuple[str, int]:
+        session_person_id = self._upsert_session_person(
+            session_id, speaker.session_label, speaker.person_id, speaker.confidence
+        )
+        if speaker.signature is not None:
+            self._store_session_signature(session_person_id, speaker.signature, 5)
+        person = self.get_session_person(session_person_id)
+        display_name = person.display_name if person and person.display_name else speaker.label
+        return display_name, session_person_id
+
+    def _store_session_signature(
+        self, session_person_id: int, signature: PersonVoiceSignature, max_signatures: int
+    ) -> int:
+        embedding = signature.embedding
+        model_name = signature.model_name
+        model_version = signature.model_version
+        dimensions = signature.dimensions
+        quality_score = signature.quality_score
+        rows = self._connection.execute(
+            """
+            SELECT id FROM session_voice_signatures
+            WHERE session_person_id = ? ORDER BY id
+            """,
+            (session_person_id,),
+        ).fetchall()
+        excess = len(rows) - max_signatures + 1
+        if excess > 0:
+            self._connection.executemany(
+                "DELETE FROM session_voice_signatures WHERE id = ?",
+                ((int(row["id"]),) for row in rows[:excess]),
             )
-            signature_id = int(cursor.lastrowid)
-            person_row = self._connection.execute(
-                "SELECT person_id FROM session_persons WHERE id = ?",
-                (session_person_id,),
+        cursor = self._connection.execute(
+            """
+            INSERT INTO session_voice_signatures(
+                session_person_id, embedding, model_name, model_version,
+                dimensions, quality_score, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_person_id,
+                embedding,
+                model_name,
+                model_version,
+                dimensions,
+                quality_score,
+                local_timestamp(),
+            ),
+        )
+        signature_id = int(cursor.lastrowid)
+        person_row = self._connection.execute(
+            "SELECT person_id FROM session_persons WHERE id = ?",
+            (session_person_id,),
+        ).fetchone()
+        person_id = person_row["person_id"] if person_row is not None else None
+        if person_id is not None:
+            saved_rows = self._connection.execute(
+                """
+                SELECT id FROM person_voice_signatures
+                WHERE person_id = ? ORDER BY id
+                """,
+                (person_id,),
+            ).fetchall()
+            duplicate = self._connection.execute(
+                """
+                SELECT 1 FROM person_voice_signatures
+                WHERE person_id = ? AND embedding = ?
+                  AND model_name = ? AND model_version = ?
+                """,
+                (person_id, embedding, model_name, model_version),
             ).fetchone()
-            person_id = person_row["person_id"] if person_row is not None else None
-            if person_id is not None:
-                saved_rows = self._connection.execute(
-                    """
-                    SELECT id FROM person_voice_signatures
-                    WHERE person_id = ? ORDER BY id
-                    """,
-                    (person_id,),
-                ).fetchall()
-                duplicate = self._connection.execute(
-                    """
-                    SELECT 1 FROM person_voice_signatures
-                    WHERE person_id = ? AND embedding = ?
-                      AND model_name = ? AND model_version = ?
-                    """,
-                    (person_id, embedding, model_name, model_version),
-                ).fetchone()
-                if duplicate is None:
-                    excess = len(saved_rows) - max_signatures + 1
-                    if excess > 0:
-                        self._connection.executemany(
-                            "DELETE FROM person_voice_signatures WHERE id = ?",
-                            ((int(row["id"]),) for row in saved_rows[:excess]),
-                        )
-                    self._connection.execute(
-                        """
-                        INSERT INTO person_voice_signatures(
-                            person_id, embedding, model_name, model_version,
-                            dimensions, quality_score, created_at,
-                            source_session_person_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            person_id,
-                            embedding,
-                            model_name,
-                            model_version,
-                            dimensions,
-                            quality_score,
-                            local_timestamp(),
-                            session_person_id,
-                        ),
+            if duplicate is None:
+                excess = len(saved_rows) - max_signatures + 1
+                if excess > 0:
+                    self._connection.executemany(
+                        "DELETE FROM person_voice_signatures WHERE id = ?",
+                        ((int(row["id"]),) for row in saved_rows[:excess]),
                     )
-            return signature_id
+                self._connection.execute(
+                    """
+                    INSERT INTO person_voice_signatures(
+                        person_id, embedding, model_name, model_version,
+                        dimensions, quality_score, created_at,
+                        source_session_person_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        person_id,
+                        embedding,
+                        model_name,
+                        model_version,
+                        dimensions,
+                        quality_score,
+                        local_timestamp(),
+                        session_person_id,
+                    ),
+                )
+        return signature_id
 
     def get_session_person(self, session_person_id: int) -> SessionPerson | None:
         with self._lock:
@@ -1295,22 +1664,27 @@ class HistoryDatabase:
         with self._lock:
             rows = self._connection.execute(
                 """
-                SELECT id, session_id, event_type, occurred_at
+                SELECT id, session_id, event_type, occurred_at, ended_at,
+                       start_offset_seconds, end_offset_seconds
                 FROM session_events
                 WHERE session_id = ?
                 ORDER BY id
                 """,
                 (session_id,),
             ).fetchall()
-        return [
-            HistoryEvent(
+        return [self._event_from_row(row) for row in rows]
+
+    @staticmethod
+    def _event_from_row(row: sqlite3.Row) -> HistoryEvent:
+        return HistoryEvent(
                 id=int(row["id"]),
                 session_id=int(row["session_id"]),
                 event_type=str(row["event_type"]),
                 occurred_at=str(row["occurred_at"]),
-            )
-            for row in rows
-        ]
+                ended_at=row["ended_at"],
+                start_offset_seconds=row["start_offset_seconds"],
+                end_offset_seconds=row["end_offset_seconds"],
+        )
 
     def integrity_check(self) -> tuple[str, ...]:
         """Run SQLite's lightweight consistency check without changing data."""

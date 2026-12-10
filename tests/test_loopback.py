@@ -1,6 +1,7 @@
 """Tests for Windows computer-output discovery and loopback capture."""
 
-from threading import Event
+from contextlib import contextmanager
+from threading import Event, get_ident
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.audio import loopback
 from app.audio.microphone import MicrophoneCaptureError
+from app.core import session
 from app.core.state import RuntimeState
 from app.main import create_application
 from app.ui.main_window import MainWindow
@@ -50,12 +52,22 @@ def test_output_device_errors_are_explained(monkeypatch) -> None:
 
 
 def test_loopback_capture_downmixes_stereo_into_shared_pipeline(monkeypatch) -> None:
+    com_events = []
+
+    @contextmanager
+    def capture_com():
+        com_events.append(("initialize", get_ident()))
+        yield
+        com_events.append(("uninitialize", get_ident()))
+
+    monkeypatch.setattr(loopback, "_capture_com", capture_com)
+
     class FakeRecorder:
         def __enter__(self):
             return self
 
         def __exit__(self, *_args) -> None:
-            return None
+            com_events.append(("recorder released", get_ident()))
 
         def record(self, numframes: int):
             sleep(0.005)
@@ -87,13 +99,18 @@ def test_loopback_capture_downmixes_stereo_into_shared_pipeline(monkeypatch) -> 
 
     monitor.start()
     deadline = monotonic() + 1.0
-    while monotonic() < deadline and monitor.processing_worker.stats.input_frames == 0:
+    while monotonic() < deadline and monitor.pipeline.processing_worker.stats.input_frames == 0:
         sleep(0.01)
     monitor.stop()
 
     assert levels
-    assert monitor.processing_worker.stats.input_frames > 0
-    assert monitor.performance_report is not None
+    assert monitor.pipeline.processing_worker.stats.input_frames > 0
+    assert monitor.pipeline.performance_report is not None
+    thread_id = com_events[0][1]
+    assert thread_id != get_ident()
+    assert com_events == [
+        ("initialize", thread_id), ("recorder released", thread_id), ("uninitialize", thread_id)
+    ]
 
 
 @pytest.mark.parametrize("block_start", [True, False], ids=["startup", "read"])
@@ -170,12 +187,12 @@ def test_window_waits_for_loopback_release_before_retry(monkeypatch, block_start
         assert monitor.is_releasing_device
         assert window.runtime_state is RuntimeState.STOPPING
         assert not window.start_stop_button.isEnabled()
-        assert window._capture.monitor is monitor
-        pending_stop = window._capture_stop
+        assert window._session.capture.monitor is monitor
+        pending_stop = window._session.stop_operation
         assert pending_stop is not None
         window._stop_session()
         window.toggle_microphone()
-        assert window._capture_stop is pending_stop
+        assert window._session.stop_operation is pending_stop
         assert len(monitors) == 1
         assert not closed_recorders
         with pytest.raises(MicrophoneCaptureError, match="changing state"):
@@ -185,14 +202,19 @@ def test_window_waits_for_loopback_release_before_retry(monkeypatch, block_start
         assert window._finishing_dialog is not None
         assert "Releasing the audio device" in window._finishing_dialog.detail.text()
 
+        monkeypatch.setattr(session, "DEVICE_WAIT_NOTICE_SECONDS", 0.0)
+        window._poll_microphone_stop()
+        assert "Still waiting for Windows" in window._finishing_dialog.detail.text()
+        assert not window.start_stop_button.isEnabled()
+
         release.set()
         pending_stop.thread.join(timeout=2.0)
         window._poll_microphone_stop()
-        assert window._capture_stop is None
+        assert window._session.stop_operation is None
         assert not monitor.is_running
         assert len(closed_recorders) == 1
         assert closed_recorders[0].read_calls == (0 if block_start else 1)
-        assert monitor.processing_worker.stats.input_frames == 0
+        assert monitor.pipeline.processing_worker.stats.input_frames == 0
         history = window._history.list_sessions()
         if block_start:
             assert history == []

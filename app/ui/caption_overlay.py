@@ -68,6 +68,7 @@ class CaptionOverlay(QWidget):
 
         self._display_mode = "both"
         self._message: dict[str, str | bool | None] | None = None
+        self._message_id: int | None = None
         self._paused = False
         self._drag_offset: QPoint | None = None
         self._appearance = OverlayAppearance()
@@ -177,6 +178,10 @@ class CaptionOverlay(QWidget):
             f"color: {header_colour.name(QColor.NameFormat.HexArgb)};"
         )
 
+    @property
+    def message_id(self) -> int | None:
+        return self._message_id
+
     def set_message(
         self,
         *,
@@ -187,7 +192,10 @@ class CaptionOverlay(QWidget):
         target_language: str | None = None,
         timestamp: str = "",
         warning: bool = False,
+        message_id: int | None = None,
+        translation_state: str = "none",
     ) -> None:
+        self._message_id = message_id
         self._message = {
             "speaker": speaker,
             "original_text": original_text,
@@ -196,8 +204,23 @@ class CaptionOverlay(QWidget):
             "target_language": target_language,
             "timestamp": timestamp,
             "warning": warning,
+            "translation_state": translation_state,
         }
         self._render_message()
+
+    def update_translation(
+        self, message_id: int, text: str | None, state: str, warning: bool
+    ) -> None:
+        if self._message is not None and message_id == self._message_id:
+            self._message.update(
+                translated_text=text, translation_state=state, warning=warning
+            )
+            self._render_message()
+
+    def update_speaker(self, message_id: int, speaker: str) -> None:
+        if self._message is not None and message_id == self._message_id:
+            self._message["speaker"] = speaker
+            self._render_message()
 
     def set_display_mode(self, mode: str) -> None:
         if mode not in {"both", "original", "translation"}:
@@ -207,6 +230,7 @@ class CaptionOverlay(QWidget):
 
     def clear_message(self) -> None:
         self._message = None
+        self._message_id = None
         self._paused = False
         self.header_label.setText("Live captions · drag to move")
         self.caption_label.setText("Waiting for a live caption…")
@@ -244,6 +268,7 @@ class CaptionOverlay(QWidget):
                 translated_text=message["translated_text"],
                 target_language=message["target_language"],
                 mode=self._display_mode,
+                translation_state=str(message["translation_state"]),
             )
         )
         self._render_colours()

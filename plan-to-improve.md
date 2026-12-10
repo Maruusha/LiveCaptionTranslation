@@ -1,62 +1,10 @@
 # Project improvement plan
 
-Reviewed: **25 November 2026**. Branch observed: `develop`.
+## 1. Current implementation and scope
 
-This is an improvement catalogue, not a promise to build everything. No application code, dependencies, models or Git branches were changed for this review. Choose one small, testable change at a time.
+The shared capture pipeline, session controller, original-first captions, bounded result delivery, audio-gap tracking, atomic caption writes and in-app history retry are implemented (R1–R4, R5 B, R6 A, R7, R8 A+B, Q1 A+C, Q6, M3, D1–D3). Late updates use a saved message ID. The originating capture session still needs to travel with the worker result. The 60-second Whisper catch-up policy, delivery outside ordering locks, the history-file lock and protection on Close are implemented (Q2, Q4, D10, D12). Restart recovery for **unsaved** text remains open.
 
-Reading guide: start with the [recommendation](#1-main-recommendation) and [first priorities](#3-current-design-what-to-retain-and-where-it-strains). Sections 4–16 contain **90 improvement items**, each with alternative approaches. Then see the [8 architecture options](#17-larger-architecture-alternatives), [implementation order](#19-step-by-step-implementation-order), [test checklist](#20-measurement-and-acceptance-checklist) and [file map](#21-file-to-work-map). Technical terms are explained in the [glossary](#23-short-glossary).
-
-## 1. Main recommendation
-
-Keep Python, PySide6, SQLite and the existing models as the starting point. The biggest opportunities are in how work is coordinated, bounded, saved and displayed—not simply replacing libraries.
-
-Recommended order:
-
-1. Make failures safe: worker ownership, result delivery, database errors and shutdown.
-2. Measure real delay and resource use across the complete pipeline.
-3. Reduce CPU competition and improve chunking on this PC, keeping one Whisper worker.
-4. Make speaker matching more cautious and test it against known speakers.
-5. Separate application logic from the UI; page and virtualize large conversations.
-6. Compare larger architecture changes using small experiments before committing to a rewrite.
-
-The detailed alternatives below include changes to the architecture, UI framework, audio backend, speech engine and storage design. They are options, not approved replacements.
-
-## 2. Review coverage and evidence
-
-### What was reviewed
-
-- All **33 Python files under `app/`**, including package initializers.
-- All **22 Python files under `tests/`**, including fixtures.
-- `README.md`, `PLAN.md`, `app/speakers/MODELS.md`, both requirements files, `pytest.ini`, `.gitignore`, `.gitattributes`, and `.github/workflows/tests.yml`.
-- The diagram's README and complete builder, its asset/source inventory, and the text of `docs/project-design-explanation.docx`.
-- The three local document-generation/QA helper scripts in `.cache/doc-qa/`.
-- Model/artifact inventories, speaker-model documentation and bundled segmentation licence; existing application logs were searched for errors and performance summaries.
-- `.git/HEAD` was read to check the branch. No Git mutation was performed.
-
-“Every file” needs a practical distinction: `.venv`, downloaded packages, Git internals, model weights, tokenizer assets, media, databases, generated images/PDFs and caches are not application source. They were inventoried or inspected where relevant, **not audited byte-by-byte**. Third-party model example programs were not treated as maintained application code. Private saved conversation contents were not needed for this review. This is not a dependency security audit or a fresh visual inspection of every generated document page.
-
-### Checks performed
-
-| Check | Result |
-| --- | --- |
-| Existing automated suite | **118 tests passed**, process exit code 0 |
-| Test collection | 118 tests collected |
-| Installed dependency consistency | `pip check`: no broken requirements |
-| Recognition result-buffer probe | With a queue capacity of 1 and no consumer started, 100 submissions left 1 queued job and **99 ordered result records** |
-| Offline speaker-overlap probe | Two sequential, non-overlapping turns were reported as `overlap_detected=True` when one caption crossed their boundary |
-| Real microphone/game/model benchmark | Not performed during this review |
-| Remote GitHub checks / branch protection | Not inspected or changed |
-
-The small probes used synthetic data and did not load speech models. Passing mocked tests does not prove native audio stability, translation accuracy, speaker accuracy or good game performance.
-
-Evidence labels used below:
-
-- **Observed:** directly visible in the implementation or reproduced with a small check.
-- **Risk:** a failure path supported by code inspection, but not reproduced here.
-- **Historical:** recorded in existing logs or `PLAN.md`; not proof the current code still fails the same way.
-- **Proposal:** an improvement requiring an experiment or product decision.
-
-Priorities: **P0** = protect correctness/data/lifecycle; **P1** = next meaningful improvements; **P2** = polish or measured optimization; **Future** = intentionally deferred. Effort: **S** = localized, **M** = several modules, **L** = substantial redesign. These are relative sizes, not time promises.
+This plan covers application modules, tests, diagnostics, configuration, CI, project guides and local diagram tooling. Installed dependencies, model downloads, generated assets and private runtime data are outside the source review. Priorities run from P0 for correctness or data loss through P2 for polish or measured optimization. S, M and L indicate relative effort.
 
 ### Decisions to preserve
 
@@ -69,116 +17,110 @@ Priorities: **P0** = protect correctness/data/lifecycle; **P1** = next meaningfu
 - Preserve device selection and conversation reading position on refresh where possible. Keep all speakers left-aligned unless the user explicitly chooses otherwise later.
 - Keep dependencies, models, caches and development tools project-local. Settings currently default to Qt's app-config folder; document this exception clearly.
 - Logs currently mean **4 files total × 2 MiB each = about 8 MiB total**, not four 8 MiB files.
-- French ↔ Vietnamese, a full chat-style visual redesign and packaging remain separate later decisions. Packaging was reverted previously; this plan does not restart it.
+- French ↔ Vietnamese, a full chat-style visual redesign and packaging remain separate later decisions. Packaging follows runtime validation.
 
-## 3. Current design: what to retain and where it strains
+## 2. Current design: what to retain and where it strains
 
-Current processing order: selected audio → bounded audio buffers → mono 16 kHz conversion → completed Silero speech chunk → parallel Whisper transcription and optional speaker matching → ordered join → French/English translation gate → translation → UI-thread history write and display.
+The session service starts the selected recorder. Both sources feed the same pipeline from bounded audio queues to mono 16 kHz, Silero speech chunks and Whisper. Queue drops preserve a gap on the timeline. Originals are saved and shown in audio order. Translation and speaker matching update the same saved message and bubble when ready. The overlay applies updates for the caption it is currently showing.
 
-Useful foundations already exist: a state machine, immutable audio copies, bounded work queues, separate speech/translation engines, language gating, explicit speaker approval, SQL parameters, foreign keys, WAL, FTS5, migration backups, log rotation, injectable test doubles and shutdown-drain tests. Preserve them during refactoring.
+Useful foundations include a state machine, immutable audio copies, bounded work queues, separate speech and translation engines, language gating, explicit speaker approval, SQL parameters, foreign keys, WAL, FTS5, a database backup API, log rotation, injectable test doubles and shutdown-drain tests.
 
-| First priorities | Why | Detailed items |
-| --- | --- | --- |
-| Capture ownership and worker failure handling | Native failures must not leave lost threads or a false Live state | R1–R4 |
-| Bound the entire pipeline | Bounded input queues do not bound result dictionaries or UI handoffs | Q1–Q4 |
-| Make mandatory history genuinely reliable | A failed save currently leaves a visible caption without a durable copy | D1–D3 |
-| Separate optional work from caption delivery | Slow speaker/translation work delays otherwise ready original text | Q3, M3, T1 |
-| CPU and latency measurements | More threads and longer chunks can make some metrics worse | M1, O1–O3 |
-| Trustworthy speaker data | Mixed chunks, weak samples and model changes can produce wrong names | S1–S7 |
-| Efficient history rendering | Every message becomes widgets; searches/reloads run on the GUI thread | D5, U1–U3 |
-| Reproducible setup and truthful docs | Models are manually installed and PLAN contains stale branch information | C1–C3, H1–H3 |
+See section 18 for the implementation order and section 19 for live acceptance checks.
 
-## 4. Runtime, ownership and architecture boundaries
+## 3. Runtime, ownership and architecture boundaries
 
-Sources: [main window](app/ui/main_window.py), [entry point](app/main.py), [state machine](app/core/state.py), [microphone](app/audio/microphone.py), [loopback](app/audio/loopback.py), and the worker modules.
+Sources: main window, entry point, state machine, microphone, loopback, and the worker modules.
 
 ### R1. Keep ownership of capture threads until they really stop — P0 / M
 
-- **Observed/risk:** loopback startup/cleanup clears `_capture_thread` even when a timed join may leave the thread alive. Reusing the monitor can then reuse events while an older capture thread still exists. This is not a proven explanation of the historical crash.
-- **Ways:** A) retain the handle and refuse restart until completion; B) use a separate generation object with its own events for each capture; C) isolate capture in a supervised process.
-- **Start with:** A+B. Test blocked recorder startup/read, timeout, repeated Stop and immediate retry; prove no second live capture owner appears.
+- **Implemented A+B.** The app keeps track of the computer-audio recorder until its thread exits. Each Start or Resume gets a fresh stop signal. The app blocks another Start while the old recorder is being released.
+- **Verified.** Automated tests cover a blocked recorder at startup, a blocked read, repeated Stop, and a retry after release.
+- **Still open.** Check real Windows devices and investigate the historical access violation. If a Windows device call stays blocked, Start and normal exit wait for that call. A supervised capture process is the larger alternative.
 
 ### R2. Report fatal worker failures as state changes — P0 / M
 
-- **Observed:** several worker exceptions become warning strings. A failed capture/VAD worker can leave the interface looking live until Stop discovers the error.
-- **Ways:** A) typed fatal/error events to the controller; B) a worker supervisor with health checks; C) process-exit monitoring for isolated workers.
-- **Start with:** A, then B. Stop accepting new work after a critical failure, drain safe accepted work, mark the session incomplete and show the failed stage. Test capture, VAD, ASR, translation and speaker failures separately; optional speaker failure should not destroy transcription.
+- **Implemented failure events and basic health checks.** A critical failure in capture, audio preparation, speech detection or the Whisper worker stops new audio. The app finishes what it can, shows the failed stage, and saves an active conversation as **Incomplete**.
+- **Caption fallbacks.** Translation failures keep the original text. Speaker failures use **Unknown**. A failed individual Whisper caption lets later chunks process.
+- **Verified.** Automated tests cover all six stages, inactive devices, required workers that exit silently, and a failure arriving during Stop.
+- **Still open.** Detecting a worker that stays alive but hangs and monitoring the exits of separate worker processes.
 
 ### R3. Make startup transactional and asynchronous — P0 / M
 
-- **Observed/risk:** capture opens before all model workers are ready; loopback startup can wait five seconds on the GUI caller. Partial startup does not have one central rollback path.
-- **Ways:** A) background prepare/start with explicit Ready acknowledgements; B) prepare models before opening capture; C) a persistent, lazily warmed engine service.
-- **Start with:** A+B. Create the history session at the agreed start boundary; close every already-open resource if a later step fails. Test missing models, permission denial, failed worker startup and Stop/Close during initialization.
+- **Implemented A+B.** Start and Resume show **Preparing captions…** while Whisper, speech detection, and the selected audio device get ready in the background. Audio intake begins once the conversation is ready. Resume keeps the same conversation.
+- **Cancel and rollback.** A cancelled or failed Start releases prepared resources and leaves no empty conversation. If a device or model call is still running, the window stays responsive while cleanup waits.
+- **Verified.** Automated tests cover readiness, missing models, permission denial, failed worker startup, failed history writes, Cancel, Close during device startup, and Resume.
+- **Still open.** Verify cold Start and Resume on real devices. Model reuse across new conversations remains an option under M6.
 
 ### R4. Contain callback exceptions and model-load races — P0 / M
 
-- **Risk:** result callbacks can fail outside a worker's protected model call. Speaker `submit()` checks model failure separately from enqueueing, allowing a submission after a failed loader has drained and exited. One missing result can strand the join.
-- **Ways:** A) atomic admission plus exactly-one terminal result per job; B) one mailbox owner serializing lifecycle commands; C) supervisor reconciliation of unfinished jobs.
-- **Start with:** A. Use barriers in tests to force the load-failure/admission race; inject callback failures and verify every accepted job completes, fails or is explicitly cancelled once.
+- **Implemented A.** A regression test verifies that speaker admission and load failure share the same lock. Queued and later submissions receive one Unknown result if the model fails to load. Recognition, translation and speaker workers report callback errors and continue processing later results. The service keeps accepted queued captions and guards display updates after saving.
+- **Verified.** Tests cover a receiver raising after accepting a result, both translation delivery paths, a failed display update and a failed queue notification.
+- **Further options.** A single mailbox or a supervisor could reconcile unfinished work. Q1 and Q4 cover result bounds and callback lock boundaries. Q3 covers missing speaker results and stale delivery.
 
 ### R5. Move session coordination out of MainWindow — P1 / L
 
-- **Observed:** `main_window.py` is about 2,482 lines and combines layout, worker lifecycle, history, speaker conversion, settings and metrics. Size is a maintenance signal, not itself proof of slow execution.
+- **Implemented B.** The plain Python session service owns Start, Pause, Resume, Stop, worker failures, live caption writes, and saved-translation runs. The main window passes the selected source and settings to the service, displays its events, and uses Qt to deliver worker notifications on the GUI thread.
 - **Ways:** A) extract a Qt-aware SessionController; B) a Qt-independent application service with UI adapters; C) separate headless engine process plus a presentation client.
-- **Recommend:** B incrementally. First extract lifecycle and result handling without changing behavior; then history/settings services. Keep Qt widget access on the GUI thread. Existing control/history tests must remain green after each extraction.
+- **Verified.** A test runs Start, Pause, Resume, Stop and an update to a saved caption without a Qt window. Existing window tests cover simulated native workers, shutdown, history and deferred translation.
+- **Remaining.** History browsing and settings stay in the window. D5 covers moving slow database operations off the GUI thread. Option C remains available for crash isolation.
 
 ### R6. Prefer composition for audio sources — P1 / M
 
-- **Observed:** `LoopbackCaptureMonitor` inherits a microphone class and supplies a dummy microphone index to reuse the pipeline.
-- **Ways:** A) shared `CaptionPipeline` plus interchangeable capture sources; B) a small shared monitor base; C) a native capture adapter behind a common interface.
-- **Recommend:** A. Define start/pause/stop, format, error and device identity contracts. Keep microphone and loopback implementations independent; run the same lifecycle contract tests against both.
+- **Implemented A.** The microphone and Windows loopback each own their device and use the same `CaptionPipeline` for processing, voice activity detection, recognition, translation and optional speakers. The session service starts and stops either source through the same interface.
+- **Verified.** Both sources pass the same Start, Pause, Resume, Stop and caption-saving test with simulated devices.
+- **Future C.** Evaluate a native capture adapter behind the same interface if the app needs better access to Windows audio formats, device failures or timestamps. Shared pipeline
 
 ### R7. Reduce duplicated runtime flags — P1 / M
 
-- **Observed:** a state machine exists, but it is supplemented by many booleans, nullable monitors, string operation names and repeated widget-enable logic.
-- **Ways:** A) one session snapshot and a state-to-controls renderer; B) explicit command handlers with transition guards; C) a hierarchical state machine separating capture from pending processing.
-- **Recommend:** A+B before C. Describe states such as Paused with queued work and Stopping with hidden progress. Exhaustively test allowed transitions, duplicate clicks, close-during-pause and late events. Do not make Resume wait for inference.
+- **Implemented A+B.** One set of rules controls which capture buttons are enabled and whether their actions can run. The app tracks the active device and its pending shutdown request together until cleanup finishes.
+- **Resume and Close.** Resume stays available while queued captions finish. Repeated Close requests during Pause trigger one final cleanup. Late speech events leave the **Paused** status intact.
+- **Verified.** Tests cover button availability in every runtime state, queued work during Pause, repeated commands, Close during Pause, and a failure from a previous recorder arriving during a new conversation.
+- **Further option.** Separate capture and caption processing into their own state machines if future workflows need it.
 
 ### R8. Make ownership and application shutdown explicit — P1 / M
 
-- **Observed/risk:** shutdown intentionally waits indefinitely for active native calls; database closure is not explicit in the window's exit path. Unexpected stop-thread exceptions are not all converted into a failure outcome.
-- **Ways:** A) ordered resource registry/context managers and guarded finalizers; B) a supervisor deadline that reports a stall without killing threads; C) isolated workers that can be abandoned/restarted safely.
-- **Recommend:** A+B now, C if hangs/crashes justify it. Distinguish an injected database from an application-owned database. Test zero orphan workers, flushed final results, closed connections and safe exit after unexpected exceptions. Never force-kill a Python thread inside native inference.
+- **Implemented A+B.** Cleanup attempts each worker in pipeline order and reports unexpected errors. A blocked native release keeps capture owned and shows a wait message. A failed cleanup that leaves resources in use offers **Retry Stop**. The window closes the database it owns after the last run finishes.
+- **Verified.** Tests cover blocked release, retry, incomplete history on cleanup errors, and owned versus borrowed databases. The loopback thread owns its COM apartment. Windows device-only checks exercised open and release with audio intake disabled. [COM thread lifetime](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex)
+- **Remaining.** Run Stop and Close with real captions queued. Consider process isolation if a native call can still hang permanently or crash the app.
 
-## 5. Queues, job identity and data flow
+## 4. Queues, job identity and data flow
 
-Sources: [audio queue](app/core/queues.py), [recognition](app/speech/recognition.py), [translation](app/translation/translator.py), [speaker join](app/audio/microphone.py), [UI handoff](app/ui/main_window.py).
+Sources: audio queue, recognition, translation, speaker join, session handoff.
 
 ### Q1. Bound all result buffers, not just work queues — P0 / M
 
-- **Confirmed:** recognition can hold 99 ordered results while its input queue holds only one job. Translation has the same ordered-dictionary pattern; speaker-join dictionaries and the GUI `SimpleQueue` also have no explicit bound.
-- **Ways:** A) cap total in-flight jobs and result records together; B) use a fixed-size job ledger with terminal statuses; C) persist ordered text outcomes and page them to the UI.
-- **Recommend:** A+B. Never block the audio callback or silently discard final text. If the result/history path cannot keep up, stop admission or pause capture with a clear warning. Stress a permanently stalled first job and a blocked UI.
+- **Implemented A+C.** Recognition groups consecutive rejected chunks into one timed notice. Speaker matching and ordered translation results have fixed limits. If the combined-caption translation path fills its ordered slots, it delivers later originals as soon as possible. Live keyed updates already deliver independently.
+- **SQLite and display.** Worker callbacks commit live results before sending a display update. The UI holds up to 64 updates and displays batches of 32. If updates fill the buffer, the UI reloads the affected committed rows in pages of 32. A database write failure stops new audio and reports the error.
+- **Verified.** With Whisper stalled and 100 submissions, eight chunks waited and one result described the 91 rejected chunks. A blocked UI recovered all its committed captions in order. Q2 adds a separate catch-up buffer once the oldest waiting audio reaches 60 seconds. A job ledger (B) remains an option for more detailed recovery.
 
-### Q2. Budget by audio time, bytes and age — P1 / M
+### Q2. Budget by audio time, bytes and age — Implemented
 
-- **Observed:** eight waiting ASR jobs could represent eight short utterances or up to eight 60-second chunks. A job-count cap does not describe the user's waiting time.
-- **Ways:** A) fixed count plus audio-seconds cap; B) cap estimated processing backlog; C) selectable freshness-versus-completeness policies.
-- **Recommend:** A and visible oldest-job age first. Keep conservative fixed limits on this PC; automatic RAM-based adaptation stays deferred. Show exactly which audio/text was skipped. Test mixed chunk lengths and a producer that is consistently faster than inference.
+- **Catch-up.** When the oldest waiting chunk reaches 60 seconds since its audio ended, the next Whisper job is the newest available. New arrivals can replace that candidate while the active job finishes. Whisper processes older retained chunks from oldest to newest whenever the live queue is clear.
+- **Limits.** The app holds up to 32 deferred chunks, 120 seconds of audio and 8 MiB in memory. It marks speech that exceeds those limits as skipped. **Skip remaining** cancels both queues. The performance summary shows deferred chunks, their total duration and their audio ranges.
+- **Display.** Backfilled captions appear at their original timestamps. The overlay stays on the latest speech. Real-device latency, game impact and model quality still need measurement. Recognition worker · [Measurement plan](TODO_improvement-metrics.md)
 
 ### Q3. Use stable job IDs and avoid blocking on optional speaker work — P0–P1 / M
 
-- **Observed:** matching uses `(start_sample, end_sample)` keys; a missing speaker result blocks ordered submission. Results do not carry a durable session/job identity through every stage.
+- **Implemented.** The live path matches a chunk by its start and end sample within a session. SQLite assigns the original a message ID. Translation and speaker updates use that ID, so a slow speaker cannot delay the original or its translation.
 - **Ways:** A) `(session_id, generation, job_id)` with bounded join deadlines; B) original caption first, then speaker/translation updates; C) a job table with independently completed stage fields.
-- **Recommend:** A immediately, B+C as a later coordinated change. A speaker timeout becomes Unknown, not a lost caption. Tests must reject stale-session events and duplicate delivery without changing caption order.
+- **Remaining.** Carry the originating session or capture generation on worker events. Live callbacks currently look up the active session at delivery time. Test stale callbacks after restart, duplicate originals and speaker results that never arrive.
 
-### Q4. Do not call external code while holding ordering locks — P0 / M
+### Q4. Do not call external code while holding ordering locks — Implemented
 
-- **Observed/risk:** recognition/translation completion invokes downstream callbacks under result locks; the speaker join calls translation submission while holding its join lock.
-- **Ways:** A) collect ready results under the lock, dispatch afterward; B) a single serialized result-dispatch worker; C) immutable events handled by the application controller.
-- **Recommend:** A with one ordered dispatcher where necessary. Simply releasing the lock is insufficient if competing callers can then reorder emissions. Test re-entrant callbacks, cancellation racing completion and intentionally slow consumers.
+- Recognition and combined translation preserve delivery order with one caller draining ready results outside each worker's ordering lock. Speaker joining releases its lock before saving captions, delivering speaker updates or submitting translation.
+- A speaker result can arrive during an original's save. The pipeline holds that result until the original has reached the history service, then delivers it to the same caption.
+- Tests exercise admission during a slow callback and speaker delivery during a blocked original save. Q3 still covers stale callbacks across conversations.
 
 ### Q5. Treat cancellation as a session policy — P1 / M
 
-- **Observed:** recognition remembers a cancellation request; translation and speaker cancellation mainly drain their current queues. Later upstream completion can still produce new downstream work.
+- **Implemented for translation.** Stop normally finishes accepted work. **Translate later** finishes accepted speech, lets the active translation finish, and leaves other eligible captions pending. A full live translation queue also leaves the original pending for later. **Skip remaining** cancels queued work and skips translation for captions recognized after the click.
 - **Ways:** A) shared cancellation token for the pipeline; B) generation-based rejection at every stage; C) a central ledger that marks pending stages cancelled and handles active completion.
-- **Recommend:** A+B. Define whether the current original caption is kept without translation after Skip remaining. Test repeated Skip, late ASR completion, future translation admission, exactly-once warnings and counters that never go negative.
+- **Remaining:** verify repeated Skip and speaker queue behavior. Continue testing late worker results, warnings, and counters across stages.
 
 ### Q6. Preserve timeline gaps when audio is dropped — P1 / M
 
-- **Observed:** capture frames carry `captured_at`, but VAD offsets advance from processed samples. Dropped frames can compress time and join audio that was not adjacent.
-- **Ways:** A) sample sequence numbers plus explicit gap events; B) capture-clock mapping to a monotonic session clock; C) both audio-time and wall-time ranges in each segment.
-- **Recommend:** A+C. Reset VAD/resampler state at a real discontinuity, record the gap and preserve pause boundaries. Test overflow during a word, sample-rate changes and clock changes; do not manufacture continuous speech across missing audio.
+- **Implemented A+B+C.** Both audio queues number submissions and track their positions on the session timeline, including dropped frames. The resampler and speech detector start fresh at applicable discontinuities. The capture clock uses monotonic elapsed time and sample counts, with a fixed UTC anchor for the conversation. History saves caption and gap ranges, and shows dropped audio separately from Pause and Resume.
+- **Verified.** Tests cover a drop before resampling, a drop between speech blocks, a dropped tail after Resume and saved timing. Run the same checks with real Windows audio. Loopback block times are estimated at read completion because the current adapter supplies audio blocks without device timestamps.
 
 ### Q7. Give queues explicit lifecycle and admission validation — P2 / S–M
 
@@ -186,19 +128,21 @@ Sources: [audio queue](app/core/queues.py), [recognition](app/speech/recognition
 - **Ways:** A) add close/drain semantics and validate before allocation; B) typed sentinels; C) a bounded ring buffer with explicit producer/consumer ownership.
 - **Recommend:** A first. Validate finite positive limits/rates and mono shape, retain safe ownership of callback buffers, and make closure wake waiting consumers. Benchmark before replacing the queue with a more complex ring buffer.
 
-## 6. Audio capture and preparation
+## 5. Audio capture and preparation
 
-Sources: [devices](app/audio/devices.py), [loopback](app/audio/loopback.py), [microphone](app/audio/microphone.py), [resampling](app/audio/processing.py).
+Sources: devices, loopback, microphone, resampling.
 
 ### A1. Make device identity reliable — P1 / M
 
-- **Observed:** microphone backend aliases use name heuristics; ASCII-only normalization can mishandle non-Latin names. Two devices can share a name, and Qt/PortAudio names may differ.
+- **In place.** Refresh keeps a playback device by its endpoint ID. Microphone selection and settings use the normalized device name and host API, so they can survive a PortAudio index change. Microphone disconnect checks use device descriptions from Qt.
+- **Remaining.** PortAudio groups microphone aliases with ASCII-only name matching. Identical names and different descriptions across Qt and PortAudio can give an ambiguous or wrong match. Playback restore can also use a saved name when the endpoint ID is unavailable.
 - **Ways:** A) Unicode-safe matching with ambiguous-match rejection; B) Windows endpoint IDs as the primary identity; C) one backend for discovery and capture.
 - **Recommend:** A now, evaluate B. Keep the current selection when still connected; clearly announce a fallback. Test identical names, renamed devices, accented/non-Latin names, changed indices and no default endpoint.
 
 ### A2. Refresh devices without global backend disruption — P1 / M
 
-- **Observed:** microphone Refresh calls private PortAudio terminate/initialize functions; current UI guards help but do not make a process-global reset intrinsically safe.
+- **In place.** Microphone refresh wraps the private PortAudio terminate and initialize calls in one helper. The capture controls allow a refresh when idle or after an error once capture has been released. Device changes can defer refresh until Stop. Computer-audio refresh re-queries the playback endpoints through SoundCard.
+- **Remaining.** The PortAudio reset affects the entire app process. The helper checks whether the private functions are callable. Device discovery still runs on the GUI thread, and bursts of device-change notifications can trigger repeated queries.
 - **Ways:** A) encapsulate/version-check the reset and require no live streams; B) discover via stable Windows endpoint APIs; C) isolate discovery/capture in a helper process.
 - **Recommend:** A with lifecycle tests, then B if needed. Debounce device-change bursts and keep discovery off the GUI thread. Test connect/disconnect while starting, pausing and stopping—not only while idle.
 
@@ -210,7 +154,7 @@ Sources: [devices](app/audio/devices.py), [loopback](app/audio/loopback.py), [mi
 
 ### A4. Keep callback work small and predictable — P2 / M
 
-- **Observed:** callbacks downmix, copy, calculate level and call notification paths. The level is already throttled to 20 Hz, which should be preserved.
+- **Current.** Capture uses a view for a single channel and averages multichannel blocks. The queue owns a read-only copy. Callbacks also calculate the level and notify consumers. The level is already throttled to 20 Hz, which should be preserved.
 - **Ways:** A) move remaining nonessential work to a processing worker; B) preallocated audio blocks; C) a native ring-buffer capture helper.
 - **Recommend:** measure callback duration/allocation first, then A. Do not remove necessary copies of driver-owned memory. Rate-limit warnings outside the callback. Test CPU load, overflow and buffer reuse to catch corruption as well as speed regressions.
 
@@ -238,9 +182,9 @@ Sources: [devices](app/audio/devices.py), [loopback](app/audio/loopback.py), [mi
 - **Trade-offs:** preprocessing can suppress useful speech or change speaker signatures; another model adds latency and packaging work. Computer media may already be processed.
 - **Recommend:** A as default. Compare raw/processed versions of the same approved noisy clips, and evaluate VAD, ASR and identity errors together. If separate ASR/speaker preprocessing is used, version both and retain identical timeline mapping. [RNNoise project](https://github.com/xiph/rnnoise)
 
-## 7. Voice activity detection and chunking
+## 6. Voice activity detection and chunking
 
-Sources: [VAD](app/speech/vad.py), [VAD diagnostic](app/diagnostics/vad_evaluation.py).
+Sources: VAD, VAD diagnostic.
 
 ### V1. Separate utterance boundaries from maximum length — P1 / M
 
@@ -256,13 +200,13 @@ Sources: [VAD](app/speech/vad.py), [VAD diagnostic](app/diagnostics/vad_evaluati
 
 ### V3. Warm VAD without carrying speech state across pauses — P1 / M
 
-- **Observed:** the VAD factory reloads on worker restart, including resume; other model workers remain alive across pause.
-- **Ways:** A) keep the loaded model and reset only stream state; B) prepare a fresh detector before resume; C) keep the VAD worker alive with pause/reset commands.
-- **Recommend:** benchmark A against C. Readiness must be visible before capture, with no unexplained cold-start drop. Test that an unfinished utterance is finalized once and a resumed utterance does not inherit the previous stream's hidden state.
+- **Current.** R3 implements option B. Resume prepares a fresh speech detector before opening the device. Whisper stays loaded across Pause.
+- **Alternatives.** A) Keep the loaded detector and reset its speech state. C) Keep the VAD worker running and give it explicit pause and reset commands.
+- **Recommend.** Measure the current Resume delay before comparing A and C. Check that the app finishes the last utterance once and resets speech state on Resume.
 
 ### V4. Reduce repeated array assembly only after profiling — P2 / M
 
-- **Observed:** VAD concatenates pending samples repeatedly and assembles segment-part lists. Slices can retain larger backing arrays.
+- **Observed.** At a forced split, the VAD loop concatenates the segment parts, then `_emit_segment` concatenates a one-item list containing the split audio. At 16 kHz, a 30-second float32 chunk copies about 1.83 MiB a second time. Measure allocations per forced split and compare passing the assembled slice directly. Verify identical samples and ownership across the next callback.
 - **Ways:** A) consume chunks with a small leftover buffer; B) preallocated bounded rolling storage; C) reusable owned segment blocks.
 - **Recommend:** A first if allocations are significant. Verify exact speech samples, min/max lengths, partial final windows and read-only output ownership. A clever buffer that alters audio boundaries is worse than a few extra copies.
 
@@ -280,9 +224,9 @@ Another comparison candidate is WebRTC VAD: its binary speech decisions and fram
 - **Ways:** A) labelled French/English fixtures with expected intervals; B) recorded, consented examples from the actual devices; C) a broader public licensed test corpus.
 - **Recommend:** A+B. Measure missed speech, false speech, onset/end error and unnecessary ASR jobs. Include breaths, laughs, whispering, music with vocals, game dialogue, noise bursts and speech shorter than the current 200 ms minimum.
 
-## 8. Speech recognition
+## 7. Speech recognition
 
-Source: [recognition worker](app/speech/recognition.py).
+Source: recognition worker.
 
 ### M1. Tune one Whisper worker for the current PC — P1 / M
 
@@ -292,15 +236,15 @@ Source: [recognition worker](app/speech/recognition.py).
 
 ### M2. Compare speech models without changing the app — P2 / M
 
+- **Benchmark on this PC.** Compare the current multilingual Whisper `small` with multilingual `base` on the same French and English clips. Use the same chunk limit and language settings for each comparison. Measure time to the original caption, queue buildup, and errors in names, numbers and accented speech. Try multilingual `tiny` if `base` still takes too long. Use the results to decide whether to offer a lower-CPU model option.
 - **Ways:** A) current multilingual small; B) multilingual base/tiny for a lower-cost mode; C) a different engine such as quantized whisper.cpp or a suitable streaming sherpa-onnx model.
 - **Trade-offs:** smaller models may lose names/accents; a different runtime changes deployment and may not be faster here; language-specific streaming models change automatic-language behavior.
 - **Recommend:** a common recognizer interface and a fixed French/English benchmark before selecting anything. Do not pick an English-only model for the bilingual default. Upstream benchmark numbers are not this PC's results. [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
 
 ### M3. Show ready original text sooner — P1 / L
 
-- **Observed:** the final bubble waits for speaker joining and translation, even when ASR has finished.
-- **Ways:** A) keep the current single-final-result contract but improve timings; B) persist/display a final original caption, then attach translation and speaker outcomes; C) add revisable streaming previews before the final original.
-- **Recommend:** B after stable job IDs and database update semantics. This is different from manual text editing. A stable message ID prevents duplicate bubbles; pending translation must not be shown as failed. C remains separate future work with no saving/translating every preview revision.
+- **Implemented:** save and show each original when Whisper finishes. The translation and speaker label update the same saved message and bubble as they arrive. Pending translations have their own status.
+- **Future option:** add a streaming preview before the final original. Save and translate the final original once.
 
 ### M4. Retain useful recognition metadata — P1 / M
 
@@ -320,15 +264,14 @@ Source: [recognition worker](app/speech/recognition.py).
 - **Ways:** A) lazy warm model reuse; B) explicit unload after idle time; C) isolated long-lived inference process with a memory budget.
 - **Recommend:** compare A+B with the current cold-start path. Ensure no prompts, speaker state or pending jobs leak into the next session. Record cold/warm load time, resident memory and repeated-start stability before making reuse the default.
 
-## 9. Translation
+## 8. Translation
 
-Source: [translator](app/translation/translator.py).
+Source: translator.
 
 ### T1. Separate display choice from processing choice — P2 / M
 
-- **Observed:** Original only changes display, not whether translation runs. That is valid behavior, but it does not save CPU.
-- **Ways:** A) retain display-only modes and explain them; B) a separate Translate on/off setting; C) on-demand translation of saved original text.
-- **Recommend:** A now, B as an explicit opt-in processing choice. Do not silently change display mode into a data-loss policy. With C, keep model/version provenance and mark which messages are not yet translated.
+- **Implemented.** The **Original only** display mode still runs live translation. After capture stops, open a saved conversation and choose **Finish pending translate captions** to translate pending or failed French or English captions locally. This works after an app restart. Completed and explicitly skipped translations stay out of the retry queue.
+- **Remaining:** a separate Translate on/off setting and translation model provenance.
 
 ### T2. Handle long text and translation failures deliberately — P1 / M
 
@@ -338,7 +281,7 @@ Source: [translator](app/translation/translator.py).
 
 ### T3. Strengthen language routing without duplicating existing work — P1 / S–M
 
-- **Already implemented:** French/English gate and original-only output for other languages.
+- **Already implemented.** Live translation uses a shared language helper to normalize case and hyphenated regional codes. French and English route to the opposite language. Other detected languages keep their original captions.
 - **Ways:** A) central normalized language-code parser, including regional forms; B) explicit supported-pair registry; C) confidence-aware routing with user confirmation when ambiguous.
 - **Recommend:** A+B. The current hyphen split does not cover every possible code form; define supported forms rather than guessing. Test `fr`, `en`, regional codes, unknown/empty values and low confidence. Unsupported is a normal status, not a model failure.
 
@@ -353,9 +296,9 @@ Source: [translator](app/translation/translator.py).
 - **Trade-offs:** A is simpler to test; B shares a language interface but can cost more memory; C adds prompt/output-control and hallucination risks and is not justified for this PC now.
 - **Recommend:** A when Vietnamese is actually scheduled. Verify language coverage, conversion support and redistribution terms per model. For example, NLLB-200-distilled-600M lists a non-commercial licence; it is not a drop-in unrestricted product choice. [Model card](https://huggingface.co/facebook/nllb-200-distilled-600M)
 
-## 10. Speaker detection and remembered people
+## 9. Speaker detection and remembered people
 
-Sources: [live identification](app/speakers/identification.py), [offline diarization](app/speakers/diarization.py), [speaker model notes](app/speakers/MODELS.md), [people manager](app/ui/people_dialog.py).
+Sources: live identification, offline diarization, speaker model notes, people manager.
 
 ### S1. Separate mixed-speaker chunks from simultaneous speech — P1 / M
 
@@ -417,27 +360,26 @@ Sources: [live identification](app/speakers/identification.py), [offline diariza
 - **Trade-offs:** larger/different models can add CPU, RAM and dependencies; benchmark results on VoxCeleb do not establish accuracy on French game/video audio. Saved embeddings and thresholds are not interchangeable between models.
 - **Recommend:** A first; B/C only on a held-out same/different-speaker set covering both languages and devices. Apply S6's compatibility rules and measure false identity assignments before replacing the default. [SpeechBrain model card](https://huggingface.co/speechbrain/spkrec-ecapa-voxceleb)
 
-## 11. Database, history and privacy
+## 10. Database, history and privacy
 
-Sources: [database repository](app/history/database.py), [history/display integration](app/ui/main_window.py). SQLite remains a good fit for a local single-user application; a database server is not needed to solve the following issues.
+Sources: database repository, history/display integration. SQLite remains a good fit for a local single-user application; a database server is not needed to solve the following issues.
 
-### D1. Make a failed history write impossible to overlook — P0 / M
+### D1. Make a failed history write impossible to overlook — Implemented
 
-- **Observed:** `_save_caption_to_history()` catches a write failure, sets a status message and returns; the caption is still displayed. There is no retry record or persistent unsaved indicator. Later status updates can hide the failure.
-- **Ways:** A) bounded retry buffer and an unsaved badge; B) durable text-result journal before updating views; C) stop/pause admission when persistence cannot succeed.
-- **Recommend:** A+C, evaluating B for crash recovery. Distinguish processed from saved. Never promise recovery after a crash if text exists only in memory. Test disk full, read-only storage, locks and failed final session updates.
+- **A+C.** A live history write failure stops new audio and drains accepted work. Unsaved originals show a badge and a conversation banner stays visible while any history changes need saving.
+- **Retry.** After Stop, **Retry saving history** writes up to 64 retained changes in the background. Originals and their dependent updates stay tied to their original conversation. Failed audio-gap and session-end writes can also be retried. The banner counts writes the buffer could not hold.
+- **Limit.** The retry buffer is held in memory while the app is open. A durable journal (B) remains future work for crash recovery.
 
-### D2. Store one caption atomically and idempotently — P0 / M
+### D2. Store one caption atomically and idempotently — Implemented
 
-- **Observed:** speaker upsert, signature update and message insert use separate transactions. A failure can leave partial state; messages have no unique pipeline job key to prevent duplicates.
-- **Ways:** A) a repository `save_caption()` transaction; B) unit-of-work around existing repository methods; C) versioned message/upsert commands keyed by session/job ID.
-- **Recommend:** A+C. Include provenance and a clear original/translation/speaker status. Test failure between every write and duplicate result replay; either the complete intended change commits or it rolls back safely.
+- **A and stable keys from C.** The repository saves a caption and its available speaker details in one transaction. A late speaker result saves its assignment and voice signatures in one transaction as well.
+- **Replay.** The existing session and chunk key returns the saved caption on repeat. A repeated result preserves its saved speaker and completed translation. Retry reuses the same key and conversation, with no schema change.
+- **Alternative B.** Use a shared transaction across existing repository calls if future features need to group more kinds of writes.
 
-### D3. Guard migration before modifying the database — P0 / M
+### D3. Create and validate the current database schema — Implemented
 
-- **Observed/risk:** initialization calls `_create_schema()` before checking the stored version and before pre-migration backup. Migration scripts and version updates are not one clearly explicit atomic boundary. A newer database can be touched before rejection.
-- **Ways:** A) read-only version inspection, backup, then explicit migration transaction; B) migrate a validated copy and replace only after success; C) a small migration framework with equivalent guarantees.
-- **Recommend:** A for this schema. Understand `executescript()` transaction behavior rather than assuming a surrounding context manager makes every step atomic. Test real old-schema fixtures, future versions, duplicate session labels and interruption between schema/version changes. [Python sqlite3](https://docs.python.org/3.12/library/sqlite3.html)
+- **Current.** The app creates schema v5 in one transaction on a fresh database. It checks an existing file's schema version before running schema or journal setup. Older, newer and unrecognized schemas raise an error.
+- **Coverage.** Fresh database tests cover search, capture timestamps, audio gaps and pending translation. Compatibility tests verify that rejected files retain their contents.
 
 ### D4. Define durability and integrity guarantees — P1 / M
 
@@ -447,21 +389,21 @@ Sources: [database repository](app/history/database.py), [history/display integr
 
 ### D5. Move slow history work off the GUI thread — P1 / M
 
-- **Observed:** search, full loads, writes, backup and VACUUM are synchronous. One locked connection serializes access even though cross-thread use is allowed.
+- **Partly implemented through Q1, D6 and U9.** Live caption callbacks and saved translation use a shared writer. Search, conversation pages and caption recovery use a background reader. Maintenance runs on the GUI thread. Backup is a synchronous repository API.
 - **Ways:** A) a dedicated database worker owning its connection; B) one writer and short-lived/read-only reader connections; C) asynchronous repository API with cancellable paged requests.
 - **Recommend:** A with C-shaped commands, then B if measured contention warrants it. Preserve save-before-success acknowledgements. A cancelled search must not overwrite a newer selection. Test a slow disk/large history while audio results arrive.
 
-### D6. Page queries and debounce search — P1 / M
+### D6. Page queries and debounce search — Implemented A and C
 
-- **Observed:** session/message queries fetch every row; sidebar refresh can query all sessions and filtered sessions, including preview/count subqueries. Search triggers on every keystroke.
-- **Ways:** A) short search debounce plus indexed keyset pagination; B) session summary fields maintained transactionally; C) incremental models with background queries and cached pages.
-- **Recommend:** A+C before denormalizing counts. Measure query plans using representative data, not only one session with 2,000 messages. Test many sessions, 10,000+ messages, punctuation, accents, non-Latin text and concurrent arrivals; keep all saved records accessible.
+- The sidebar waits 250 ms after typing stops, then reads up to 80 conversations in the background. Scrolling to the end loads the next page. Search checks all saved caption text, including captions whose pages have yet to load.
+- Opening a conversation reads the latest 64 captions and timeline events. Scrolling up loads older pages and keeps the same caption in view. The app caches up to 12 recent pages and invalidates affected pages when history changes. A delayed result cannot replace a newer selection.
+- SQLite uses indexes for the session and timeline cursors. The separate on-disk read connection lets browsing and live saves proceed independently. Transactional summary fields (B) remain an option if the sidebar needs further tuning. Database queries · Background reader
 
 ### D7. Store event time separately from processing time — P1 / M
 
-- **Observed:** message `created_at` is assigned when translation reaches the UI, while pause/resume events are written at control boundaries. Backlogged pre-pause speech can appear after a Resume divider on reload; timestamps have only second precision.
+- **A and C implemented.** History stores capture start and end, caption completion, translation completion and the time the original was prepared for saving. Workers capture completion times before handing results to history. Saved translations completed later record their own completion time. The chat uses capture time to position captions around Pause, Resume and audio gaps. Earlier captions keep their original timestamps and have empty completion fields.
 - **Ways:** A) store capture range, finalized time and saved time; B) a session event sequence ordering all timeline entries; C) map audio offsets to pause-aware wall time.
-- **Recommend:** A+B with C where a wall clock is needed. Test delayed translation across pause/resume, multiple events in the same second, time-zone/DST changes and dropped audio. Never sort speech history solely by model completion time.
+- **Remaining.** Evaluate a shared event sequence and measure when the results become visible (O1). Verify ordering across Pause and Resume with delayed recognition and real devices.
 
 ### D8. Keep schema fields meaningful and relationships valid — P1–P2 / M
 
@@ -471,53 +413,64 @@ Sources: [database repository](app/history/database.py), [history/display integr
 
 ### D9. Improve backup, restore and maintenance UX — P1–P2 / M
 
-- **Current:** migration backups, backup API and maintenance exist, but there is no complete user-facing backup/restore workflow. Maintenance can run while paused inference is still producing results.
+- **Current.** The backup API and maintenance tools are available. A user-facing restore workflow remains open. Maintenance can run while paused inference is still producing results.
 - **Ways:** A) background consistent backup with progress; B) verified restore into a separate file with original retained; C) scheduled/size-based maintenance only when safe.
 - **Recommend:** A+B, with maintenance gated on actual outstanding work. Do not copy only the main SQLite file while an active WAL holds changes. Check destination overwrite races, free space, partial backup cleanup, checkpoint effects and restore integrity. [SQLite backup API](https://www.sqlite.org/backup.html)
 
-### D10. Protect against a second app instance — P0 / M
+### D10. Protect against a second app instance — Implemented
 
-- **Risk:** each new MainWindow calls `recover_interrupted_sessions()` for all live/paused sessions. With two app instances on one database, the second can mark the first instance's session incomplete.
-- **Ways:** A) single-instance lock keyed by database path; B) owner IDs with leases/heartbeats and scoped recovery; C) separate explicitly selected workspaces/databases.
-- **Recommend:** A for this desktop prototype; B only if multi-instance support is intended. Test two processes starting together, stale locks after a crash, two different databases and safe handoff to the existing window.
+- The app acquires a lock on the resolved history path before opening it or recovering unfinished sessions. A second instance sees a message if the file is in use. Different history files can be opened independently.
+- Tests cover a lock owned by another process, recovery after that process exits without unlocking, and reopening after a normal Close.
 
 ### D11. Give voice data and transcripts an explicit privacy policy — P1–Future / M–L
 
-- **Observed:** local storage is not automatically encrypted. Session voice signatures persist even without cross-session approval; migration backups also retain old data.
+- **Observed.** Local storage uses standard SQLite. Session voice signatures persist for the saved conversation. Database backups can also contain transcripts and voice signatures.
 - **Ways:** A) clear retention/delete scopes and restricted filesystem permissions; B) encrypt selected voice fields with a user-bound OS mechanism; C) whole-database encryption with backup/key recovery designed alongside it.
 - **Recommend:** A now. Evaluate B/C against an actual threat model; a same-user malicious process is a different threat from someone copying a disk. DPAPI is user/machine-bound by default and complicates portability. No secure-erasure promise for SSDs/backups. [Microsoft DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
 
-## 12. UI, chat, overlay and accessibility
+### D12. Protect pending history when the user closes the app — Implemented
 
-Sources: all files under [app/ui](app/ui), especially [chat view](app/ui/chat_view.py), [sidebar](app/ui/history_sidebar.py), [overlay](app/ui/caption_overlay.py) and [finishing dialog](app/ui/finishing_dialog.py).
+- **Close** waits for capture to drain, then offers **Retry**, **Keep open** or **Discard** when history changes are pending. A successful retry completes the close. A failed retry leaves the app open and shows the remaining count.
+- Tests cover a locked file when closing during capture, a failed retry followed by recovery, and explicit discard. A durable journal remains a future option for recovery after a crash.
+
+### D13. Let independent history retries finish — P1 / M
+
+The retry worker stops at the first SQLite error. That makes sense for a database-wide lock or full disk. One record with a permanent constraint error can also hold back another conversation on every click. Retry worker
+
+- **Ways.** A) stop the pass on database-wide failures and isolate failed caption keys on record errors. B) let the user retry one affected conversation at a time.
+- **Verify.** Fail an original in conversation A and queue a valid caption in B. B should save, A and its dependent updates should remain visible for retry, and repeating Retry should create zero duplicate messages.
+
+## 11. UI, chat, overlay and accessibility
+
+Sources: all files under app/ui, especially chat view, sidebar, overlay and finishing dialog.
 
 ### U1. Render only the message rows that are needed — P1 / L
 
-- **Observed:** each caption creates a frame, labels, layout and row widget. Every saved message is rebuilt when a conversation is loaded; display-mode changes visit all bubbles.
+- **Current.** D6 creates widgets as pages load. Each loaded caption keeps its frame, labels and layout until you switch conversations. Display-mode changes visit every loaded bubble.
 - **Ways:** A) page a limited widget window; B) `QListView` with a `QAbstractListModel` and painted delegates; C) Qt Quick/QML ListView with item reuse.
 - **Recommend:** B for the current Widgets app. Preserve selectable text, wrapping, context menus, keyboard access and variable row heights. Validate 10,000-message browsing, memory and p95 scrolling latency. [Qt model/view](https://doc.qt.io/qt-6/model-view-programming.html), [QML ListView](https://doc.qt.io/qt-6/qml-qtquick-listview.html)
 
 ### U2. Preserve the reader's position by message identity — P1 / M
 
-- **Current:** manual Refresh preserves pixel positions, and auto-follow occurs near the bottom. Renaming/remembering and other reloads do not consistently preserve the same reading anchor.
+- **Current.** Paging and live history refresh keep a visible row and its pixel offset while inserting or updating rows. Auto-follow works near the bottom. Preserving the same position after switching conversations or changing text size remains open.
 - **Ways:** A) preserve first visible message ID plus pixel offset; B) incremental row updates rather than full reloads; C) per-conversation scroll/unread state.
 - **Recommend:** A+B. Test refresh while new rows arrive, changing font/display mode, speaker renaming, switching conversations and loading older pages. Keep To bottom, and optionally show a new-message count instead of moving a user who is reading earlier text.
 
 ### U3. Bound work per GUI update — P1 / M
 
-- **Observed:** `_drain_queued_captions()` consumes everything in one call; each result performs database and widget work. A backlog can monopolize the event loop.
+- **Partly implemented through Q1, D6 and U9.** The GUI applies live results in batches of 32. The reader pages saved discussions and prioritizes visible changes during recovery. Stop drains the final notifications. Measure the layout cost when many pages are open and consider a per-update time budget.
 - **Ways:** A) batch by a small time/row budget then reschedule; B) persist results in a worker and notify the UI of changed IDs; C) coalesce redundant wake-up signals.
 - **Recommend:** A+C first, B with D5. Final Stop must still acknowledge all accepted results, not discard the tail because a batch limit was reached. Test a burst of hundreds of results while clicking Pause, Refresh and Close.
 
 ### U4. Make the layout responsive before adding more controls — P1–P2 / M
 
-- **Observed/historical:** many fixed horizontal control rows, minimum widths and group-box dimensions leave limited room on small/high-DPI screens. Previous overlap/button-clipping reports are documented in the conversation history.
+- **Observed.** Fixed control rows, minimum widths and group-box dimensions can clip buttons on small or high-DPI screens.
 - **Ways:** A) move advanced controls to a collapsible settings panel; B) responsive tabs/drawer and compact toolbar; C) full chat-first UI redesign.
 - **Recommend:** A now; C only after core validation. Keep the requested taller capture buttons. Test minimum window size, 125/150/200% scaling, long translated labels, large fonts and laptop resolutions; do not judge layout only at 1050×760.
 
 ### U5. Make processing states obvious and actionable — P1 / M
 
-- **Observed:** status-bar messages overwrite each other, unsupported/empty/warning captions can look alike, and queue estimates cover recognition/translation but not every stage.
+- **Partly implemented.** Bubbles can show pending, failed and skipped translations. Saved conversations offer a retry for pending or failed captions. Status-bar messages can still overwrite save errors, and the Stop estimate covers recognition and translation.
 - **Ways:** A) persistent stage/status badges and a small issue panel; B) a task drawer with progress and Retry; C) inline message states for saved/pending/failed/skipped results.
 - **Recommend:** A+C. Show warm-up, capture paused, processing backlog, unsaved history and unavailable model distinctly. Estimate using stage-aware recent timings, label it approximate, and show a stall instead of an endless confident ETA. Do not add a meaningless Keep waiting action back.
 
@@ -535,13 +488,20 @@ Sources: all files under [app/ui](app/ui), especially [chat view](app/ui/chat_vi
 
 ### U8. Add correction/export features with clear data semantics — Future / M–L
 
-- **Current:** captions are final model outputs; Clear screen is not Delete history. Export and manual corrections remain future features.
+- **Current.** Captions show final model outputs. Export and manual corrections remain future features.
 - **Ways:** A) export saved original/translation as text/Markdown; B) versioned user edits and speaker reassignment; C) SRT/VTT export once capture timing/gaps are trustworthy.
 - **Recommend:** A before B/C when scheduled. Retain original machine text and an edit marker; decide whether editing original text triggers retranslation. Exports must not silently replace unsupported-language text or use model-completion timestamps as subtitle timing. Test round trips and deletion boundaries.
 
-## 13. Configuration, installation and dependencies
+### U9. Reload only the changed caption ranges — Implemented A, B and C
 
-Sources: [requirements](requirements.txt), [development requirements](requirements-dev.txt), [settings](app/ui/overlay_settings.py), [README](README.md), [entry point](app/main.py).
+- **A.** When the display queue fills, the service keeps up to 128 distinct changed message IDs. It groups adjacent IDs before querying SQLite.
+- **B.** The app refreshes visible captions and the overlay first. Off-screen rows refresh when they come into view. Pages read later use the saved data. Refresh preserves the reading position.
+- **C.** If changes exceed the ID limit, the app keeps the affected range. New captions can be recovered in batches of 32. Existing captions in the range refresh as they come into view.
+- A 10,000-caption test verifies that widely spaced changes do not cause the app to fetch the intervening captions. A separate test checks batch recovery and order when the display queue fills. Widget reuse for pages already browsed is tracked under U1. Result delivery · History rendering
+
+## 12. Configuration, installation and dependencies
+
+Sources: [requirements](requirements.txt), [development requirements](requirements-dev.txt), settings, [README](README.md), entry point.
 
 ### C1. Make a fresh environment reproducible — P1 / M
 
@@ -557,7 +517,7 @@ Sources: [requirements](requirements.txt), [development requirements](requiremen
 
 ### C3. Provide useful preflight and first-run guidance — P1 / M
 
-- **Observed:** the README gives model locations but not a complete install/conversion procedure. Start can discover missing assets only after capture begins.
+- **Current.** The README lists model locations. Start prepares Whisper and VAD before accepting audio. Translation loads each direction on demand, so a missing translation model can surface later. A complete installation and conversion guide is still needed.
 - **Ways:** A) a read-only diagnostic command and exact manual setup guide; B) a first-run readiness screen with actionable errors; C) resumable downloader/installer with checksum and extraction safeguards.
 - **Recommend:** A+B now; C belongs with future installation work. Distinguish missing optional speaker models from required speech/translation assets. Check device permission, path writability and disk space. Never download silently during offline operation.
 
@@ -578,13 +538,13 @@ Sources: [requirements](requirements.txt), [development requirements](requiremen
 - **Ways:** A) documented project-local environment; B) one-folder Windows package with external model/data directories; C) installer or portable distribution with validated model bundles.
 - **Recommend:** A until runtime gates pass, then compare B/C. Evaluate PyInstaller versus another supported packager using the same smoke tests rather than assuming one solves native crashes. Keep history outside replaceable application files; preserve backups/settings on upgrade and uninstall unless the user chooses deletion. Test clean Windows, offline startup, model licences, signatures and rollback. No packaging files are added by this plan.
 
-## 14. Performance measurements, logs and diagnostics
+## 13. Performance measurements, logs and diagnostics
 
-Sources: [performance counters](app/core/performance.py), [logging](app/core/log_setup.py), worker statistics and both diagnostic modules.
+Sources: performance counters, logging, worker statistics and both diagnostic modules.
 
 ### O1. Measure delay from sound to visible text — P1 / M
 
-- **Observed:** current timing mostly measures model calls and whole-process averages, not capture→queue→recognition→translation→save→render delay.
+- **Observed.** The app logs model timings. End-to-end measurements still need two milestones per message ID: sound to visible original, and visible original to displayed translation. Measure offline retries separately from live latency.
 - **Ways:** A) monotonic timestamps on every job/stage; B) a bounded local event trace; C) a profiling session with a sampling profiler plus application counters.
 - **Recommend:** A and a small bounded trace. Report median/p95, queue age, model load, database latency and render time separately. Avoid logging transcript content. Test metrics against an injected clock so waiting is not accidentally counted as inference.
 
@@ -614,13 +574,13 @@ Also separate overload skips, user cancellations, unsupported languages, Unknown
 - **Ways:** A) CLI options for input/config/output plus explicit format checks; B) reusable replay engine used by diagnostics and tests; C) a benchmark dashboard later.
 - **Recommend:** A+B. Include fixture source/licence/hash and actual configuration in results. Handle missing input, unsupported WAV, long files and cancellation cleanly. Do not overwrite user media, and keep synthetic test results separate from real-model results.
 
-## 15. Tests, CI and engineering quality
+## 14. Tests, CI and engineering quality
 
-Sources: [tests](tests), [fixtures](tests/conftest.py), [GitHub workflow](.github/workflows/tests.yml), [pytest configuration](pytest.ini).
+Sources: [tests](tests), fixtures, [GitHub workflow](.github/workflows/tests.yml), [pytest configuration](pytest.ini).
 
 ### X1. Separate fast logic tests from native/model tests — P1 / M
 
-- **Observed:** the 118-test suite has useful injected models/devices, but those doubles cannot expose WASAPI or real-model failures. The very large startup test file mixes many behaviors.
+- **Observed.** Lifecycle tests use simulated devices and models. Real WASAPI behavior and translation quality need separate coverage. The startup test file mixes several responsibilities.
 - **Ways:** A) unit/integration/UI/native/model test markers; B) small dedicated contract suites per adapter; C) a headless end-to-end replay harness.
 - **Recommend:** A+B, then C. Split `test_startup.py` by responsibility while preserving coverage. Keep PR tests quick/offline; run real-model checks manually or in a dedicated job with explicit assets. A mocked transcript is not a quality benchmark.
 
@@ -628,13 +588,13 @@ Sources: [tests](tests), [fixtures](tests/conftest.py), [GitHub workflow](.githu
 
 - **Observed:** many tests use polling, short timeouts and simplified monitors. The isolated direct-file startup subprocess has no timeout. Existing teardown correctly destroys Qt objects on the GUI thread and should be retained.
 - **Ways:** A) event/barrier-controlled workers and fake clocks; B) parameterized state-transition tests; C) property-based operation sequences with reproducible seeds.
-- **Recommend:** A+B. Cover callback exception, model-load race, lost speaker result, queue overflow, blocked recorder, Stop during startup and late results after restart. Add bounded subprocess/test deadlines and diagnostics; do not merely increase sleeps until flakes disappear.
+- **Progress.** Controlled-delay tests cover capture and shutdown races, a slow speaker, and Stop while recognition and translation are active. An on-disk restart test checks that pending captions finish in the same bubbles and a failed translation can be retried.
+- **Next.** Callback exceptions, the speaker load race and queue overflow have regression coverage. Add tests for a missing speaker result, a callback crossing Stop/Start and a blocked history write under an ordering lock. Bound the direct-file startup subprocess wait.
 
-### X3. Test real storage failure and migration histories — P1 / M
+### X3. Test storage failures, schema checks and recovery — P1 / M
 
-- **Observed:** many tests use in-memory SQLite. The migration test simulates an old version by modifying a current database, which does not exercise every genuine old-schema difference.
-- **Ways:** A) checked-in minimal old-schema SQL fixtures; B) temporary on-disk failure-injection tests; C) disposable subprocess crash/restart tests.
-- **Recommend:** A+B, then C. Verify atomic save, actual migrations, future-version refusal without mutation, FTS updates/deletes, invalid relationships, multi-instance recovery, backups and locked/full storage. Never run destructive scenarios against `data/history.sqlite3`.
+- **Current.** Tests cover schema checks, reopening a backup, a real file lock at Stop, read-only writes, a simulated full disk, bounded retry, atomic rollback and duplicate caption replay.
+- **Remaining.** Use temporary on-disk files to test process interruption during a write, two instances sharing a file, and Close with pending writes. Check that related writes stay consistent and search reflects updates and deletions.
 
 ### X4. Build an accuracy and performance test set — P1 / M
 
@@ -653,11 +613,11 @@ Sources: [tests](tests), [fixtures](tests/conftest.py), [GitHub workflow](.githu
 - **Ways:** A) Ruff lint/format plus targeted type checking; B) strict interfaces and small manual refactors; C) coverage-assisted dead-code investigation.
 - **Recommend:** A+B incrementally, keeping tools local. Review unused imports, broad exception boundaries, object-typed signals, factory keyword compatibility and duplicated constants. Do not remove compatibility entry points, native lifetime guards, safe copies, diagnostics or tests simply to reduce lines. [Ruff](https://docs.astral.sh/ruff/)
 
-## 16. Documentation, repository and generated assets
+## 15. Documentation, repository and generated assets
 
 ### H1. Resolve stale or ambiguous project information — P1 / S
 
-- **Observed:** `PLAN.md` says current branch `feat/packaging`, while `.git/HEAD` says `develop`. It mixes implemented behavior, open validation and future work. README mentions speaker/diagram details without clickable destinations.
+- **Current.** The product plan lists release stages and the metrics sheet holds dated measurements. The local diagram needs a published or tracked destination before a fresh clone can link to it.
 - **Ways:** A) correct links and remove branch names that become stale; B) separate current architecture, roadmap and test evidence; C) keep a small decision log linked from PLAN.
 - **Recommend:** A+B with a short decision log. Preserve old test dates and limitations; do not relabel historical checks as current validation. Keep this file a proposal catalogue, not a second conflicting implementation status sheet.
 
@@ -665,7 +625,7 @@ Sources: [tests](tests), [fixtures](tests/conftest.py), [GitHub workflow](.githu
 
 - **Observed:** `.gitignore` excludes all `docs/`, including the diagram source and design guide. Local availability is not repository reproducibility.
 - **Ways:** A) track authored Markdown/builders/assets and ignore only generated outputs; B) publish generated SVG/DOCX as release artifacts; C) keep small generated assets tracked with a rebuild/check command.
-- **Recommend:** A plus a deliberate B/C choice. Do not commit caches, model weights or private history. Add link checks and preserve official logo provenance; changing ignore rules/tracking is later implementation, not done in this review.
+- **Recommend:** A plus a deliberate B/C choice. Do not commit caches, model weights or private history. Add link checks and preserve official logo provenance; choose the published destination before linking from the README.
 
 ### H3. Use one source for design documents and diagrams — P2 / M
 
@@ -679,7 +639,7 @@ Sources: [tests](tests), [fixtures](tests/conftest.py), [GitHub workflow](.githu
 - **Ways:** A) a dependency/model attribution manifest and chosen project licence; B) generated software bill of materials with periodic review; C) release-time licence verification as part of packaging.
 - **Recommend:** A now, B/C later. The project owner must choose the project's licence. Verify software and weight licences separately, including Qt distribution obligations, model conversions, sample audio and logos. Document supported Windows/Python/devices and known limits; do not assume “downloadable” means unrestricted redistribution.
 
-## 17. Larger architecture alternatives
+## 16. Larger architecture alternatives
 
 These options can be combined selectively. Their expected benefits are engineering hypotheses until measured. A rewrite is not automatically faster, more stable or smaller.
 
@@ -743,33 +703,24 @@ Two different changes: A) C# WPF/WinUI shell with a local engine; B) C++/Rust au
 
 ### Option 7 — Local job ledger and replayable text events
 
-Make a small persistent job/message ledger the source of truth for processing and presentation, instead of UI callbacks being the only place final results are saved.
+The current schema stores live chunk keys, translation state and capture ranges. A fuller ledger could also record interrupted stages and preserve finalized text if the GUI cannot write it.
 
 - **Ways:** current SQLite tables plus stable job/status columns; an append-only text event table with current-state projections; a small bounded durable outbox for finalized text.
 - **Benefits:** duplicate-safe delivery, late speaker/translation updates, stronger crash recovery and a UI that can reconnect/reload.
 - **Costs:** migrations, update ordering, compaction and additional storage semantics. Full event sourcing is probably excessive for today's app.
 - **Important limit:** without saved raw audio, a crashed unfinished recognition job cannot be replayed from audio after restart. Record its interrupted status; do not imply the ledger recreates missing sound.
-- **Choose when:** staged message delivery/recovery is implemented. Prefer a small job table/outbox, not a new database server or message broker.
+- **Choose when** failure tests show a need for stronger recovery than the current message rows provide.
 
 ### Option 8 — Separate live and offline processing modes
 
-Keep a low-latency, bounded live path; provide a separate imported-media transcription/refinement path later.
+Saved-text translation already runs locally after capture ends. A separate future mode could accept an existing media file for transcription or speaker analysis.
 
 - **Ways:** import an existing user-selected file; process an explicitly consented recording; refine only saved text when audio is unavailable.
 - **Benefits:** live mode can prioritize responsiveness while offline mode prioritizes completeness, diarization and export.
 - **Costs:** file decoding, progress/cancellation, storage consent and another workflow to test. Offline refinement cannot reconstruct original audio from saved captions.
 - **Choose when:** transcript completeness/import becomes a product goal. Reuse adapters and result schemas; do not quietly turn on recording or claim existing history can be retranscribed without audio.
 
-### What I would not introduce now
-
-- Cloud APIs, remote databases, Redis/Kafka or a network microservice deployment for a local single-user app.
-- Two Whisper workers on the current PC, unlimited queues or automatically expanded RAM buffers.
-- A large local language model as the default translator without quality/resource evidence.
-- A vector database for a small set of remembered people.
-- A complete UI/language/runtime rewrite before a small prototype demonstrates the benefit.
-- Automatic raw-audio recording, automatic permanent person creation or silent profile/model migration.
-
-## 18. Proposed target contracts
+## 17. Proposed target contracts
 
 These are design proposals, not new implementation files.
 
@@ -793,45 +744,28 @@ Minimum invariants:
 7. A speaker mistake cannot silently grant permanent identity approval or contaminate profiles without the selected update policy.
 8. All existing user-visible capabilities remain available unless a separate change is approved.
 
-## 19. Step-by-step implementation order
+## 18. Step-by-step implementation order
 
-This sequence does not renumber or declare the existing product stages complete. Each slice should have its own focused change and verification.
+R1–R4, R7 and R8 A+B are implemented and covered by automated tests. Slices 1 and 2 still have queue, history and live-device checks. The product stages below keep their existing numbering.
 
 | Slice | Scope | Dependency | Exit check |
 | --- | --- | --- | --- |
-| 1. Safety regression tests | R1–R4, Q1/Q4, D1/D3/D10, S1, X2/X3 | None | Reproducible failing tests for chosen risk; no real user data touched |
-| 2. Lifecycle ownership | R1–R4/R7/R8 | Slice 1 | Delayed/failing start, pause, resume, stop and close have correct outcomes and no lost owners |
-| 3. Reliable job/result flow | Q1–Q7 | Slice 2 | Bounded stress test, missing speaker, duplicate/stale events and Skip policy pass |
-| 4. Reliable history | D1–D4/D7–D10 | Stable IDs from slice 3 | Save failures visible; atomic replay, backup/restore, migration and second-instance tests pass |
-| 5. Measurements and low-CPU tuning | O1–O5, M1, V1/V3, A4 | Stable pipeline | Repeatable current-PC baseline; chosen setting improves agreed metrics without quality loss |
-| 6. Controller/adapters extraction | R5/R6, C4/C5 | Existing tests preserved | Same behavior through smaller modules; headless replay can exercise the pipeline |
-| 7. Earlier useful text | M3, T1/T2, Q3, D2 | Stable IDs/storage | Original appears independently; later fields update one saved bubble without duplicates |
-| 8. Speaker quality | S1–S10, V6, X4 | Replay harness and model identity | Known/unknown, mixed/overlapping and cross-session tests meet agreed error thresholds |
-| 9. History/UI scale | D5/D6, U1–U3/U5 | Controller/storage boundaries | Large histories stay responsive and refresh keeps the reading anchor |
-| 10. Polish and reproducibility | U4/U6/U7, C1–C3, X5/X6, H1–H4 | Earlier slices | Fresh local setup, CI, docs and display/accessibility checks pass |
-| 11. Architecture experiments | Options 2–8, one at a time | Baseline/measurement contracts | Written keep/reject decision based on evidence; old path still usable |
-| 12. Deferred product work | Export/editing, full redesign, packaging, future languages/scaling | Explicit user approval and stability gates | Dedicated acceptance criteria; no surprise scope expansion |
+| 1\. Safety regression tests | R1–R4, R7, R8, Q1, Q2, Q4, D1–D3, D10 and D12 covered. Add S1 and remaining X2/X3 cases. | None | Reproduce each failure with a test before changing its behavior |
+| 2\. Lifecycle ownership | R1–R4, R7 and R8 A+B implemented. Run full live Windows checks. | Relevant tests from slice 1 | Start, Pause, Resume, Stop and Close are safe through failures, device release and delayed work |
+| 3\. Reliable job/result flow | Q1, Q2, Q4 and Q6 implemented. Continue with Q3, Q5 and Q7. | Capture lifecycle in place and relevant tests for each change | Bounded stress test, missing speaker, duplicate/stale events and Skip policy pass |
+| 4\. Reliable history | D1–D3, D10 and D12 implemented. Continue with D13, D4 and D7–D9. | Stable IDs from slice 3 | Save failures visible; atomic replay, backup/restore and second-instance tests pass |
+| 5\. Measurements and low-CPU tuning | O1–O5, M1, V1/V3, A4 | Stable pipeline | Repeatable current-PC baseline; chosen setting improves agreed metrics without quality loss |
+| 6\. Controller/adapters extraction | R5 B and R6 A implemented. C4/C5 remain. | Existing tests preserved | Capture lifecycle can be tested without a window and both audio sources share a caption pipeline |
+| 7\. Earlier useful text | M3, D2 and saved translation implemented. Continue with T2 and Q3. | Stable IDs/storage | Original appears independently and translation and speaker results update the same saved bubble |
+| 8\. Speaker quality | S1–S10, V6, X4 | Replay harness and model identity | Known/unknown, mixed/overlapping and cross-session tests meet agreed error thresholds |
+| 9\. History/UI scale | D6 A+C and U9 implemented. Continue with D5 and U1–U3/U5 | Controller/storage boundaries | Large histories stay responsive and refresh keeps the reading anchor |
+| 10\. Polish and reproducibility | U4/U6/U7, C1–C3, X5/X6, H1–H4 | Earlier slices | Fresh local setup, CI, docs and display/accessibility checks pass |
+| 11\. Architecture experiments | Options 2–8, one at a time | Baseline/measurement contracts | Written keep/reject decision based on evidence; old path still usable |
+| 12\. Deferred product work | Export/editing, full redesign, packaging, future languages/scaling | Explicit user approval and stability gates | Dedicated acceptance criteria; no surprise scope expansion |
 
-A faster result should not require waiting for every slice: small independent documentation, validation and test improvements can accompany the relevant slice. Keep tests integrated throughout, as requested; there is no giant standalone Stage 0 benchmark blocking all progress.
+The [product plan](PLAN.md) maps these changes to the existing release stages. Test each change as it lands.
 
-### Relationship to the existing stages
-
-| Existing stage | Improvements to prioritize |
-| --- | --- |
-| 0 — Foundation | R5/R7, C1–C5, X5/X6, H1–H4 |
-| 1 — Microphone | R1–R4, A1–A6, Q6 |
-| 2 — VAD | V1–V6 and gap-aware timestamps |
-| 3 — Recognition | Q1–Q5, M1–M6, O1–O3 |
-| 4 — Translation | T1–T4 and quality review; T5 remains distant future |
-| 5 — Computer audio | Capture lifetime/native failure investigation, A1–A5; A7 later |
-| 6 — Controls | R7/R8, Q5, U5, deterministic Pause/Resume/Stop/Close checks |
-| 7 — Chat/overlay | U1–U7; full redesign remains a separate decision |
-| 8 — History | D1–D11; previous milestone complete does not mean no further hardening is needed |
-| 9 — Session speakers | S1–S4/S7/S10, real speaker reference tests |
-| 10 — Remembered people | S4–S9, model identity, quality/forgetting rules |
-| 11 — Packaging | C6 only after runtime/reproducibility gates and approval |
-
-## 20. Measurement and acceptance checklist
+## 19. Measurement and acceptance checklist
 
 Do not claim an improvement merely because code is shorter or CPU usage dropped. Lower CPU can also mean a slower queue. Record hardware, Windows version, model hashes, dependency lock, settings, input and cold/warm state for comparisons.
 
@@ -847,11 +781,11 @@ Suggested initial targets below are **proposals**, not measured current performa
 
 | Area | Acceptance direction |
 | --- | --- |
-| Lifecycle | No unhandled exception or orphan worker in fault-injection tests; native soak/device tests also required |
+| Lifecycle | The automated suite passes the simulated failures covered so far. Live Windows tests still need to cover repeated starts, device release and failure recovery. |
 | Queue memory | Accounted bounds hold under sustained overload and a stalled consumer; every loss has a visible outcome |
 | UI response | Aim for normal control feedback within 100 ms; measure p95 event-loop stalls separately from actual capture/model readiness |
 | Pause/Resume | Queue length does not gate Resume; preparation/device delay is visible and cancellable |
-| History | No silent unsaved final caption; duplicate replay creates no duplicate message; migration failure preserves a usable original/backup |
+| History | Save failures are visible. Replayed results avoid duplicate messages. Incompatible history files are rejected before schema changes. |
 | Latency | Measure sound-end→original and original→translation separately; choose a target from the baseline rather than inventing a universal value |
 | Quality | No unacceptable regression on held-out French/English text and speaker tests; names/numbers/negation reviewed explicitly |
 | Memory | Warm-session baseline returns to a stable range across repeated sessions; distinguish allocator caching from a leak |
@@ -865,64 +799,11 @@ Suggested initial targets below are **proposals**, not measured current performa
 - Native Start computer audio crash investigation with useful traces; do not call it fixed because a few short starts succeed.
 - Real English and French translation review, short utterances, long speech, code-switching and unsupported languages.
 - Known versus new speakers across sessions; similar voices, noisy/quiet speakers, four-plus people, sequential turns and actual overlap.
-- Queued Stop/Close, Hide progress, Skip remaining, persistence failure and recovery; verify the app remains open after Stop.
+- On real audio, exercise Stop, Close, Hide progress, Skip remaining and Translate later. Reopen the conversation, finish pending translations and verify original text, order and speaker labels.
 - DPI, multiple monitors, overlay click-through, keyboard access and games; verify settings and reading-position restoration.
 - Clean local install and offline run with verified model assets; packaging tests only when packaging is restarted.
 
-## 21. File-to-work map
-
-This map covers the maintained source/config/test/doc files so a future implementation can locate each concern quickly. Package `__init__.py` files were also read; retain only useful public exports and metadata, and avoid import-time side effects.
-
-| Files | Main work |
-| --- | --- |
-| `app/main.py`, `app/__init__.py` | Startup/bootstrap, explicit resource ownership, entry-point compatibility, version metadata: R3/R8, C5, O4 |
-| `app/audio/devices.py` | Stable Unicode-safe identities, safe discovery/refresh: A1/A2 |
-| `app/audio/loopback.py` | Capture thread ownership, format negotiation, process capture option: R1/R3, A3/A7 |
-| `app/audio/microphone.py` | Capture/pipeline composition, joins, admission, cancellation, callback budget: R6, Q1–Q6, A4/A5 |
-| `app/audio/processing.py` | Resampler lifecycle, discontinuities, validation and metrics: Q6, A3–A5, O1 |
-| `app/core/queues.py` | Total bounds, ownership, closure, validation: Q1/Q2/Q7 |
-| `app/core/state.py` | State/command contracts and exhaustive transitions: R7, X2 |
-| `app/core/performance.py` | Measurement scope, rolling/windowed counters: O1–O3 |
-| `app/core/log_setup.py` | Early crash trace, rotation/error handling, structured context: O4 |
-| `app/speech/vad.py` | Boundary quality, warm reset, allocation experiments: V1–V5 |
-| `app/speech/recognition.py` | Bounded ordered completion, metadata, resource/model choices: Q1/Q4/Q5, M1–M6 |
-| `app/translation/translator.py` | Completion bounds, independent updates, long text, model failures: Q1/Q4/Q5, T1–T5 |
-| `app/speakers/identification.py` | Admission race, cautious matching, model compatibility, profile validation: R4, S4–S8 |
-| `app/speakers/diarization.py` | True overlap semantics, turn validation, offline/live distinction: S1–S3 |
-| `app/speakers/MODELS.md` | Exact artifact provenance/compatibility and test sample licensing: S6, C2, H4 |
-| `app/history/database.py`, `app/history/__init__.py` | Atomic save/migrations, pagination, integrity, recovery/privacy: D1–D11 |
-| `app/ui/main_window.py` | Controller extraction, bounded handoff, timestamps, settings/state rendering: R5/R7, U2–U5, C4 |
-| `app/ui/chat_view.py` | Virtualized rows, stable identity, mode changes, accessible actions: U1/U2/U7/U8 |
-| `app/ui/history_sidebar.py` | Paged/incremental sessions, debounced search, selection: D6, U2/U4 |
-| `app/ui/caption_overlay.py` | Screen bounds, long text, focus/click-through: U6/U7 |
-| `app/ui/overlay_settings.py` | Shared typed settings, persistence validation and save errors: C4, U6 |
-| `app/ui/finishing_dialog.py` | Honest all-stage progress, hidden/stalled state and Skip semantics: Q5, U5 |
-| `app/ui/people_dialog.py` | Clear deletion/merge semantics, worker invalidation, accessibility: S8/S9, U7 |
-| `app/diagnostics/vad_evaluation.py`, `speaker_evaluation.py` | CLI/replay fixtures, actual quality metrics and large-file handling: V6, O5, X4 |
-| `tests/conftest.py`, `test_startup.py` | Isolated stores, Qt lifetime cleanup, split responsibilities, failure/concurrency tests: X1/X2 |
-| `test_audio_devices.py`, `test_audio_processing.py`, `test_loopback.py`, `test_microphone.py` | Native adapter contracts, format/gap/failure/timeout scenarios: A1–A5, R1–R4 |
-| `test_queues.py`, `test_state.py`, `test_performance.py`, `test_log_setup.py` | Bound all buffers, transitions, timing scope and logging faults: Q1/Q7, R7, O1/O4 |
-| `test_vad.py`, `test_vad_evaluation.py`, `test_recognition.py`, `test_translation.py` | Reference boundaries, result/cancel races, long text and language cases: V6, X2/X4 |
-| `test_speaker_identification.py`, `test_speaker_diarization.py`, `test_people_dialog.py` | Known/new/mixed voices, real overlap, corruption, profile management: S1–S9 |
-| `test_history_database.py`, `test_history_sidebar.py` | True migration fixtures, storage failure, multi-instance and search scale: D1–D10, X3 |
-| `test_chat_view.py`, `test_caption_overlay.py`, `test_finishing_dialog.py` | Large lists, reading anchors, DPI/focus and progress behavior: U1–U7 |
-| `requirements.txt`, `requirements-dev.txt`, `pytest.ini` | Locking/groups, supported versions, test markers/static checks: C1/C5, X1/X6 |
-| `.github/workflows/tests.yml` | Repeatable PR checks, artifacts, caching and action pinning: X5 |
-| `.gitignore`, `.gitattributes` | Authored docs vs generated/private assets, explicit UTF-8/line-ending policy: H2/H3 |
-| `README.md`, `PLAN.md` | Fresh-clone setup, truthful current state, links and decisions: H1–H4 |
-| `docs/diagrams/README.md`, `build_diagram.py`, SVG/PNG and official assets | Reproducible builder, retained provenance, architecture consistency: H2/H3 |
-| `docs/project-design-explanation.docx` and `.cache/doc-qa` helper scripts | Canonical content source, maintainable generator location and rendering QA: H3 |
-| `.venv/`, `.cache/`, `models/`, `logs/`, `data/` | Generated/private content: provenance, retention, validation and recovery—not blind deletion or source refactoring |
-
-## 22. Suggested first change
-
-Start with **capture ownership and failure-path tests (R1–R4)**, alongside the **bounded-result regression (Q1)**. These protect the existing feature set and make later speed/UI changes safer.
-
-Next implement **stable job IDs and reliable persistence (Q3, D1–D3)**. Then measure the whole pipeline before selecting a faster model or rewriting an engine.
-
-No architecture replacement, new package, model download, data deletion, recording, Git operation or remote repository setting is authorized merely by appearing in this plan. Each implementation slice should be selected explicitly, preserve existing behavior and include the relevant tests.
-
-## 23. Short glossary
+## 20. Short glossary
 
 - **ASR:** automatic speech recognition—turn sound into the original text.
 - **VAD:** voice activity detection—decide where speech starts and stops.

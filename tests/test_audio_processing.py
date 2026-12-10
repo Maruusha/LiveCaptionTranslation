@@ -5,6 +5,7 @@ import pytest
 
 from app.audio.processing import AudioProcessingWorker
 from app.core.queues import BoundedAudioFrameQueue
+from app.speech.vad import VoiceActivityWorker
 
 
 def drain_samples(queue: BoundedAudioFrameQueue) -> np.ndarray:
@@ -51,4 +52,31 @@ def test_worker_passes_through_existing_16khz_audio() -> None:
     assert frame is not None
     assert frame.captured_at == 12.5
     assert np.array_equal(frame.samples, samples)
+
+
+def test_native_queue_drop_keeps_its_position_after_resampling() -> None:
+    source = BoundedAudioFrameQueue(max_frames=1)
+    output = BoundedAudioFrameQueue()
+    native_chunk = np.ones(4_800, dtype=np.float32)
+    source.put(native_chunk, sample_rate=48_000)
+    assert source.put(native_chunk, sample_rate=48_000) == 1
+
+    processor = AudioProcessingWorker(source, output, lambda _warning: None)
+    processor.start()
+    processor.stop()
+
+    segments = []
+    gaps = []
+    vad = VoiceActivityWorker(
+        output, lambda _event: None, lambda _warning: None,
+        segment_callback=segments.append,
+        detector_factory=lambda: lambda _samples: {"start": 0},
+        min_segment_seconds=0.0, gap_callback=gaps.append,
+    )
+    vad.start()
+    vad.stop()
+    assert [(gap.start_sample, gap.end_sample) for gap in gaps] == [(0, 1_600)]
+    assert [(segment.start_sample, segment.end_sample) for segment in segments] == [
+        (1_600, 3_200)
+    ]
 

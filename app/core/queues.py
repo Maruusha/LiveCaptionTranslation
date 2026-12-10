@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from threading import Condition
 from time import monotonic
 
 import numpy as np
+
+
+@dataclass(frozen=True, slots=True)
+class AudioPosition:
+    """Monotonic session position with a fixed UTC anchor."""
+
+    offset_seconds: float
+    run_start_seconds: float = 0.0
+    wall_origin: datetime | None = None
+    continuity: int = 0
+
+    def advance(self, seconds: float) -> AudioPosition:
+        return replace(self, offset_seconds=self.offset_seconds + seconds)
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +31,8 @@ class AudioFrame:
     samples: np.ndarray
     sample_rate: int
     captured_at: float
+    sequence: int = 0
+    position: AudioPosition = AudioPosition(0.0)
 
     @property
     def duration_seconds(self) -> float:
@@ -46,6 +62,8 @@ class BoundedAudioFrameQueue:
         self._queued_seconds = 0.0
         self._dropped_frames = 0
         self._dropped_seconds = 0.0
+        self._next_sequence = 0
+        self._timeline_end: AudioPosition | None = None
         self._condition = Condition()
 
     def put(
@@ -53,6 +71,8 @@ class BoundedAudioFrameQueue:
         samples: np.ndarray,
         sample_rate: int,
         captured_at: float | None = None,
+        *,
+        position: AudioPosition | None = None,
     ) -> int:
         """Append one frame and return how many old frames were dropped."""
         if sample_rate <= 0:
@@ -64,14 +84,17 @@ class BoundedAudioFrameQueue:
 
         owned_samples = owned_samples.copy()
         owned_samples.setflags(write=False)
-        frame = AudioFrame(
-            samples=owned_samples,
-            sample_rate=int(sample_rate),
-            captured_at=monotonic() if captured_at is None else float(captured_at),
-        )
-
         dropped_now = 0
         with self._condition:
+            frame = AudioFrame(
+                samples=owned_samples,
+                sample_rate=int(sample_rate),
+                captured_at=monotonic() if captured_at is None else float(captured_at),
+                sequence=self._next_sequence,
+                position=position or self._timeline_end or AudioPosition(0.0),
+            )
+            self._next_sequence += 1
+            self._timeline_end = frame.position.advance(frame.duration_seconds)
             self._frames.append(frame)
             self._queued_seconds += frame.duration_seconds
 
@@ -87,6 +110,18 @@ class BoundedAudioFrameQueue:
             self._condition.notify()
 
         return dropped_now
+
+    @property
+    def timeline_end(self) -> AudioPosition | None:
+        """Return the end of the last submitted frame, including dropped frames."""
+        with self._condition:
+            return self._timeline_end
+
+    def advance_timeline(self, position: AudioPosition) -> None:
+        """Forward a missing tail through a processing stage without adding audio."""
+        with self._condition:
+            if self._timeline_end is None or position.offset_seconds > self._timeline_end.offset_seconds:
+                self._timeline_end = position
 
     def get(self, timeout: float | None = None) -> AudioFrame | None:
         """Wait briefly for and return the oldest frame, or None on timeout."""
