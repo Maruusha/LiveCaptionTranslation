@@ -192,10 +192,8 @@ class RememberedPeopleDialog(QDialog):
             self,
             "Forget saved voice",
             f'Forget the saved voice for "{person.name}"?\n\n'
-            "This removes the reusable voice signatures and restores the original "
-            "Person labels in linked conversations. Conversation text and "
-            "conversation-specific voice signatures stay in history. Existing "
-            "backup files retain their copies.",
+            "Conversation text remains, but future voices will no longer match "
+            "this person.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

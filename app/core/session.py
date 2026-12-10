@@ -6,7 +6,6 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from functools import partial
 import logging
 import sqlite3
 from threading import Event, Lock, Thread
@@ -25,7 +24,6 @@ from app.audio.pipeline import (
     MicrophoneCaptureError,
     OriginalCaption,
 )
-from app.core.performance import CaptureMetrics, PerformanceReport
 from app.core.state import (
     CaptureControls,
     RuntimeState,
@@ -43,9 +41,8 @@ from app.speakers.identification import (
     SPEAKER_MODEL_VERSION,
     SpeakerIdentification,
 )
-from app.speech.recognition import RecognitionStats
 from app.speech.vad import AudioGap, VAD_SAMPLE_RATE
-from app.translation.translator import LocalTranslator, TranslationResult, TranslationStats, translation_target
+from app.translation.translator import LocalTranslator, TranslationResult, translation_target
 
 
 logger = logging.getLogger(__name__)
@@ -55,7 +52,6 @@ MAX_CAPTION_VIEW_EVENTS = 64
 MAX_PENDING_HISTORY_WRITES = 64
 CAPTION_VIEW_BATCH = 32
 CaptionResult = TranslationResult | OriginalCaption | CaptionSpeakerUpdate | AudioGap
-CAPTION_UPDATE_KINDS = {"Translation", "Speaker"}
 
 
 def _capture_time(origin: datetime | None, offset_seconds: float) -> str | None:
@@ -68,8 +64,6 @@ def _capture_time(origin: datetime | None, offset_seconds: float) -> str | None:
 class ActiveCapture:
     device: AudioDevice | OutputAudioDevice
     monitor: CaptureSource
-    performance: CaptureMetrics = field(default_factory=CaptureMetrics, compare=False)
-    generation: object = field(default_factory=object, compare=False, kw_only=True)
 
     @property
     def pipeline(self) -> CaptionPipeline:
@@ -83,21 +77,6 @@ class ActiveCapture:
     @property
     def label(self) -> str:
         return "Computer audio" if isinstance(self.device, OutputAudioDevice) else "Microphone"
-
-    def record_performance(
-        self,
-        report: PerformanceReport | None,
-        recognition: RecognitionStats | None,
-        translation: TranslationStats | None,
-    ) -> None:
-        if report is not None:
-            dropped = getattr(self.pipeline, "audio_drop_seconds", (None, None))
-            speakers = getattr(self.pipeline, "speaker_identification_stats", None)
-            self.performance.record(
-                report, recognition, translation, dropped,
-                getattr(self.pipeline, "speaker_work_shed", None),
-                getattr(speakers, "unknown_segments", None),
-            )
 
 
 @dataclass(slots=True)
@@ -334,7 +313,7 @@ class SessionService:
             cancelling=(
                 self.start_operation is not None and self.start_operation.cancelled.is_set()
             ),
-            captions_pending=self.state is RuntimeState.PAUSED and self.caption_work_pending(),
+            captions_pending=self.state is RuntimeState.PAUSED and self._caption_work_pending(),
         )
 
     def start(self, capture: ActiveCapture, preferred_language: str | None) -> None:
@@ -347,11 +326,9 @@ class SessionService:
         if isinstance(monitor, CaptureSource):
             pipeline = monitor.pipeline
             pipeline.failure_callback = lambda failure: self._notify_worker_failure(monitor, failure)
-            deliver_caption = partial(self.queue_caption, generation=capture.generation)
-            pipeline.caption_callback = deliver_caption
-            pipeline.original_caption_callback = deliver_caption
-            pipeline.caption_speaker_callback = deliver_caption
-            pipeline.audio_gap_callback = deliver_caption
+            pipeline.original_caption_callback = self.queue_caption
+            pipeline.caption_speaker_callback = self.queue_caption
+            pipeline.audio_gap_callback = self.queue_caption
         self._runtime.transition(RuntimeState.STARTING)
         self._begin_preparation(capture, preferred_language)
 
@@ -368,8 +345,6 @@ class SessionService:
         self, capture: ActiveCapture, preferred_language: str | None
     ) -> None:
         attempt = CaptureStart(preferred_language)
-        if self.state is RuntimeState.STARTING:
-            capture.performance.set_phase("preparing")
         self.start_operation = attempt
         self._on_event(CapturePreparing(capture))
         thread = Thread(
@@ -440,8 +415,6 @@ class SessionService:
             return
 
         self._runtime.transition(RuntimeState.LIVE)
-        capture.performance.set_phase("listening")
-        logger.info("Capture ready: session=%s, resumed=%s", self.history_session_id, resuming)
         self._on_event(CaptureStarted(capture, resumed=resuming))
         if isinstance(monitor, CaptureSource):
             monitor.enable_audio()
@@ -486,7 +459,6 @@ class SessionService:
             request = self._cleanup_request
             self._cleanup_request = None
         stop = CaptureStop(self.state, request)
-        capture.performance.set_phase("paused" if pause else "draining")
         self._runtime.transition(target)
         stop.thread = Thread(
             target=self._stop_monitor,
@@ -593,28 +565,19 @@ class SessionService:
             ))
             return
 
-        with self._caption_write_lock:
-            capture.performance.set_phase(None)
-            if session_id is not None:
-                status = "incomplete" if error is not None else "completed"
-                ended_at = local_timestamp()
-                pipeline = capture.pipeline
-                capture.record_performance(
-                    getattr(pipeline, "performance_report", None),
-                    getattr(pipeline, "recognition_stats", None),
-                    getattr(pipeline, "translation_stats", None),
-                )
-                performance = capture.performance.summary
+        if session_id is not None:
+            status = "incomplete" if error is not None else "completed"
+            ended_at = local_timestamp()
+            with self._caption_write_lock:
                 self._write_history(
                     session_id, "Session finish", "",
                     lambda: self._history.finish_session(
-                        session_id, status=status, ended_at=ended_at, performance=performance,
+                        session_id, status=status, ended_at=ended_at
                     ),
                 )
-            self.history_session_id = None
-            self.capture = None
-        if session_id is not None:
             self.drain_captions()
+        self.history_session_id = None
+        self.capture = None
         self._runtime.transition(RuntimeState.ERROR if error is not None else RuntimeState.IDLE)
         if failure is not None:
             logger.error("Session ended after a worker failure. %s", failure.description)
@@ -710,8 +673,7 @@ class SessionService:
                 source_is_active=capture.monitor.is_active,
             )
 
-    def caption_work_pending(self) -> bool:
-        """Report queued or active recognition, speaker and translation work."""
+    def _caption_work_pending(self) -> bool:
         pipeline = self.capture.pipeline if self.capture is not None else None
         if getattr(pipeline, "has_pending_captions", False):
             return True
@@ -725,21 +687,13 @@ class SessionService:
                 return True
         return False
 
-    def queue_caption(self, result: CaptionResult, *, generation: object | None = None) -> None:
+    def queue_caption(self, result: CaptionResult) -> None:
         """Commit a worker result before handing a display update to the caller."""
-        accepted = False
         try:
             with self._caption_write_lock:
-                capture = self.capture
-                if generation is not None and (
-                    capture is None or generation is not capture.generation or self.history_session_id is None
-                ):
-                    return
-                accepted = True
                 self._save_caption_result(result)
         finally:
-            if accepted:
-                self._wake_caption_view()
+            self._wake_caption_view()
 
     def pending_history_counts(self) -> tuple[int, int]:
         with self._caption_view_lock:
@@ -779,13 +733,8 @@ class SessionService:
             with self._caption_write_lock:
                 # Preserve insertion order so an original is stored before its updates.
                 for key, write in list(self._pending_history.items()):
-                    if self._waits_for_original(key):
-                        continue
                     try:
                         write.save()
-                    except sqlite3.IntegrityError:
-                        logger.exception("History record could not be saved for %s in session %d", key[1], key[0])
-                        continue
                     except sqlite3.Error:
                         logger.exception("History retry failed for %s in session %d", key[1], key[0])
                         # The database may still be locked or full. One click is one attempt.
@@ -801,10 +750,6 @@ class SessionService:
             self.history_retry.join()
         self.history_retry = None
 
-    def _waits_for_original(self, key: tuple[int, str, str]) -> bool:
-        session_id, kind, chunk_key = key
-        return kind in CAPTION_UPDATE_KINDS and (session_id, "Caption", chunk_key) in self._pending_history
-
     def _write_history(
         self,
         session_id: int,
@@ -818,7 +763,7 @@ class SessionService:
         key = (session_id, kind, chunk_key)
         if key in self._pending_history:
             return
-        if self._waits_for_original(key):
+        if (session_id, "Caption", chunk_key) in self._pending_history:
             self._queue_caption_notice("History save pending")
         else:
             try:
@@ -994,10 +939,8 @@ class SessionService:
             return
 
         key = recognition.live_chunk_key or uuid4().hex
-        capture = self.capture
 
         def save() -> CaptionAdded:
-            save_started = monotonic()
             message_id = self._history.add_message(
                 session_id=session_id,
                 speaker_label=label,
@@ -1022,19 +965,10 @@ class SessionService:
             message = self._history.get_message(session_id, message_id)
             if message is None:
                 raise sqlite3.DatabaseError("The saved caption could not be read.")
-            if (
-                capture is not None and self.capture is capture and recognition.speech_ended_monotonic is not None
-                and recognition.text and not recognition.error and not recognition.skipped
-            ):
-                capture.performance.register_caption(
-                    message_id, recognition.speech_ended_monotonic,
-                    whisper_started_at=recognition.started_monotonic, save_seconds=monotonic() - save_started,
-                )
             logger.info(
-                "Caption saved: message=%d, source=%s, target=%s, original characters=%d, "
-                "recognition=%.3fs, session=%d, chunk=%s",
+                "Caption saved: message=%d, source=%s, target=%s, original characters=%d, recognition=%.3fs",
                 message_id, message.source_language or "unknown", message.target_language or "unavailable",
-                len(recognition.text), recognition.processing_seconds, session_id, key,
+                len(recognition.text), recognition.processing_seconds,
             )
             return CaptionAdded(
                 original_text=message.original_text,
@@ -1081,8 +1015,8 @@ class SessionService:
                 translation_completed_at=result.completed_at,
             ):
                 logger.info(
-                    "Caption translation %s: message=%d, target=%s, translation=%.3fs, session=%d, chunk=%s",
-                    state, message_id, result.target_language, result.processing_seconds, session_id, key,
+                    "Caption translation %s: message=%d, target=%s, translation=%.3fs",
+                    state, message_id, result.target_language, result.processing_seconds,
                 )
                 return CaptionTranslated(
                     session_id, message_id, result.translated_text, state, result.error is not None
@@ -1110,7 +1044,6 @@ class SessionService:
             message = self._history.update_caption_speaker(session_id, message_id, label, speaker)
             if message is None:
                 return None
-            logger.debug("Speaker result: session=%d, chunk=%s, message=%d", session_id, result.chunk_key, message_id)
             return CaptionSpeakerChanged(session_id, message_id, message.speaker_label, message.session_person_id)
 
         self._write_history(session_id, "Speaker", result.chunk_key, save)

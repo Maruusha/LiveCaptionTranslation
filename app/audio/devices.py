@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass
-from unicodedata import category, normalize
+import re
 
 import sounddevice as sd
 
@@ -49,12 +48,7 @@ def _default_input_device_index() -> int | None:
 
 
 def _normalized_name(name: str) -> str:
-    folded = normalize("NFKC", name).casefold()
-    words = "".join(
-        char if char.isalnum() or category(char).startswith("M") else " "
-        for char in folded
-    )
-    return " ".join(words.split())
+    return " ".join(re.findall(r"[a-z0-9]+", name.casefold()))
 
 
 def _matches_active_endpoint(active_name: str, alias_name: str) -> bool:
@@ -62,7 +56,7 @@ def _matches_active_endpoint(active_name: str, alias_name: str) -> bool:
     active_prefix = active_name.split("(", 1)[0].strip()
     normalized_prefix = _normalized_name(active_prefix)
     normalized_alias = _normalized_name(alias_name)
-    if not normalized_prefix or f" {normalized_prefix} " not in f" {normalized_alias} ":
+    if not normalized_prefix or normalized_prefix not in normalized_alias:
         return False
 
     if "(" not in active_name:
@@ -75,7 +69,7 @@ def _matches_active_endpoint(active_name: str, alias_name: str) -> bool:
         for word in _normalized_name(adapter_text).split()
         if len(word) > 2 and word not in ignored_words
     }
-    return not adapter_words or bool(adapter_words.intersection(normalized_alias.split()))
+    return not adapter_words or any(word in normalized_alias for word in adapter_words)
 
 
 def _backend_priority(host_api: str) -> int:
@@ -112,26 +106,18 @@ def list_input_devices() -> list[AudioDevice]:
                 )
             )
 
-        active_devices = [device for device in input_devices if _backend_priority(device.host_api) == 0]
-        aliases_by_endpoint: dict[int, list[AudioDevice]] = {
-            device.index: [] for device in active_devices
-        }
-        for alias in input_devices:
-            if _backend_priority(alias.host_api) == 0:
-                continue
-            matches = [
-                endpoint for endpoint in active_devices
-                if _matches_active_endpoint(endpoint.name, alias.name)
-            ]
-            if len(matches) == 1:
-                aliases_by_endpoint[matches[0].index].append(alias)
+        active_devices = [
+            device
+            for device in input_devices
+            if _normalized_name(device.host_api) == "windows wasapi"
+        ]
 
         devices: list[AudioDevice] = []
         for active_device in active_devices:
-            aliases = aliases_by_endpoint[active_device.index]
-            backend_counts = Counter(_normalized_name(alias.host_api) for alias in aliases)
             matching_devices = [
-                alias for alias in aliases if backend_counts[_normalized_name(alias.host_api)] == 1
+                device
+                for device in input_devices
+                if _matches_active_endpoint(active_device.name, device.name)
             ]
             matching_devices.sort(
                 key=lambda device: (
@@ -139,7 +125,7 @@ def list_input_devices() -> list[AudioDevice]:
                     device.index,
                 )
             )
-            candidate_indices = (active_device.index, *(device.index for device in matching_devices))
+            candidate_indices = tuple(device.index for device in matching_devices)
 
             devices.append(
                 AudioDevice(

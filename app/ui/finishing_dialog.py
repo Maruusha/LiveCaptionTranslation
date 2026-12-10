@@ -76,7 +76,6 @@ class FinishingCaptionsDialog(QDialog):
             self.defer_translation_requested.emit
         )
         self.translations_deferred = False
-        self.captions_skipped = False
 
         layout = QVBoxLayout()
         layout.setContentsMargins(20, 18, 20, 18)
@@ -113,19 +112,12 @@ class FinishingCaptionsDialog(QDialog):
         *,
         remaining_captions: int,
         estimated_seconds: float | None,
-        remaining_speaker_checks: int = 0,
     ) -> None:
-        if remaining_captions <= 0 and remaining_speaker_checks <= 0:
+        if remaining_captions <= 0:
             self.detail.setText("Releasing the audio device and finishing cleanup…")
             return
 
-        counts = []
-        if remaining_captions:
-            noun = "caption" if remaining_captions == 1 else "captions"
-            counts.append(f"{remaining_captions} {noun}")
-        if remaining_speaker_checks:
-            noun = "speaker check" if remaining_speaker_checks == 1 else "speaker checks"
-            counts.append(f"{remaining_speaker_checks} {noun}")
+        noun = "caption" if remaining_captions == 1 else "captions"
         if estimated_seconds is None:
             estimate = "Estimating the remaining time…"
         else:
@@ -137,13 +129,13 @@ class FinishingCaptionsDialog(QDialog):
                 minute_noun = "minute" if rounded_minutes == 1 else "minutes"
                 estimate = f"Estimated time: about {rounded_minutes} {minute_noun}."
         self.detail.setText(
-            f"{' and '.join(counts)} remaining. {estimate}"
+            f"{remaining_captions} {noun} remaining. {estimate}"
         )
 
     def show_finishing_current_caption(self) -> None:
-        self.captions_skipped = True
-        self.message.setText(
-            "Queued captions were skipped. Work already in progress is finishing."
+        self.detail.setText(
+            "Queued captions were skipped. Finishing the caption already in "
+            "progress…"
         )
         self.finish_now_button.setEnabled(False)
         self.translate_later_button.setEnabled(False)

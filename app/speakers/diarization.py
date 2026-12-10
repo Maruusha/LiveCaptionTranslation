@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
 from pathlib import Path
 from time import perf_counter
 from typing import Protocol
 
 import numpy as np
 
-from app.core.model_assets import SPEAKER_EMBEDDING, SPEAKER_SEGMENTATION
 
-
-DEFAULT_SEGMENTATION_MODEL = SPEAKER_SEGMENTATION.directory / SPEAKER_SEGMENTATION.files[0]
-DEFAULT_EMBEDDING_MODEL = SPEAKER_EMBEDDING.directory / SPEAKER_EMBEDDING.files[0]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SPEAKER_MODEL_ROOT = PROJECT_ROOT / "models" / "speakers"
+DEFAULT_SEGMENTATION_MODEL = (
+    SPEAKER_MODEL_ROOT
+    / "sherpa-onnx-pyannote-segmentation-3-0"
+    / "model.int8.onnx"
+)
+DEFAULT_EMBEDDING_MODEL = SPEAKER_MODEL_ROOT / "nemo_en_titanet_small.onnx"
 SPEAKER_SAMPLE_RATE = 16_000
 
 
@@ -53,7 +56,6 @@ class CaptionSpeakerAssignment:
     speaker_index: int | None
     confidence: float
     overlap_detected: bool
-    mixed_speakers: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +113,7 @@ def assign_caption_speaker(
 ) -> CaptionSpeakerAssignment:
     """Choose a speaker by overlap duration without claiming uncertain identity."""
 
-    if not (isfinite(start_seconds) and isfinite(end_seconds) and end_seconds > start_seconds):
+    if end_seconds <= start_seconds:
         raise ValueError("Caption end time must be after its start time.")
     if not 0.0 <= minimum_coverage <= 1.0:
         raise ValueError("minimum_coverage must be between zero and one.")
@@ -119,60 +121,44 @@ def assign_caption_speaker(
         raise ValueError("minimum_margin must be between zero and one.")
 
     caption_seconds = end_seconds - start_seconds
-    intervals_by_speaker: dict[int, list[tuple[float, float]]] = {}
+    overlap_by_speaker: dict[int, float] = {}
     for turn in turns:
-        start = max(start_seconds, turn.start_seconds)
-        end = min(end_seconds, turn.end_seconds)
-        if isfinite(turn.start_seconds) and isfinite(turn.end_seconds) and start < end:
-            intervals_by_speaker.setdefault(turn.speaker_index, []).append((start, end))
+        overlap = max(
+            0.0,
+            min(end_seconds, turn.end_seconds)
+            - max(start_seconds, turn.start_seconds),
+        )
+        if overlap:
+            overlap_by_speaker[turn.speaker_index] = (
+                overlap_by_speaker.get(turn.speaker_index, 0.0) + overlap
+            )
 
-    if not intervals_by_speaker:
+    if not overlap_by_speaker:
         return CaptionSpeakerAssignment("Unknown", None, 0.0, False)
 
-    coverage_by_speaker = {}
-    all_intervals = []
-    for speaker, intervals in intervals_by_speaker.items():
-        merged: list[tuple[float, float]] = []
-        for start, end in sorted(intervals):
-            if merged and start <= merged[-1][1]:
-                previous_start, previous_end = merged[-1]
-                merged[-1] = (previous_start, max(previous_end, end))
-            else:
-                merged.append((start, end))
-        coverage_by_speaker[speaker] = sum(end - start for start, end in merged)
-        all_intervals.extend(merged)
-
-    # Each speaker's own intervals are disjoint after merging.
-    ordered_intervals = sorted(all_intervals)
-    overlap_detected = any(
-        following[0] < current[1]
-        for current, following in zip(ordered_intervals, ordered_intervals[1:])
-    )
     ranked = sorted(
-        coverage_by_speaker.items(),
+        overlap_by_speaker.items(),
         key=lambda item: (-item[1], item[0]),
     )
     best_speaker, best_seconds = ranked[0]
     second_seconds = ranked[1][1] if len(ranked) > 1 else 0.0
     coverage = min(1.0, best_seconds / caption_seconds)
     margin = max(0.0, (best_seconds - second_seconds) / caption_seconds)
-    mixed_speakers = len(ranked) > 1
+    overlap_detected = len(ranked) > 1 and second_seconds > 0.0
     if coverage < minimum_coverage or (
-        mixed_speakers and margin < minimum_margin
+        overlap_detected and margin < minimum_margin
     ):
         return CaptionSpeakerAssignment(
             "Unknown",
             None,
             coverage,
             overlap_detected,
-            mixed_speakers,
         )
     return CaptionSpeakerAssignment(
         person_label(best_speaker),
         best_speaker,
         coverage,
         overlap_detected,
-        mixed_speakers,
     )
 
 

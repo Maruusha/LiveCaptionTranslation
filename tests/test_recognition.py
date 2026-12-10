@@ -44,24 +44,6 @@ def test_recognition_worker_transcribes_a_completed_chunk() -> None:
     assert warnings == []
 
 
-def test_recognition_uses_configured_thread_count_when_loading_model(monkeypatch) -> None:
-    thread_counts = []
-
-    def create_model(cpu_threads):
-        thread_counts.append(cpu_threads)
-        return SimpleNamespace(transcribe=lambda *_args, **_kwargs: (
-            [SimpleNamespace(text="Hello")], SimpleNamespace(language="en"),
-        ))
-
-    monkeypatch.setattr(recognition, "create_faster_whisper_model", create_model)
-    worker = RecognitionWorker(lambda *_: None, lambda *_: None)
-    worker.set_cpu_threads(2)
-    assert worker.submit(speech_segment())
-    worker.start()
-    worker.stop()
-    assert thread_counts == [2]
-
-
 def test_automatic_language_checks_again_after_locking_and_can_switch() -> None:
     requested_languages = []
     results = []

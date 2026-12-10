@@ -119,7 +119,7 @@ class AudioProcessingWorker:
             while True:
                 frame = self.source_queue.get(timeout=0.05)
                 if frame is None:
-                    if self._stop_event.is_set() or self.source_queue.closed:
+                    if self._stop_event.is_set():
                         break
                     continue
                 if (

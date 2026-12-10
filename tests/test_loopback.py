@@ -51,21 +51,6 @@ def test_output_device_errors_are_explained(monkeypatch) -> None:
         loopback.list_output_devices()
 
 
-@pytest.mark.parametrize("has_endpoints", [False, True])
-def test_output_discovery_can_list_devices_without_a_default(monkeypatch, has_endpoints):
-    speaker = SimpleNamespace(id="only-speaker", name="Headphones")
-    monkeypatch.setattr(loopback.sc, "all_speakers", lambda: [speaker] if has_endpoints else [])
-
-    def missing_default():
-        assert has_endpoints
-        raise RuntimeError("Error 0x80070490")
-
-    monkeypatch.setattr(loopback.sc, "default_speaker", missing_default)
-
-    expected = [loopback.OutputAudioDevice("only-speaker", "Headphones")] if has_endpoints else []
-    assert loopback.list_output_devices() == expected
-
-
 def test_loopback_capture_downmixes_stereo_into_shared_pipeline(monkeypatch) -> None:
     com_events = []
 

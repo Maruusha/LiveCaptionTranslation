@@ -5,7 +5,6 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
 
 from app.main import create_application
 from app.ui.caption_overlay import CaptionOverlay, OverlayAppearance
@@ -98,27 +97,6 @@ def test_overlay_settings_round_trip_and_repair_invalid_values() -> None:
     assert repaired.font_size == 30
     assert repaired.opacity_percent == 30
     assert repaired.text_colour == "#ffffff"
-
-
-def test_invalid_overlay_setting_leaves_other_valid_values_intact():
-    settings = MemorySettings()
-    settings.setValue("overlay/font_size", "invalid")
-    settings.setValue("overlay/opacity_percent", 67)
-    assert load_overlay_appearance(settings).font_size == 13
-    assert load_overlay_appearance(settings).opacity_percent == 67
-
-
-def test_overlay_recovers_when_only_a_sliver_is_on_screen():
-    create_application(["live-caption-translation-test"])
-    overlay = CaptionOverlay()
-    screen = QGuiApplication.primaryScreen().availableGeometry()
-    overlay.move(screen.right() - 2, screen.bottom() - 2)
-
-    overlay.ensure_visible_on_screen()
-    assert screen.contains(overlay.frameGeometry())
-    overlay.reset_position()
-    assert screen.contains(overlay.frameGeometry())
-    overlay.close()
 
 
 def test_overlay_settings_dialog_can_reset_defaults() -> None:

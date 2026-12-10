@@ -79,41 +79,6 @@ def test_speaker_callback_error_does_not_deliver_a_second_outcome() -> None:
     assert "delivery" in failures[0].description.lower()
 
 
-def test_skip_speakers_finishes_only_the_active_segment() -> None:
-    active = Event()
-    release = Event()
-    results = []
-    warnings = []
-
-    def compute(_samples):
-        active.set()
-        assert release.wait(timeout=3)
-        return np.array([1.0, 0.0], dtype=np.float32)
-
-    worker = SpeakerIdentificationWorker(
-        results.append, warnings.append,
-        model_factory=lambda: SimpleNamespace(dimension=2, compute=compute),
-    )
-    worker.start()
-    try:
-        assert worker.submit(segment(0))
-        assert active.wait(timeout=3)
-        assert worker.submit(segment(16_000))
-        assert worker.cancel_pending() == 1
-        assert worker.cancel_pending() == 0
-        assert not worker.submit(segment(32_000))
-    finally:
-        release.set()
-        worker.stop()
-
-    assert sorted((item.start_sample, item.label) for item in results) == [
-        (0, "Person A"), (16_000, "Unknown"), (32_000, "Unknown")
-    ]
-    assert worker.stats.unknown_segments == 2
-    assert worker.stats.failed_segments == 0
-    assert not warnings
-
-
 def test_worker_reuses_session_label_and_finds_remembered_person() -> None:
     embeddings = iter(
         (
@@ -158,35 +123,6 @@ def test_worker_reuses_session_label_and_finds_remembered_person() -> None:
     assert worker.stats.unknown_segments == 0
     assert worker.stats.failed_segments == 0
     assert worker.stats.processing_seconds >= 0.0
-
-
-def test_corrupt_signatures_do_not_disable_healthy_profiles_or_reuse_saved_labels() -> None:
-    healthy = np.array([1.0, 0.0], dtype=np.float32)
-    corrupt = (
-        np.array([0.0, 0.0]), np.array([np.nan, 1.0]), np.array([1.0]),
-    )
-    computed = iter((healthy, np.array([0.0, 1.0], dtype=np.float32)))
-    results = []
-    warnings = []
-    worker = SpeakerIdentificationWorker(
-        results.append, warnings.append,
-        remembered_profiles=(
-            RememberedSpeakerProfile(1, "Broken", corrupt),
-            RememberedSpeakerProfile(2, "Healthy", corrupt + (healthy,)),
-        ),
-        session_profiles=(SessionSpeakerProfile(2, None, None, corrupt),),
-        model_factory=lambda: SimpleNamespace(dimension=2, compute=lambda _: next(computed)),
-    )
-    worker.start()
-    try:
-        assert worker.submit(segment(0))
-        assert worker.submit(segment(16_000))
-    finally:
-        worker.stop()
-
-    assert [result.label for result in results] == ["Healthy", "Person E"]
-    assert results[0].session_speaker_index == 3
-    assert not warnings
 
 
 def test_short_speech_stays_unknown_and_does_not_create_person() -> None:

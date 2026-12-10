@@ -8,9 +8,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 
-LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | [%(threadName)s] %(message)s"
-LOG_FILE = Path(__file__).resolve().parents[2] / "logs" / "application.log"
-LOG_BACKUP_COUNT = 3
+LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 
 
 class DiagnosticFileHandler(RotatingFileHandler):
@@ -21,16 +19,8 @@ class DiagnosticFileHandler(RotatingFileHandler):
 
     def doRollover(self) -> None:
         faulthandler.disable()
-        try:
-            super().doRollover()
-        finally:
-            if self.stream is None:
-                try:
-                    self.stream = self._open()
-                except OSError:
-                    pass
-            if self.stream is not None:
-                self.enable_crash_tracing()
+        super().doRollover()
+        self.enable_crash_tracing()
 
     def close(self) -> None:
         faulthandler.disable()
@@ -39,7 +29,10 @@ class DiagnosticFileHandler(RotatingFileHandler):
 
 def configure_logging() -> Path:
     """Log to the terminal and a bounded file inside the project."""
-    log_file = LOG_FILE
+    project_root = Path(__file__).resolve().parents[2]
+    log_directory = project_root / "logs"
+    log_directory.mkdir(parents=True, exist_ok=True)
+    log_file = log_directory / "application.log"
 
     root_logger = logging.getLogger()
     if getattr(root_logger, "_live_caption_configured", False):
@@ -50,20 +43,18 @@ def configure_logging() -> Path:
 
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
-    root_logger.addHandler(console_handler)
-    root_logger._live_caption_configured = True
 
-    try:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = DiagnosticFileHandler(
-            log_file, maxBytes=2 * 1024 * 1024, backupCount=LOG_BACKUP_COUNT, encoding="utf-8",
-        )
-    except OSError as error:
-        root_logger.warning("Application log could not be opened (%s).", type(error).__name__)
-        return log_file
+    file_handler = DiagnosticFileHandler(
+        log_file,
+        maxBytes=2 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
     file_handler.setFormatter(formatter)
     file_handler.enable_crash_tracing()
 
+    root_logger.addHandler(console_handler)
     root_logger.addHandler(file_handler)
+    root_logger._live_caption_configured = True
     return log_file
 
