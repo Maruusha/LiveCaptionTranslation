@@ -7,10 +7,13 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import logging
+from math import isfinite
 import os
 from pathlib import Path
 import re
 import sqlite3
+from tempfile import NamedTemporaryFile
 from threading import RLock
 
 from app.core.performance import PerformanceSummary
@@ -18,6 +21,7 @@ from app.core.performance import PerformanceSummary
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "history.sqlite3"
 SCHEMA_VERSION = 5
+logger = logging.getLogger(__name__)
 
 _MESSAGE_TIME = "COALESCE(capture_started_at, created_at)"
 _SESSION_SUMMARY_SELECT = f"""
@@ -220,7 +224,7 @@ class HistoryDatabase:
             if self.path != ":memory:":
                 self._connection.execute("PRAGMA journal_mode = WAL")
                 self._connection.execute("PRAGMA synchronous = NORMAL")
-            self.startup_integrity = self.integrity_check()
+            self.startup_integrity = self._quick_check()
         except Exception:
             self._connection.close()
             raise
@@ -664,8 +668,21 @@ class HistoryDatabase:
                 existing_id = self.live_caption_id(session_id, live_chunk_key)
                 if existing_id is not None:
                     return existing_id
+            if not (
+                isfinite(start_offset_seconds)
+                and isfinite(end_offset_seconds)
+                and 0 <= start_offset_seconds <= end_offset_seconds
+            ):
+                raise sqlite3.IntegrityError("Invalid caption time range.")
+            if language_confidence is not None and not 0 <= language_confidence <= 1:
+                raise sqlite3.IntegrityError("Invalid caption language confidence.")
             if speaker is not None:
                 speaker_label, session_person_id = self._store_caption_speaker(session_id, speaker)
+            elif session_person_id is not None and self._connection.execute(
+                "SELECT 1 FROM session_persons WHERE id = ? AND session_id = ?",
+                (session_person_id, session_id),
+            ).fetchone() is None:
+                raise sqlite3.IntegrityError("The speaker does not belong to this conversation.")
             cursor = self._connection.execute(
                 """
                 INSERT INTO messages(
@@ -1378,19 +1395,14 @@ class HistoryDatabase:
         grouped: dict[int, tuple[str, list[PersonVoiceSignature]]] = {}
         for row in rows:
             person_id = int(row["id"])
+            signature = self._profile_signature(row)
+            if signature is None:
+                continue
             name, signatures = grouped.setdefault(
                 person_id,
                 (str(row["name"]), []),
             )
-            signatures.append(
-                PersonVoiceSignature(
-                    embedding=bytes(row["embedding"]),
-                    model_name=str(row["model_name"]),
-                    model_version=str(row["model_version"]),
-                    dimensions=int(row["dimensions"]),
-                    quality_score=row["quality_score"],
-                )
-            )
+            signatures.append(signature)
         return [
             PersonProfile(person_id, name, tuple(signatures))
             for person_id, (name, signatures) in grouped.items()
@@ -1646,7 +1658,7 @@ class HistoryDatabase:
                        signatures.model_version, signatures.dimensions,
                        signatures.quality_score
                 FROM session_persons
-                JOIN session_voice_signatures AS signatures
+                LEFT JOIN session_voice_signatures AS signatures
                   ON signatures.session_person_id = session_persons.id
                 WHERE session_persons.session_id = ?
                 ORDER BY session_persons.id, signatures.id
@@ -1668,19 +1680,31 @@ class HistoryDatabase:
                     [],
                 ),
             )
-            signatures.append(
-                PersonVoiceSignature(
-                    embedding=bytes(row["embedding"]),
-                    model_name=str(row["model_name"]),
-                    model_version=str(row["model_version"]),
-                    dimensions=int(row["dimensions"]),
-                    quality_score=row["quality_score"],
-                )
-            )
+            if row["embedding"] is not None:
+                signature = self._profile_signature(row)
+                if signature is not None:
+                    signatures.append(signature)
         return [
             SessionSpeakerProfile(label, person_id, display_name, tuple(signatures))
             for label, person_id, display_name, signatures in grouped.values()
         ]
+
+    @staticmethod
+    def _profile_signature(row: sqlite3.Row) -> PersonVoiceSignature | None:
+        embedding = row["embedding"]
+        dimensions = row["dimensions"]
+        if (
+            not isinstance(embedding, bytes)
+            or not isinstance(dimensions, int)
+            or dimensions <= 0
+            or len(embedding) != 4 * dimensions
+        ):
+            logger.warning("Ignoring malformed voice signature for profile row %s", row["id"])
+            return None
+        return PersonVoiceSignature(
+            embedding, str(row["model_name"]), str(row["model_version"]),
+            dimensions, row["quality_score"],
+        )
 
     def get_events(self, session_id: int) -> list[HistoryEvent]:
         with self._lock:
@@ -1709,10 +1733,26 @@ class HistoryDatabase:
         )
 
     def integrity_check(self) -> tuple[str, ...]:
-        """Run SQLite's lightweight consistency check without changing data."""
+        """Check structure, foreign keys and caption ownership without changing data."""
 
         with self._lock:
-            rows = self._connection.execute("PRAGMA quick_check").fetchall()
+            details = self._quick_check()
+            if details != ("ok",):
+                return details
+            violation = self._connection.execute("PRAGMA foreign_key_check").fetchone()
+            if violation is not None:
+                return (f"Foreign key violation in {violation[0]} row {violation[1]}.",)
+            mismatch = self._connection.execute(
+                """SELECT messages.id FROM messages JOIN session_persons
+                       ON messages.session_person_id = session_persons.id
+                   WHERE messages.session_id != session_persons.session_id LIMIT 1"""
+            ).fetchone()
+            if mismatch is not None:
+                return (f"Caption {mismatch[0]} references a speaker from another conversation.",)
+        return ("ok",)
+
+    def _quick_check(self) -> tuple[str, ...]:
+        rows = self._connection.execute("PRAGMA quick_check").fetchall()
         return tuple(str(row[0]) for row in rows)
 
     def database_size_bytes(self) -> int:
@@ -1729,16 +1769,27 @@ class HistoryDatabase:
     def maintain(self) -> DatabaseMaintenanceResult:
         """Check integrity and reclaim unused SQLite pages when safe."""
 
-        details = self.integrity_check()
-        size_before = self.database_size_bytes()
-        if details != ("ok",):
-            return DatabaseMaintenanceResult(
-                integrity_ok=False,
-                integrity_details=details,
-                size_before_bytes=size_before,
-                size_after_bytes=size_before,
-            )
         with self._lock:
+            details = self.integrity_check()
+            size_before = self.database_size_bytes()
+            if details == ("ok",):
+                try:
+                    with self._connection:
+                        self._connection.execute(
+                            """INSERT INTO messages_fts(messages_fts, rank)
+                               VALUES ('integrity-check', 1)"""
+                        )
+                except sqlite3.DatabaseError as error:
+                    if error.sqlite_errorcode != sqlite3.SQLITE_CORRUPT_VTAB:
+                        raise
+                    details = ("The caption search index does not match the saved messages.",)
+            if details != ("ok",):
+                return DatabaseMaintenanceResult(
+                    integrity_ok=False,
+                    integrity_details=details,
+                    size_before_bytes=size_before,
+                    size_after_bytes=size_before,
+                )
             self._connection.execute("PRAGMA optimize")
             self._connection.commit()
             self._connection.execute("VACUUM")
@@ -1752,18 +1803,33 @@ class HistoryDatabase:
     def backup_to(self, destination: str | Path) -> Path:
         """Create a consistent SQLite backup without replacing an existing file."""
 
-        if self.path == ":memory:" and str(destination) == ":memory:":
+        if str(destination) == ":memory:":
             raise ValueError("Backup destination must be a file.")
         destination_path = Path(destination)
         if destination_path.exists():
             raise FileExistsError(f"Backup already exists: {destination_path}")
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        backup_connection = sqlite3.connect(destination_path)
+        with NamedTemporaryFile(
+            dir=destination_path.parent, prefix=f".{destination_path.name}.",
+            suffix=".tmp", delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
         try:
-            with self._lock:
-                self._connection.backup(backup_connection)
+            backup_connection = sqlite3.connect(temporary_path)
+            try:
+                with self._lock:
+                    self._connection.backup(backup_connection)
+                if backup_connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise sqlite3.DatabaseError("The backup failed SQLite's consistency check.")
+            finally:
+                backup_connection.close()
+            if os.name == "nt":
+                # Windows rename fails atomically if another writer claimed the destination.
+                temporary_path.rename(destination_path)
+            else:
+                os.link(temporary_path, destination_path)
         finally:
-            backup_connection.close()
+            temporary_path.unlink(missing_ok=True)
         return destination_path
 
     @staticmethod

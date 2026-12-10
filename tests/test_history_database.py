@@ -1,5 +1,9 @@
 import pytest
+import os
+from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from time import perf_counter
 
 from app.history.database import CaptionSpeaker, HistoryDatabase, PersonVoiceSignature
@@ -51,6 +55,110 @@ def test_session_and_messages_are_saved_and_listed() -> None:
     assert messages[0].original_text == "Bonjour"
     assert messages[0].translated_text == "Hello"
     assert messages[0].speaker_label == "Computer audio"
+
+
+def test_caption_validation_preserves_existing_history_and_reports_cross_session_links():
+    database = HistoryDatabase(":memory:")
+    session = create_session(database)
+    other_session = create_session(database)
+    person = database.upsert_session_person(
+        session_id=other_session, session_label="Person A", person_id=None, confidence=0.9,
+    )
+    caption = dict(
+        session_id=session, speaker_label="Microphone", start_offset_seconds=0.0,
+        end_offset_seconds=1.0, source_language="en", language_confidence=0.9,
+        original_text="Valid caption", target_language=None, translated_text=None,
+    )
+    message = database.add_message(**caption)
+    for fields, reason in (
+        ({"session_person_id": person}, "does not belong"),
+        ({"end_offset_seconds": -1}, "time range"),
+        ({"start_offset_seconds": float("nan")}, "time range"),
+        ({"language_confidence": 1.1}, "confidence"),
+    ):
+        with pytest.raises(sqlite3.IntegrityError, match=reason):
+            database.add_message(**(caption | fields))
+    assert [row.id for row in database.get_messages(session)] == [message]
+
+    with database._connection:
+        database._connection.execute(
+            "UPDATE messages SET session_person_id = ? WHERE id = ?", (person, message)
+        )
+    assert "another conversation" in database.integrity_check()[0]
+    assert not database.maintain().integrity_ok
+    database.close()
+
+
+def test_maintenance_detects_out_of_sync_caption_search_index():
+    database = HistoryDatabase(":memory:")
+    session_id = create_session(database)
+    database.add_message(
+        session_id=session_id, speaker_label="Microphone", start_offset_seconds=0,
+        end_offset_seconds=1, source_language="en", language_confidence=None,
+        original_text="Indexed text", target_language=None, translated_text=None,
+    )
+    with database._connection:
+        database._connection.execute("INSERT INTO messages_fts(messages_fts) VALUES ('delete-all')")
+    assert database.integrity_check() == ("ok",)
+    assert "search index" in database.maintain().integrity_details[0]
+    assert database.get_messages(session_id)[0].original_text == "Indexed text"
+    database.close()
+
+
+def test_abrupt_exit_keeps_committed_caption_and_rolls_back_uncommitted_update(tmp_path):
+    history_path = tmp_path / "interrupted.sqlite3"
+    database = HistoryDatabase(history_path)
+    session_id = create_session(database)
+    database.close()
+    script = """
+import os
+import sys
+from app.history.database import HistoryDatabase
+
+database = HistoryDatabase(sys.argv[1])
+session_id = int(sys.argv[2])
+message_id = database.add_message(
+    session_id=session_id, speaker_label="Microphone", start_offset_seconds=0,
+    end_offset_seconds=1, source_language="en", language_confidence=None,
+    original_text="Committed", target_language=None, translated_text=None,
+)
+database._connection.execute(
+    "UPDATE messages SET original_text = 'Abandoned' WHERE id = ?", (message_id,)
+)
+assert database._connection.in_transaction
+os._exit(19)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(history_path), str(session_id)], timeout=15,
+    )
+    assert child.returncode == 19
+    recovered = HistoryDatabase(history_path)
+    assert [row.original_text for row in recovered.get_messages(session_id)] == ["Committed"]
+    assert recovered.list_sessions("Committed")[0].id == session_id
+    assert not recovered.list_sessions("Abandoned")
+    assert recovered.maintain().integrity_ok
+    recovered.close()
+
+
+def test_malformed_voice_signature_is_ignored_without_losing_healthy_rows():
+    database = HistoryDatabase(":memory:")
+    session_id = create_session(database)
+    speaker_id = database.upsert_session_person(
+        session_id=session_id, session_label="Person A", person_id=None, confidence=0.9,
+    )
+    for payload in (b"\x00\x00\x80\x3f", b"bad"):
+        database.add_session_voice_signature(
+            session_person_id=speaker_id, embedding=payload, model_name="speaker",
+            model_version="1", dimensions=1, quality_score=0.9,
+        )
+    database.remember_session_person(speaker_id, "Alice")
+
+    [remembered] = database.list_person_profiles()
+    [local] = database.list_session_speaker_profiles(session_id)
+    assert len(remembered.signatures) == len(local.signatures) == 1
+    assert remembered.signatures == local.signatures
+    assert database.list_people()[0].signature_count == 2
+    database.close()
 
 
 def test_timeline_cursor_preserves_ties_and_capture_order_across_pages(tmp_path):
@@ -431,6 +539,34 @@ def test_backup_can_be_opened_as_a_complete_recovery_copy(tmp_path) -> None:
     assert recovered.get_session(session_id).title == "Backup conversation"
     assert recovered.get_messages(session_id)[0].original_text == "Stored safely"
     recovered.close()
+
+
+def test_backup_keeps_destination_claimed_while_snapshot_is_in_progress(tmp_path, monkeypatch):
+    database = HistoryDatabase(":memory:")
+    backup_path = tmp_path / "raced.sqlite3"
+
+    if os.name == "nt":
+        publish = Path.rename
+
+        def claim_destination(source, target):
+            Path(target).write_bytes(b"already claimed")
+            return publish(source, target)
+
+        monkeypatch.setattr(Path, "rename", claim_destination)
+    else:
+        publish = os.link
+
+        def claim_destination(source, target):
+            Path(target).write_bytes(b"already claimed")
+            return publish(source, target)
+
+        monkeypatch.setattr(os, "link", claim_destination)
+
+    with pytest.raises(FileExistsError):
+        database.backup_to(backup_path)
+    assert backup_path.read_bytes() == b"already claimed"
+    assert list(tmp_path.iterdir()) == [backup_path]
+    database.close()
 
 
 def test_fresh_database_creates_complete_history_schema(tmp_path) -> None:

@@ -406,6 +406,32 @@ def test_speaker_can_finish_while_original_history_write_is_blocked(worker_sessi
     assert stored.translated_text == "Bonjour"
 
 
+def test_missing_speaker_callback_does_not_block_live_caption_or_shutdown(worker_session):
+    discarded = Event()
+
+    def configure(monitor, _history):
+        worker = monitor.pipeline.speaker_worker
+        worker._model_factory = lambda: SimpleNamespace(
+            dimension=2, compute=lambda _: np.array([1.0, 0.0], dtype=np.float32),
+        )
+        worker._result_callback = lambda _: discarded.set()
+
+    window, monitor, history, _ = worker_session(WorkerStage.SPEAKER, configure=configure)
+    session_id = window._session.history_session_id
+    try:
+        monitor.pipeline._handle_speech_segment(SpeechSegment(np.ones(16_000), 0, 16_000))
+        assert discarded.wait(timeout=3)
+        wait_until(lambda: bool(window.caption_chat.messages))
+    finally:
+        window.stop_button.click()
+        wait_until(lambda: window.runtime_state is RuntimeState.IDLE)
+    [stored] = history.get_messages(session_id)
+    assert (stored.original_text, stored.translated_text) == ("Hello", "Bonjour")
+    assert stored.speaker_label == "Microphone"
+    assert stored.session_person_id is None
+    assert not monitor.pipeline._awaiting_speaker
+
+
 def test_failure_during_stop_marks_history_incomplete_before_queued_gui_event(
     worker_session, monkeypatch
 ):

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import logging
+from math import isfinite
 from threading import Condition, Event, Lock
 from time import monotonic
 from typing import Protocol, runtime_checkable
@@ -138,6 +139,8 @@ class CaptionPipeline:
         self._speaker_work_shed = 0
         self._live_audio_active = Event()
         self._last_level_update = 0.0
+        self._last_invalid_audio_warning = float("-inf")
+        self._invalid_audio_blocks = 0
         self._capture_origin: float | None = None
         self._wall_origin: datetime | None = None
         self._capture_end = 0.0
@@ -314,7 +317,7 @@ class CaptionPipeline:
             return self._pending_caption_count > 0
 
     def cancel_pending_captions(self) -> int:
-        """Discard queued recognition and translation jobs."""
+        """Discard queued caption work while active inference finishes."""
         cancelled = 0
         if self.translation_worker is not None:
             cancelled += self.translation_worker.cancel_pending()
@@ -353,22 +356,36 @@ class CaptionPipeline:
         """Downmix one capture block and submit it to the shared pipeline."""
         if self.fatal_failure is not None:
             return
-        samples = np.asarray(input_data, dtype=np.float32)
+        now = monotonic()
+        try:
+            samples = np.asarray(input_data, dtype=np.float32)
+        except (TypeError, ValueError, OverflowError):
+            self._warn_invalid_audio(now)
+            return
+        if samples.ndim not in (1, 2):
+            self._warn_invalid_audio(now)
+            return
         if samples.size == 0:
             return
-        mono_samples = (
-            np.mean(samples, axis=1, dtype=np.float32)
-            if samples.ndim == 2 and samples.shape[1] > 1
-            else samples.reshape(-1)
-        )
-        now = monotonic()
-        duration = mono_samples.size / sample_rate
+        minimum, maximum = float(samples.min()), float(samples.max())
+        valid = isfinite(minimum) and isfinite(maximum)
+        if valid:
+            if minimum < -1.0 or maximum > 1.0:
+                samples = np.clip(samples, -1.0, 1.0)
+            mono_samples = (
+                np.mean(samples, axis=1, dtype=np.float32)
+                if samples.ndim == 2 and samples.shape[1] > 1
+                else samples.reshape(-1)
+            )
+            if now - self._last_level_update >= 0.05:
+                self._last_level_update = now
+                notify_worker(self._level_callback, float(calculate_input_level(mono_samples)))
+        else:
+            self._warn_invalid_audio(now)
+        duration = samples.shape[0] / sample_rate
         if captured_at is None:
             # Some backends only expose the completed block, not its first-sample time.
             captured_at = now - duration
-        if now - self._last_level_update >= 0.05:
-            self._last_level_update = now
-            notify_worker(self._level_callback, float(calculate_input_level(mono_samples)))
         with self._failure_lock:
             if self._fatal_failure is not None:
                 return
@@ -386,16 +403,25 @@ class CaptionPipeline:
             if self._new_run:
                 self._run_start = offset
                 self._new_run = False
-            self.audio_buffer.put(
-                mono_samples,
-                sample_rate=sample_rate,
-                captured_at=captured_at,
-                position=AudioPosition(offset, self._run_start, self._wall_origin, self._continuity),
-            )
+            position = AudioPosition(offset, self._run_start, self._wall_origin, self._continuity)
+            if valid:
+                self.audio_buffer.put(
+                    mono_samples, sample_rate=sample_rate, captured_at=captured_at, position=position,
+                )
+            else:
+                self.audio_buffer.discard_frame(duration, position=position)
             self._capture_end = offset + duration
+
+    def _warn_invalid_audio(self, now: float) -> None:
+        self._invalid_audio_blocks += 1
+        if now - self._last_invalid_audio_warning >= 1.0:
+            self._last_invalid_audio_warning = now
+            self._warning_callback(f"Invalid audio blocks dropped: {self._invalid_audio_blocks}.")
 
     def prepare(self, cancel_event: Event) -> None:
         check_capture_cancelled(cancel_event)
+        self.audio_buffer.reopen()
+        self.processed_audio_buffer.reopen()
         if self._performance_start is None:
             self._performance_start = take_process_snapshot()
             self.last_performance_report = None
@@ -429,14 +455,15 @@ class CaptionPipeline:
     def pause(self) -> Exception | None:
         """Flush accepted audio but leave caption-model workers running."""
         self._live_audio_active.clear()
-        return self._stop_workers(self.processing_worker, self.voice_activity_worker)
+        self.audio_buffer.close()
+        processing_error = self._stop_workers(self.processing_worker)
+        self.processed_audio_buffer.close()
+        vad_error = self._stop_workers(self.voice_activity_worker)
+        return processing_error or vad_error
 
     def stop(self) -> Exception | None:
-        self._live_audio_active.clear()
-        stop_error = self._stop_workers(
-            self.processing_worker, self.voice_activity_worker,
-            self.recognition_worker, self.speaker_worker,
-        )
+        audio_error = self.pause()
+        stop_error = self._stop_workers(self.recognition_worker, self.speaker_worker)
         if not any(
             worker is not None and worker.is_running
             for worker in (self.recognition_worker, self.speaker_worker)
@@ -446,7 +473,7 @@ class CaptionPipeline:
                 self._pending_speaker_results.clear()
                 self._awaiting_speaker.clear()
         translation_error = self._stop_workers(self.translation_worker)
-        return stop_error or translation_error
+        return audio_error or stop_error or translation_error
 
     @staticmethod
     def _stop_workers(

@@ -404,6 +404,38 @@ def test_main_interface_choices_persist_between_windows() -> None:
     restored.close()
 
 
+def test_setting_changes_reach_the_ini_file_while_window_is_open(tmp_path, monkeypatch):
+    create_application(["settings-save-test"])
+    settings_path = tmp_path / "settings.ini"
+    monkeypatch.setenv("LIVE_CAPTION_SETTINGS_PATH", str(settings_path))
+    window = MainWindow(device_provider=microphone_fixture)
+    window.speech_sensitivity_slider.setValue(8)
+    window.caption_view_selector.setCurrentIndex(1)
+
+    def saved():
+        return settings_path.is_file() and all(
+            setting in settings_path.read_text(encoding="utf-8")
+            for setting in ("speech_sensitivity=8", "caption_view=original")
+        )
+
+    wait_until(saved)
+    assert not window._close_completed
+    assert window.runtime_state is RuntimeState.IDLE
+    window.close()
+
+
+def test_unwritable_settings_report_a_save_failure(tmp_path, monkeypatch):
+    create_application(["settings-save-test"])
+    settings_path = tmp_path / "settings.ini"
+    settings_path.mkdir()
+    monkeypatch.setenv("LIVE_CAPTION_SETTINGS_PATH", str(settings_path))
+    window = MainWindow(device_provider=microphone_fixture)
+    window.speech_sensitivity_slider.setValue(8)
+
+    wait_until(lambda: window.statusBar().currentMessage() == "Could not save interface settings")
+    window.close()
+
+
 def test_audio_source_devices_and_overlay_visibility_persist() -> None:
     create_application(["live-caption-translation-test"])
     settings = MemorySettings()
@@ -470,6 +502,56 @@ def test_missing_saved_audio_device_falls_back_to_connected_default() -> None:
     assert window.computer_audio_source_button.isChecked()
     assert window.output_selector.currentData().id == "speaker-1"
     assert window.start_stop_button.isEnabled()
+    assert "previous output is unavailable" in window.statusBar().currentMessage()
+    window.close()
+
+
+def test_output_name_fallback_requires_a_unique_match_when_output_is_first_opened():
+    create_application(["device-selection-test"])
+    settings = MemorySettings()
+    settings.setValue("ui/output_device_id", "old-headphones")
+    settings.setValue("ui/output_device_name", "Casque E\u0301tage")
+    outputs = [
+        OutputAudioDevice("default", "Speakers", True),
+        OutputAudioDevice("new-headphones", "Casque Étage"),
+    ]
+    window = MainWindow(
+        device_provider=microphone_fixture,
+        output_device_provider=lambda: outputs,
+        interface_settings=settings,
+    )
+    window.computer_audio_source_button.click()
+    assert window.output_selector.currentData().id == "new-headphones"
+    window.close()
+
+    settings.setValue("ui/output_device_id", "old-headphones")
+    outputs.append(OutputAudioDevice("other-headphones", "Casque Étage"))
+    restored = MainWindow(
+        device_provider=microphone_fixture,
+        output_device_provider=lambda: outputs,
+        interface_settings=settings,
+    )
+    assert restored.output_selector.currentData().id == "default"
+    assert "previous output is unavailable" in restored.statusBar().currentMessage()
+    restored.close()
+
+
+def test_microphone_device_change_burst_refreshes_once():
+    create_application(["device-refresh-test"])
+    refreshes = []
+
+    def refresh():
+        refreshes.append(True)
+        return microphone_fixture()
+
+    window = MainWindow(device_provider=refresh)
+    assert refreshes == [True]
+    refreshes.clear()
+    for _ in range(5):
+        window._media_devices.audioInputsChanged.emit()
+    assert not refreshes
+    wait_until(lambda: bool(refreshes))
+    assert refreshes == [True]
     window.close()
 
 
@@ -1923,6 +2005,20 @@ def test_history_maintenance_control_reports_healthy_database() -> None:
     assert "healthy" in information.call_args.args[1].lower()
     assert window.statusBar().currentMessage() == "History database is healthy"
     window.close()
+
+
+def test_maintenance_waits_for_pending_caption_work() -> None:
+    create_application(["history-maintenance-test"])
+    history = HistoryDatabase(":memory:")
+    window = MainWindow(device_provider=microphone_fixture, history_database=history)
+    with patch.object(window._session, "caption_work_pending", return_value=True), patch.object(
+        history, "maintain"
+    ) as maintain:
+        window.conversation_sidebar.maintenance_button.click()
+    maintain.assert_not_called()
+    assert "Wait for caption processing" in window.statusBar().currentMessage()
+    window.close()
+    history.close()
 
 
 def test_window_close_releases_only_the_database_it_owns() -> None:

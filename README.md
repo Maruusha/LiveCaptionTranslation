@@ -56,6 +56,10 @@ See the [speaker model sources and checksums](app/speakers/MODELS.md) and the [p
 
 Conversation history and voice signatures are stored locally in `data/history.sqlite3`. Raw audio is processed in memory and is not saved as a recording. Logs are stored in `logs/`.
 
+History uses SQLite write-ahead logging with normal synchronization. Committed captions survive an application crash. An operating-system crash or power loss can lose recent commits. Keep complete SQLite backups when preserving history. A backup can contain both transcripts and voice signatures.
+
+Voice matching across conversations requires explicit approval. **Forget voice** removes reusable signatures and restores the original Person labels in linked conversations. Conversation-specific signatures stay with their saved conversations and are removed when those conversations are deleted. Existing backup files retain their copies.
+
 To install test tools and run the tests:
 
 ```powershell

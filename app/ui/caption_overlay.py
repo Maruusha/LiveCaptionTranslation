@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -153,20 +153,39 @@ class CaptionOverlay(QWidget):
         self._render_colours()
 
     def ensure_visible_on_screen(self) -> None:
-        """Move a restored overlay back if its old monitor is unavailable."""
+        """Fit a restored overlay to the screen that contains most of it."""
 
         frame = self.frameGeometry()
-        screens = QGuiApplication.screens()
-        if any(frame.intersects(screen.availableGeometry()) for screen in screens):
+        intersecting = []
+        for screen in QGuiApplication.screens():
+            available = screen.availableGeometry()
+            overlap = frame.intersected(available)
+            if not overlap.isEmpty():
+                intersecting.append((overlap.width() * overlap.height(), available))
+        if intersecting:
+            _, available = max(intersecting, key=lambda match: match[0])
+            self._fit_to_screen(available)
+        else:
+            self.reset_position()
+
+    def reset_position(self) -> None:
+        parent = self.parentWidget()
+        screen = parent.screen() if parent is not None else QGuiApplication.primaryScreen()
+        if screen is None:
             return
-        primary = QGuiApplication.primaryScreen()
-        if primary is None:
-            return
-        available = primary.availableGeometry()
+        available = screen.availableGeometry()
         self.move(
             available.center().x() - self.width() // 2,
             available.bottom() - self.height() - 40,
         )
+        self._fit_to_screen(available)
+
+    def _fit_to_screen(self, available: QRect) -> None:
+        self.resize(min(self.width(), available.width()), min(self.height(), available.height()))
+        frame = self.frameGeometry()
+        x = max(available.left(), min(frame.left(), available.right() + 1 - frame.width()))
+        y = max(available.top(), min(frame.top(), available.bottom() + 1 - frame.height()))
+        self.move(x, y)
 
     def _render_colours(self) -> None:
         warning = bool(self._message and self._message["warning"])

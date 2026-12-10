@@ -334,7 +334,7 @@ class SessionService:
             cancelling=(
                 self.start_operation is not None and self.start_operation.cancelled.is_set()
             ),
-            captions_pending=self.state is RuntimeState.PAUSED and self._caption_work_pending(),
+            captions_pending=self.state is RuntimeState.PAUSED and self.caption_work_pending(),
         )
 
     def start(self, capture: ActiveCapture, preferred_language: str | None) -> None:
@@ -710,7 +710,8 @@ class SessionService:
                 source_is_active=capture.monitor.is_active,
             )
 
-    def _caption_work_pending(self) -> bool:
+    def caption_work_pending(self) -> bool:
+        """Report queued or active recognition, speaker and translation work."""
         pipeline = self.capture.pipeline if self.capture is not None else None
         if getattr(pipeline, "has_pending_captions", False):
             return True

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Full, Queue
+import re
 from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Protocol
@@ -18,7 +19,10 @@ from app.speakers.identification import SpeakerIdentification
 
 
 MODEL_ROOT = Path(__file__).resolve().parents[2] / "models" / "translation"
-SUPPORTED_LANGUAGES = {"en", "fr"}
+TRANSLATION_TARGETS = {"en": "fr", "fr": "en"}
+LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*", re.ASCII)
+MAX_SOURCE_TOKENS = 160
+MAX_TRANSLATED_TOKENS = 256
 MAX_COMBINED_RESULT_WAITING = 32
 logger = logging.getLogger(__name__)
 
@@ -82,21 +86,41 @@ class CTranslate2TranslationModel:
         )
 
     def translate(self, text: str) -> str:
-        source_tokens = [
-            *self._source_tokenizer.encode(text, out_type=str),
-            "</s>",
-        ]
-        result = self._translator.translate_batch(
-            [source_tokens],
-            beam_size=1,
-            max_decoding_length=256,
-        )[0]
-        target_tokens = [
-            token
-            for token in result.hypotheses[0]
-            if token not in {"</s>", "<pad>"}
-        ]
-        return self._target_tokenizer.decode(target_tokens).strip()
+        source_tokens = self._source_tokenizer.encode(text, out_type=str)
+        translated = []
+        start = 0
+        while start < len(source_tokens):
+            end = min(start + MAX_SOURCE_TOKENS, len(source_tokens))
+            if end < len(source_tokens):
+                end = self._split_boundary(source_tokens, start, end)
+            result = self._translator.translate_batch(
+                [[*source_tokens[start:end], "</s>"]],
+                beam_size=1,
+                max_input_length=0,
+                max_decoding_length=MAX_TRANSLATED_TOKENS,
+                return_end_token=True,
+            )[0]
+            hypothesis = result.hypotheses[0]
+            if not hypothesis or hypothesis[-1] != "</s>":
+                raise TranslationError("The translation did not finish within the output limit.")
+            target_tokens = [token for token in hypothesis[:-1] if token != "<pad>"]
+            part = self._target_tokenizer.decode(target_tokens).strip()
+            if not part:
+                raise TranslationError("The translation model returned an empty text segment.")
+            translated.append(part)
+            start = end
+        return " ".join(translated)
+
+    @staticmethod
+    def _split_boundary(tokens: list[str], start: int, limit: int) -> int:
+        # Prefer a sentence ending in the latter half of the available range.
+        for end in range(limit, (start + limit) // 2, -1):
+            if tokens[end - 1].endswith((".", "!", "?", "…")) and tokens[end].startswith("▁"):
+                return end
+        for end in range(limit, start, -1):
+            if tokens[end].startswith("▁"):
+                return end
+        return limit
 
 
 def create_translation_model(
@@ -104,7 +128,7 @@ def create_translation_model(
     target_language: str,
 ) -> TextTranslationModel:
     """Load one translation direction strictly from the project folder."""
-    if {source_language, target_language} != SUPPORTED_LANGUAGES:
+    if source_language not in TRANSLATION_TARGETS or TRANSLATION_TARGETS[source_language] != target_language:
         raise TranslationError(
             f"Unsupported translation direction: {source_language} to "
             f"{target_language}."
@@ -129,11 +153,14 @@ def create_translation_model(
 
 
 def normalized_language(language: str | None) -> str:
-    return (language or "").casefold().split("-", 1)[0]
+    code = (language or "").strip().lower()
+    if not LANGUAGE_CODE.fullmatch(code):
+        return ""
+    return code.replace("_", "-").split("-", 1)[0]
 
 
 def translation_target(language: str | None) -> str | None:
-    return {"en": "fr", "fr": "en"}.get(normalized_language(language))
+    return TRANSLATION_TARGETS.get(normalized_language(language))
 
 
 class LocalTranslator:
@@ -145,14 +172,21 @@ class LocalTranslator:
     ) -> None:
         self._model_factory = model_factory
         self._models: dict[tuple[str, str], TextTranslationModel] = {}
+        self._load_errors: dict[tuple[str, str], str] = {}
 
     def translate(self, text: str, source: str | None, target: str) -> str:
         direction = (normalized_language(source), target)
-        if set(direction) != SUPPORTED_LANGUAGES:
+        if TRANSLATION_TARGETS.get(direction[0]) != target:
             raise TranslationError("Unsupported translation direction.")
+        if direction in self._load_errors:
+            raise TranslationError(self._load_errors[direction])
         model = self._models.get(direction)
         if model is None:
-            model = self._models[direction] = self._model_factory(*direction)
+            try:
+                model = self._models[direction] = self._model_factory(*direction)
+            except Exception as error:
+                self._load_errors[direction] = str(error) or "The local translation model could not load."
+                raise
         translated = model.translate(text).strip()
         if not translated:
             raise TranslationError("The translation model returned empty text.")
@@ -264,7 +298,7 @@ class TranslationWorker:
             return False
 
         source_language = normalized_language(recognition.language)
-        if source_language not in SUPPORTED_LANGUAGES:
+        if source_language not in TRANSLATION_TARGETS:
             with self._stats_lock:
                 self._unsupported_captions += 1
             logger.info(
