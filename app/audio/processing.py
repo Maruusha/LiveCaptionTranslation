@@ -80,7 +80,7 @@ class AudioProcessingWorker:
         if thread is None:
             return
 
-        self._stop_event.set()
+        self.source_queue.stop_consumer(self._stop_event)
         thread.join(timeout=timeout)
         if thread.is_alive():
             raise AudioProcessingError("The audio processing worker did not stop.")
@@ -117,11 +117,9 @@ class AudioProcessingWorker:
 
         try:
             while True:
-                frame = self.source_queue.get(timeout=0.05)
+                frame = self.source_queue.get(stop_event=self._stop_event)
                 if frame is None:
-                    if self._stop_event.is_set() or self.source_queue.closed:
-                        break
-                    continue
+                    break
                 if (
                     previous is None
                     or frame.sequence != previous.sequence + 1
@@ -186,4 +184,3 @@ class AudioProcessingWorker:
         with self._stats_lock:
             self._output_frames += 1
             self._output_seconds += output.size / self.output_sample_rate
-

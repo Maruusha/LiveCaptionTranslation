@@ -400,5 +400,3 @@ def test_result_callback_error_does_not_strand_later_captions() -> None:
     assert len(failures) == 1
     assert "delivery" in failures[0].description.lower()
     assert not failures[0].requires_stop
-
-

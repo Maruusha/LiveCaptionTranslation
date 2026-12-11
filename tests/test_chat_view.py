@@ -1,7 +1,3 @@
-import os
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 from app.main import create_application
 from app.ui.chat_view import CaptionChatView
 
@@ -188,4 +184,3 @@ def test_history_reload_does_not_apply_stale_scroll_after_switching() -> None:
     assert len(chat.messages) == 1
     assert chat.verticalScrollBar().value() == 0
     chat.close()
-

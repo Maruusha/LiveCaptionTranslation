@@ -4,7 +4,7 @@ import numpy as np
 from dataclasses import replace
 
 from app.audio import microphone
-from app.audio.pipeline import CaptionPipeline, calculate_input_level
+from app.audio.pipeline import MAX_SPEAKER_MATCHES_WAITING, CaptionPipeline, calculate_input_level
 from app.speakers.identification import SpeakerIdentification
 from app.speech.recognition import RecognitionResult
 from app.speech.vad import SpeechSegment
@@ -40,6 +40,37 @@ def test_live_caption_backlog_sheds_optional_work_until_capture_pauses() -> None
     pipeline.pause()
     pipeline._handle_recognition_result(RecognitionResult(512, 1024, "Goodbye", "en", 1.0, 0.1))
     assert pipeline.translation_stats.queued_captions == 1
+
+
+def test_skipped_speaker_jobs_do_not_displace_a_real_late_result(monkeypatch):
+    originals, updates = [], []
+    pipeline = CaptionPipeline(
+        lambda _: None, lambda _: None, caption_callback=lambda _: None, speaker_profiles=(),
+    )
+    pipeline.original_caption_callback = originals.append
+    pipeline.caption_speaker_callback = updates.append
+    pipeline.begin_capture()
+
+    def recognize(segment, *, audio_ended_at):
+        pipeline._handle_recognition_result(RecognitionResult(
+            segment.start_sample, segment.end_sample, "Hello", "en", 1.0, 0.1,
+        ))
+        return True
+
+    monkeypatch.setattr(pipeline.recognition_worker, "submit", recognize)
+    samples = np.ones(512, dtype=np.float32)
+    pipeline._handle_speech_segment(SpeechSegment(samples, 0, 512))
+    monkeypatch.setattr(pipeline, "_caption_priority_active", lambda: True)
+    for index in range(1, MAX_SPEAKER_MATCHES_WAITING + 1):
+        pipeline._handle_speech_segment(SpeechSegment(samples, index * 512, (index + 1) * 512))
+
+    assert len(originals) == MAX_SPEAKER_MATCHES_WAITING + 1
+    assert pipeline.speaker_identification_stats.queued_segments == 1
+    assert pipeline.speaker_work_shed == MAX_SPEAKER_MATCHES_WAITING
+    speaker = SpeakerIdentification(0, 512, "Person A", 0, None, 1.0, None)
+    pipeline._handle_speaker_result(speaker)
+    assert [(update.chunk_key, update.speaker) for update in updates] == [("0:512", speaker)]
+    assert not pipeline._awaiting_speaker
 
 
 def test_monitor_passes_maximum_chunk_length_to_vad() -> None:
@@ -241,4 +272,3 @@ def test_monitor_joins_recognition_and_speaker_results_by_timestamp() -> None:
     assert submitted == []
     monitor.pipeline._handle_speaker_result(speaker)
     assert submitted == [(recognition, speaker), (later_recognition, later_speaker)]
-

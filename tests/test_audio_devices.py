@@ -100,4 +100,3 @@ def test_refresh_restarts_portaudio_before_listing(monkeypatch) -> None:
 
     assert calls == ["terminate", "initialize"]
     assert result == expected_devices
-

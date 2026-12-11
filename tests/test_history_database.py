@@ -610,6 +610,29 @@ def test_restore_rejects_an_inconsistent_search_index_without_publishing(tmp_pat
     assert not list(tmp_path.glob(".*.tmp*"))
 
 
+@pytest.mark.parametrize(("damage", "missing"), [
+    ("DROP TABLE session_events", "table session_events"),
+    ("ALTER TABLE sessions DROP COLUMN preferred_source_language", "preferred_source_language"),
+    ("ALTER TABLE session_performance DROP COLUMN summary", "summary"),
+    ("DROP TRIGGER messages_fts_after_insert", "trigger messages_fts_after_insert"),
+    ("DROP INDEX session_persons_label_index", "index session_persons_label_index"),
+])
+def test_restore_rejects_an_incomplete_schema_before_publishing(tmp_path, damage, missing):
+    source, destination = tmp_path / "source.sqlite3", tmp_path / "restored.sqlite3"
+    database = HistoryDatabase(source)
+    create_session(database)
+    database._connection.execute(damage)
+    database.close()
+    before = source.read_bytes()
+
+    with pytest.raises(sqlite3.DatabaseError, match=missing):
+        HistoryDatabase.restore_backup(source, destination)
+
+    assert source.read_bytes() == before
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".*.tmp*"))
+
+
 def test_process_exit_during_caption_write_rolls_back_related_data(tmp_path):
     database_path = tmp_path / "interrupted.sqlite3"
     database = HistoryDatabase(database_path)
@@ -730,7 +753,8 @@ def test_fresh_database_creates_complete_history_schema(tmp_path) -> None:
     assert not list(tmp_path.glob("*.backup*"))
 
 
-def test_version_five_history_without_optional_tables_stays_readable(tmp_path):
+@pytest.mark.parametrize("restore", [False, True])
+def test_version_five_history_without_optional_tables_stays_readable(tmp_path, restore):
     database_path = tmp_path / "existing.sqlite3"
     database = HistoryDatabase(database_path)
     session_id = create_session(database)
@@ -743,6 +767,8 @@ def test_version_five_history_without_optional_tables_stays_readable(tmp_path):
     database._connection.execute("DROP TABLE session_performance")
     database.close()
 
+    if restore:
+        database_path = HistoryDatabase.restore_backup(database_path, tmp_path / "restored.sqlite3")
     reopened = HistoryDatabase(database_path)
     try:
         message = reopened.get_message(session_id, message_id)
@@ -958,4 +984,3 @@ def test_remembered_people_can_be_managed_without_deleting_conversations() -> No
     assert database.list_people() == []
     assert database.get_session(alice_session) is not None
     assert database.get_session(bob_session) is not None
-

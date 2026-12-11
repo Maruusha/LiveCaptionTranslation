@@ -5,8 +5,10 @@ from hashlib import file_digest
 import json
 from pathlib import Path
 
+from app.core.paths import models_directory
 
-MODEL_ROOT = Path(__file__).resolve().parents[2] / "models"
+
+MODEL_ROOT = models_directory()
 
 
 @dataclass(frozen=True, slots=True)

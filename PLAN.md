@@ -1,129 +1,65 @@
-# Local French ↔ English Live Captions
+# Live Caption Translation — product plan
 
-## Goal and rules
+The first release targets local French ↔ English captions on Windows. The app saves conversations for later reading and lets users delete them. Keep dependencies, caches and models in the project. Use one Whisper worker with four CPU threads. Validate the runtime before the chat redesign and Windows packaging. For requested Git work, use the shell or the current GitHub Desktop installation. [Setup and controls](README.md)
 
-A Windows desktop app for local microphone/computer-audio captions, French ↔ English translation, optional speaker labels, and saved conversations.
-
-- Run offline after models are installed. Keep audio, text, and voice signatures local; do not save raw audio by default.
-- Save every final caption and visible skip/error to history; users can delete conversations afterward.
-- Work and verify in small stages. Finish major runtime validation before the WhatsApp-inspired UI redesign, then package the app.
-- Use project-local environments, packages, models, caches, and helpers. Use `.venv`; use local `.conda` only if needed. Do not install globally.
-- Keep one Whisper worker: multiple workers previously harmed game performance on this PC.
-- Make Git changes only when requested.
-
-## Stack and files
-
-| Component | Current choice |
-|---|---|
-| UI | PySide6 widgets |
-| Microphone / computer output | sounddevice / SoundCard WASAPI loopback |
-| Conversion / speech detection | soxr to mono 16 kHz / package-bundled Silero ONNX VAD |
-| Captions | faster-whisper small, CPU INT8, one worker with four CPU threads |
-| Translation | Marian OPUS-MT FR→EN and EN→FR through CTranslate2 INT8 |
-| Live speaker labels | sherpa-onnx TitaNet embeddings, one CPU thread |
-| Offline speaker diagnostic | sherpa-onnx segmentation + embeddings, two CPU threads |
-| History | SQLite, WAL, FTS5, schema version 5 |
-| Packaging | PyInstaller planned |
-
-See the [runtime pins](requirements.txt), [test dependencies](requirements-dev.txt) and [speaker model checksums](app/speakers/MODELS.md).
+## From sound to a saved message
 
 ```text
-.venv/                 Local Python environment
-.cache/                Package/download/test caches
-models/speech/         faster-whisper-small
-models/translation/    OPUS-MT CTranslate2 INT8, both directions
-models/speakers/       TitaNet, segmentation model, evaluation sample
-data/history.sqlite3   Conversations and speaker data
-logs/application.log   Rotating diagnostics
-vendor/ or tools/      Future bundled helpers
+Microphone (sounddevice) or selected Windows output (SoundCard loopback)
+  → downmix to mono (NumPy) → bounded input queue → resample to 16 kHz (soxr)
+  → bounded processed queue → Silero VAD → completed speech chunk
+      ├─ faster-whisper small, CPU INT8 → save original in SQLite
+      │    ├─ show original in chat
+      │    └─ French or English → OPUS-MT via CTranslate2 → update translation
+      └─ optional TitaNet embedding → match speaker → update same message
 ```
 
-These generated/local directories stay outside Git. UI settings use Qt's application configuration directory unless LIVE_CAPTION_SETTINGS_PATH overrides it. LIVE_CAPTION_HISTORY_PATH overrides history. Tests use in-memory stores by default and temporary files for disk-specific checks.
+- **Capture.** One endpoint at a time. Loopback captures everything playing through that output. Each audio queue holds up to five seconds. Dropped audio creates a gap on the timeline. Pause and Stop drain accepted frames, including a frame arriving as a waiting worker shuts down.
+- **Speech boundaries.** Maximum chunk length is 5–60 seconds, default 30. Silero defaults to 0.5 sensitivity threshold, 400 ms of end silence and 100 ms of padding. Isolated speech under 200 ms is filtered. The short tail of a longer utterance stays attached to its speech timeline when a chunk reaches the cap.
+- **Language.** Manual French or English supplies the language to Whisper. Automatic locks after five consecutive strong French or English detections at 90% confidence or higher. It rechecks every fifth locked chunk, unlocks on a confident switch or three weak chunks, and retries the third weak chunk unless it was a detection check. Deferred older chunks use independent language detection. Only French and English route to translation.
+- **Backlog.** Recognition, speaker matching and translation each allow eight waiting jobs. With four live Whisper chunks waiting, new speaker checks are skipped and eligible translations can be saved for later. Accepted speaker jobs can still update their own bubbles. At 60 seconds of waiting, Whisper takes the newest available chunk next. It backfills older audio when the live queue clears, within limits of 32 chunks, 120 seconds and 8 MiB. Speech beyond those limits is marked skipped.
+- **Controls.** Pause finishes the current speech span and leaves model queues running. Resume keeps the session and speaker labels. Stop drains work in the background. **Hide progress** hides the estimate, **Translate later** defers eligible translations, and **Skip remaining** cancels queued inference. Stop keeps the app open.
+- **Lifecycle.** Runtime states are idle, starting, live, pausing, paused, resuming, stopping and error. Saved sessions are live, paused, completed or incomplete. Critical capture, VAD or worker failure stops intake. After a process interruption, the next opener recovers unfinished sessions under a per-history-file lock.
 
-Use Git from the shell or through the current GitHub Desktop installation.
+## Chat and speakers
 
-The [README](README.md) covers installation, launch and tests.
+- The sidebar lists conversations and searches titles, originals and translations. In-chat search jumps to a matching message. Refresh preserves the selection and scroll position. New captions follow the bottom when the reader is already there.
+- Bubbles use local speech-start time in **HH:MM:SS**. Older captions completed later go back into speech order. Translations and late speaker matches update the existing message.
+- Optional speaker detection starts off by default. Each chunk gets at most one label. Session labels run from Person A through Z, AA and onward. Speech under 0.8 seconds yields Unknown when checked. Voice match settings 1–9 cover similarity thresholds 0.49–0.81, with 0.65 as the default. Each session speaker can keep up to five signatures.
+- **Remember or rename speaker…** approves cross-session recognition. The people manager supports renaming, disabling recognition, merging, forgetting and deletion. Changes to people preserve conversation text. Offline diarization can estimate speaker turns and overlap. Reliable live separation of simultaneous voices remains open.
+- PySide6 restores the selected source, devices, language, display mode, processing controls, sidebar and overlay settings. The movable overlay supports font, colour, opacity, click-through and position reset. Capture starts on user request.
 
-For a separate live test, point `LIVE_CAPTION_HISTORY_PATH` at a test database under `.cache/test-audio/`. Set the override for the test process so your usual launch still opens your regular history. At the end of the run, stop capture, close the test copy normally, and verify that the process exited and released its history lock.
+## Storage and diagnostics
 
-## Processing and controls
+| Store | Contents and behavior |
+| --- | --- |
+| `data/history.sqlite3` | Schema v5, foreign keys, WAL and FTS5. Stores conversations, originals, translations, people, signatures, pauses, resumes and gaps. Capture timestamps and model completion times are separate. |
+| History recovery | A failed live save stops intake. Up to 64 writes stay in memory for **Retry saving history** after Stop. Close offers **Retry**, **Keep open** or **Discard**. Backups and restored copies validate required schema objects and data integrity before publication. Compatible v5 histories may lack the two later completion-time and performance tables. |
+| Settings | Qt application settings by default. `LIVE_CAPTION_SETTINGS_PATH` overrides settings and `LIVE_CAPTION_HISTORY_PATH` overrides history. Use separate paths for manual tests. |
+| Performance | The current or latest run has up to 15 minutes of chart data. Each completed recording can retain a summary. Simple stats use core-equivalent CPU, detailed graphs use a share of total CPU capacity. |
+| `logs/application.log` | Current log plus three rotated backups, each about 2 MiB, about 8 MiB total. Includes timing, job IDs, device changes and native crash traces. Raw audio, transcript text and voice embeddings stay out of diagnostic entries. |
 
-```text
-Microphone OR selected computer output
-  → bounded native queue → mono 16 kHz → bounded processed queue
-  → Silero VAD → completed speech chunks
-      ├→ one Whisper worker → save and show the original caption
-      │                    └→ FR/EN gate → translation → update the same caption
-      └→ optional speaker embedding → attach the speaker to the matching caption
-```
+## Stages
 
-- Only one source is active. Computer audio covers the selected speaker/headphone endpoint: browsers, players, calls, games. Protected media/unusual drivers may need a virtual cable. Per-app capture is future work.
-- Audio queues hold five seconds each. The main recognition, speaker and translation queues hold eight jobs each. When the oldest waiting speech reaches 60 seconds, Whisper takes the newest waiting chunk next. It keeps older speech in memory for up to 32 chunks, 120 seconds and 8 MiB and processes it when the live queue is clear. If translation falls behind, the original stays saved and its translation can be finished later.
-- The microphone and computer-audio recorders use one shared caption pipeline. Queue drops preserve the missing interval on the timeline and split speech at the gap.
-- Speech chunks: user maximum 5–60 seconds, default 30; silence can finish sooner. Silero defaults: threshold 0.5, 400 ms end silence, 100 ms padding, 200 ms minimum segment. Sensitivity adjusts the threshold.
-- The chat orders captions by speech time, even when older audio is processed later. The sidebar previews the latest speech in each conversation. Translation and speaker results update the matching message.
-- With four or more live chunks waiting for Whisper, the app skips new speaker checks and defers new eligible translations. Already accepted optional work can finish. Pause and Stop turn off this live policy.
-- A failed history save stops new audio and keeps up to 64 writes in memory. The app marks unsaved captions and offers **Retry saving history** after Stop. Close with unsaved changes offers **Retry**, **Keep open** or **Discard**. Caption and speaker writes roll back together and can be retried without duplicate rows.
-- Automatic locks to French or English after five confident detections in a row (at least 90%). It rechecks every fifth chunk while locked and returns to detection when it finds a confident language change or three weak captions in a row. It retries the third weak chunk unless it was already a detection check. Empty results count as possible silence. Older deferred chunks use detection independently. Manual French/English keep using the selected language. Only French and English are translated.
-- Pause stops capture and finalizes VAD audio. Caption queues keep processing. Resume reuses the session, models, and speaker clusters without waiting for caption queues. Cold VAD loading can still delay the initial pause boundary.
-- Stop drains work in the background and shows an estimate. **Hide progress** hides the dialog. **Skip remaining** cancels queued work. **Translate later** finishes accepted speech, saves pending translations, and lets the active translation finish safely.
-- Shutdown waits for actual pipeline completion instead of releasing the session after a fixed model timeout. Audio/VAD failures mark it incomplete. Stop keeps the app open; accepted main-window close requests exit.
-- Runtime states: idle, starting, live, pausing, paused, resuming, stopping, error. Database statuses: live, paused, incomplete, completed. Startup acquires a lock on the history file before recovering interrupted live or paused sessions. Another instance can open a different history file.
+| Stage | Current state | Remaining check or deliverable |
+| --- | --- | --- |
+| 0 · Foundation | Local environment and Windows CI | Clean-install and idle baseline before packaging |
+| 1 · Microphone | Live capture and shared processing pipeline | 30-minute stability, device loss and memory |
+| 2 · Speech detection | Silence boundaries, chunk cap and tail preservation | Compare 400/700 ms end silence on labelled clips |
+| 3 · Recognition | Originals, automatic/manual language, bounded catch-up | French/English accuracy and sustained overload |
+| 4 · Translation | Both directions and saved-caption retry run locally | Bilingual review of names, numbers, accents and long speech |
+| 5 · Computer audio | Browser audio, disconnect, reconnect and restart exercised | Intermittent native Start crash, output switching, calls, players and game frame time |
+| 6 · Controls | Live Pause/Resume and Pause/Stop exercised, shutdown races covered by automated tests | Resume with waiting chunks, Close under backlog and Stop during gaming |
+| 7 · Chat and overlay | Search, paging, refresh, saved preferences and overlay | Mixed DPI, multiple monitors, keyboard navigation and game focus before redesign |
+| 8 · History | Schema v5, backup, validated restore and interrupted-write recovery | Large histories, low disk space and packaged startup |
+| 9 · Session speakers | Optional per-chunk labels and late updates | Labelled 2-, 3- and 4+ speaker clips, similar voices, short turns and overlap |
+| 10 · Remembered people | Opt-in reuse and profile management | Cross-session false matches, missed matches and signature quality |
+| 11 · Packaging | Development folder build and diagnostic scripts available | Rebuild and test the merged app on a clean Windows PC. First-run model installation, signing, installer, upgrades and uninstall remain open. |
 
-## UI and speaker behavior
+The Windows folder build keeps model files beside the executable and stores history, logs and caches under `%LOCALAPPDATA%\LiveCaptionTranslation` by default. Use `--models` and `--data-dir` to select other folders. [Windows packaging guide](packaging/README.md)
 
-- Saved conversations appear on the left, newest first, with search, date, preview, status, rename, delete and maintenance controls. Messages on the right show the speaker, time, original and translation.
-- The sidebar search groups matching conversation titles and messages across history. **Search this chat** finds messages only in the open conversation. Both search originals and translations. Select a message result to jump to it.
-- **Hide** sits beside **Conversations** in the sidebar. **Show conversations** appears above the chat when the sidebar is hidden.
-- **Finish pending translate captions** translates saved originals with the local models, including after a restart. Captions whose translation failed can be retried from the same button.
-- **Refresh chat** above the messages reloads the open conversation and updates the sidebar while preserving the selection, search and both scroll positions. New messages auto-scroll when you are near the bottom. **To bottom** jumps to the latest caption.
-- **Graphs and detailed metrics** opens a separate window for app CPU, RAM, and caption and translation queues. Graphs show up to 15 minutes of the current or latest run. A final performance summary is saved with each recording and can be reopened from its conversation. **Open logs** opens a separate viewer for the live log and its three backups.
-- Persist source/device, language/display modes, chunk/sensitivity/voice-match controls, speaker detection, window/sidebar layout, and overlay appearance/visibility/geometry. Never start capture automatically; missing devices fall back to available ones.
-- Overlay: movable, resizable, always on top; configurable font, colours, opacity, click-through. DPI/multiple-monitor/game checks remain open.
-- Keep speakers left-aligned. Labels continue Person A…Z, AA, AB… without an application-level cap. A future explicit **You** action may right-align one speaker; never assume the first voice is the user.
-- Detection is optional, initially off, and restored if previously enabled. Compare each chunk with up to five signatures per session speaker and approved remembered profiles. Voice match 1–9 maps to similarity 0.49–0.81; default 5 = 0.65. Speech shorter than 0.8 seconds stays Unknown.
-- **Live limitation:** one embedding/label per chunk. Live mode does not reliably split speaker changes within a chunk or flag overlap. The separate offline diagnostic supports timeline analysis. Mixed-chunk handling, overlap flags, quality filtering, candidate confirmation, and false-match tuning remain unfinished.
-- Create a permanent person only through **Remember or rename speaker…**. Manager actions: rename, recognition enable/disable, merge, Forget voice, delete. Voice matching is a guess, never identity proof.
-- Management works idle or after paused caption work drains. Workers reload approved changes before the next chunk. Forget/delete keep conversation text and restore Person labels. Merge keeps up to five distinct signatures. Session signatures can refresh an approved profile; stronger quality filtering remains pending.
-- Current captions are final chunks only. Future previews must update one stable bubble, avoid saving/translating revisions, and replace it with final text. Manual editing is separate future work.
+## Deferred product work
 
-## History, logging, and performance
+Per-app capture, voice separation, interim previews, editable captions and speaker corrections, explicit **You** alignment, text/subtitle export, shortcuts, consent-based recording, settings import/export, saved chart series and terminology lists. Hardware-based model choice, RAM-based chunk sizes and multiple Whisper workers need stronger-PC benchmarks. French ↔ Vietnamese follows a stable French ↔ English release. Portable builds and other desktop platforms are later options.
 
-- SQLite stores sessions, messages, speaker profiles and signatures. `session_events` records pauses, resumes and audio gaps. `message_completion_times` stores model completion timestamps and `session_performance` stores the final summary. The chat shows the local time at which speech started.
-- FTS5 searches caption/translation text alongside title search. Closed-session deletion cascades through session data. Approved signatures survive conversation deletion with null provenance; delete-all preserves active sessions.
-- History search waits briefly after typing. The sidebar and chat load pages in the background. Scroll up in a conversation for older captions and timeline events. When live updates build up, visible changes refresh first and newly saved captions are recovered in bounded batches.
-- Fresh databases start at schema v5 with foreign keys, indexes, and FTS5. Startup checks the version of existing history and opens compatible files. Maintenance checks, optimizes, and vacuums healthy databases.
-- Log to terminal and logs/application.log: four files total (current + three backups), 2 MiB each, about 8 MiB total. Native crash tracing follows the current log across rotation. Include lifecycle, device changes, manual refresh, drops, warnings, timings. Never log raw audio, caption text, signatures, or secrets.
-- Simple stats count CPU across cores, so 200% means two cores’ worth of work. The performance window shows CPU as a share of the whole machine, along with queue peaks, session phases and median/p95 chat delays. The offline replay command measures pipeline delivery. [Measurement definitions and results](Improvement-metrics.md)
-- Computer-audio Start has an intermittent Windows access violation. Capture a native trace if it recurs and check repeated Start and Stop with real audio.
-
-See the [improvement plan](plan-to-improve.md) for engineering priorities and the [metrics sheet](Improvement-metrics.md) for measured baselines.
-
-## Stages and remaining work
-
-| Stage | Status | Remaining |
-|---|---|---|
-| 0 — Foundation | Implemented | Refresh idle baseline for packaging |
-| 1 — Microphone | Implemented | 30-minute stability, memory, device-loss test |
-| 2 — VAD | Basic milestone complete | Optional 400 vs 700 ms silence tuning |
-| 3 — Recognition | Basic milestone complete | Quality/overload tuning on this CPU |
-| 4 — Translation | Both directions run | Human quality review: names, numbers, accents, long speech, direction switching; offline test |
-| 5 — Computer audio | Browser runs pass. Headphone disconnect ended capture and saved the session as incomplete. Reconnect and restart worked. Intermittent Start crash open. | Capture native failure trace/retest; player/call, output switch, long run, cold-start loss, game CPU/FPS and clean Stop |
-| 6 — Controls | Live test verified Pause → Resume with Whisper still working and Pause → Stop with chunks waiting. | Check Resume with chunks still waiting, Close with backlog, Hide progress, and Stop during a game |
-| 7 — Chat/overlay | Foundation implemented | Live refresh/settings restoration, DPI/multi-monitor/game/resizing; planned WhatsApp-style redesign |
-| 8 — History | Fresh schema v5 verified | Normal-use checks and packaged database startup |
-| 9 — Session speakers | Live labels implemented | Ground-truth 2/3/4+ speakers, merges/splits, similar voices, short turns, overlap/mixed chunks |
-| 10 — Remembered people | Management implemented; initial reuse observed | Confirm known/unknown voices across sessions; manager actions, quality filtering, false accepts/rejects |
-| 11 — Packaging | Not started | Windows package, first-run downloader, hash/file verification, disk/progress UI, clean-PC/offline tests, upgrades/uninstall preserving history |
-
-Finish runtime quality and device tests before the full UI redesign, then check display, stability, and packaging. Include quiet and noisy inputs, music, silence, short and overlapping speech, deliberate overload, queued Stop and Close, crash recovery, database compatibility, deletion, backups, and large history.
-
-## Deferred work
-
-- Local voice separation; per-app capture.
-- Caption/speaker/translation corrections; temporary previews; speaker colours; explicit You alignment.
-- Export text/Markdown/SRT/VTT, shortcuts, consent-based recording.
-- Settings import/export and user-managed history backup/restore.
-- Advanced model management/rollback, portable builds, saved performance charts, terminology lists, macOS/Linux.
-- Fast/Balanced/Accurate presets; automatic hardware/model choice, RAM-based chunk sizes, multiple Whisper workers/scaling on stronger hardware.
-- French ↔ Vietnamese only after FR↔EN is stable: reuse the pipeline and add vi models, language choices, font checks, language-specific tests later.
+The [engineering backlog](plan-to-improve.md) preserves design alternatives and item IDs. The [metrics guide](Improvement-metrics.md) records measured results and remaining comparisons.

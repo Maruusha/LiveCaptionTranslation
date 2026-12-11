@@ -6,11 +6,17 @@ import logging
 import faulthandler
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+import sys
+
+from app.core.paths import writable_directory
 
 
 LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | [%(threadName)s] %(message)s"
-LOG_FILE = Path(__file__).resolve().parents[2] / "logs" / "application.log"
 LOG_BACKUP_COUNT = 3
+
+
+def application_log_path() -> Path:
+    return writable_directory() / "logs" / "application.log"
 
 
 class DiagnosticFileHandler(RotatingFileHandler):
@@ -38,8 +44,8 @@ class DiagnosticFileHandler(RotatingFileHandler):
 
 
 def configure_logging() -> Path:
-    """Log to the terminal and a bounded file inside the project."""
-    log_file = LOG_FILE
+    """Log to an available terminal and a bounded writable file."""
+    log_file = application_log_path()
 
     root_logger = logging.getLogger()
     if getattr(root_logger, "_live_caption_configured", False):
@@ -48,9 +54,10 @@ def configure_logging() -> Path:
     root_logger.setLevel(logging.INFO)
     formatter = logging.Formatter(LOG_FORMAT)
 
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
-    root_logger.addHandler(console_handler)
+    if sys.stderr is not None:
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(formatter)
+        root_logger.addHandler(console_handler)
     root_logger._live_caption_configured = True
 
     try:
@@ -66,4 +73,3 @@ def configure_logging() -> Path:
 
     root_logger.addHandler(file_handler)
     return log_file
-

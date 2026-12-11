@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
 from operator import index
-from threading import Condition
+from threading import Condition, Event
 from time import monotonic
 
 import numpy as np
@@ -162,10 +162,19 @@ class BoundedAudioFrameQueue:
             if self._timeline_end is None or position.offset_seconds > self._timeline_end.offset_seconds:
                 self._timeline_end = position
 
-    def get(self, timeout: float | None = None) -> AudioFrame | None:
-        """Return the oldest frame, or None at timeout or end of stream."""
+    def stop_consumer(self, stop_event: Event) -> None:
+        """Wake a worker for shutdown without closing admission for the next run."""
         with self._condition:
-            self._condition.wait_for(lambda: self._frames or self._closed, timeout)
+            stop_event.set()
+            self._condition.notify_all()
+
+    def get(self, timeout: float | None = None, *, stop_event: Event | None = None) -> AudioFrame | None:
+        """Return queued frames before reporting timeout, closure or a worker stop."""
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._frames or self._closed or (stop_event is not None and stop_event.is_set()),
+                timeout,
+            )
             if not self._frames:
                 return None
             return self._pop_frame()
@@ -197,4 +206,3 @@ class BoundedAudioFrameQueue:
                 dropped_frames=self._dropped_frames,
                 dropped_seconds=self._dropped_seconds,
             )
-

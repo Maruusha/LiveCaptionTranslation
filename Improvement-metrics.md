@@ -1,107 +1,67 @@
-# Live caption improvement metrics
+# Live caption measurements
 
-Use the same French and English clips, device, model, and chunk settings for each before-and-after comparison. Run microphone and computer-audio trials separately. For a model comparison, change only the model. Record the app version or commit, the clip, the source, the settings, and whether the app was freshly launched or already running.
+## Reliability checks · 10 December 2026
 
-## Repeat a local replay
+These checks used temporary databases and simulated audio in the project’s Windows environment. The full automated suite passed **269 tests**. The outcomes below measure what happened to the data.
 
-Run the existing local models against an audio file at playback speed. Use the same input and settings for each comparison. The report measures delivery from the pipeline. The app’s performance window separately measures when each live chat bubble is updated.
+| Scenario | Observed result |
+| --- | --- |
+| Pause/Stop as the final frame arrives | In the shutdown regression, the 1,024-sample input was consumed. The processing worker counted one frame, the VAD worker processed two windows in its separate case, and each input queue ended empty. |
+| Continuous speech ending just after the five-second cap | All **80,100 samples** survived in order as chunks of 80,000 and 100. No speech event was filtered. |
+| A late speaker result during Whisper backlog | **1** submitted speaker job still updated its original caption after **32** later speaker checks were skipped. |
+| Damaged SQLite backup | Restore rejected all **5** tested schema defects before publication: missing table, required column, optional-table column, search trigger and unique index. A compatible v5 backup missing both optional tables reopened successfully. |
+
+## Comparing runs
+
+Use the same clip, language, device, model, chunk limit and cold/warm starting state. Change one setting per comparison. Record the app version or commit, hardware, sample count, median and p95. Measure microphone and computer audio separately. A p95 of 9 s means 95% of observed delays were 9 s or less.
+
+Replay a local file at playback speed from the project root. Substitute your own file if the example clip is unavailable.
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.diagnostics.replay .cache/test-audio/silero-en.wav --seconds 20 --language en --chunk-seconds 5
 ```
 
-Add `--output` with a new JSON filename to retain the result. Add `--reference` with a verified UTF-8 transcript of the exact selected audio to score word errors. Supply `--source-label` and `--license` when known. The replay runner does not open a history database or write transcript text to its report.
+Use `--output` with a new JSON filename. Use `--reference` with a verified UTF-8 transcript of the selected excerpt for word error rate (substitutions + deletions + insertions, divided by reference words). Optional `--source-label` and `--license` record fixture provenance. Replay measures when the pipeline delivers results. The live performance window measures when the app updates the chat bubble. Neither measures the instant pixels reach a physical display.
 
-A 12-second smoke replay in English mode with 5-second chunks and four Whisper threads produced 3 originals and 3 translations with zero dropped audio. Median pipeline delivery was **7.69 s** from chunk end to original and **0.20 s** from original to translation. This was one run without a reference transcript.
+## Caption and translation baselines
 
-| Metric | Evidence available | Remaining comparison |
+| Run | Input and conditions | Result |
 | --- | --- | --- |
-| Time to visible original | The 20-second offscreen UI run measured speech end to chat update. The 12-second command-line run measured delivery to the callback. | Repeat on physical microphone and computer audio with French and English clips. Record median, p95 and sample count. |
-| Time to visible translation | The offscreen UI run measured the interval between bubble updates. The command-line run measured the interval between callbacks. | Repeat on both physical sources, including when a translation waits in the queue. |
-| Recognition backlog | The short replay measured peak waiting chunks, oldest waiting age and time to finish Stop. | Repeat under sustained overload and measure how long older deferred chunks take to finish. |
-| Dropped audio | The 9 December Automatic run processed 573.7 seconds with **0.000 s** dropped by either audio queue. | Compare each queue separately per 10 minutes, including under overload. |
-| Timeline accuracy | A controlled 2-second gap test stores the correct duration and starts the next caption at the gap end. | Induce a dropped block during real capture and measure gap error, next-caption timestamp error and any captions that cross the gap. |
-| Deferred translation recovery | Reopened an isolated on-disk database and finished **3 of 3** translations with the real models in **1.48 s**. Original messages and bubble IDs were preserved. | Repeat with a larger saved backlog and a forced failure followed by retry. |
-| Capture controls | Replay Start and Stop were timed. The 9 December Automatic run paused, resumed, and later stopped cleanly from Pause in **11.30 s**. | Time Start, Resume and Stop across repeated physical device trials. Record failures that require restarting the app. |
-| Device refresh | Three refreshes per source retained the selection every time. A real headphone disconnect ended capture and restarting worked after reconnect. | Time unplug detection and test a change of default device while recording. |
-| Resource use | Short offscreen replays measured normalized app CPU and peak sampled RAM. | Measure RAM growth over 30 minutes and compare 1% low FPS in the same game scene with capture off and on. |
-| Caption accuracy | Existing recordings establish throughput and failure counts. | Use verified French and English transcripts. Count substitutions, deletions and insertions, then divide by the reference word count for word error rate. |
+| 30 Oct · computer audio | 67 chunks | 65 EN→FR translations, 1 overload skip, 1 user skip, zero translation failures and zero audio-queue drops. Speaker worker returned 63 labels and 4 Unknown. Average core-equivalent CPU ≈331%, final memory 372 MiB, process peak ≈1.50 GiB. Speaker accuracy was unscored. |
+| 1 Dec · computer audio | 115 s of audio, 10 s chunk cap | Whisper took 113.182 s across 17 originals (**6.7 s each**). Translation took 3.893 s across 13 live translations (**0.30 s each**). Both audio queues dropped 0.000 s. These are model processing times. |
+| 9 Dec · Automatic | 573.7 s processed | Both audio queues dropped 0.000 s. Pause and Resume succeeded. Stop from Pause took 11.30 s. |
+| 10 Dec · offscreen UI | App 0.1.0, first 20 s of `silero-en.wav`, English, 5 s chunks, speakers off, diagnostic windows closed | 6 originals and 6 translations. Speech end → original bubble **7.49 s median / 9.46 s p95**. Original → translation update **0.07 s / 2.80 s**. With six samples, p95 is the slowest observation. |
+| Same offscreen run | One Start and Stop | Start → listening **4.05 s**. Stop → ready **9.77 s**. Peak 2 waiting chunks, oldest sampled wait 6.09 s, zero audio drops, average machine-normalized CPU 27.86%, peak sampled RAM 862.6 MiB. |
+| 10 Dec · command-line replay | Two separate 12 s English smoke runs, 5 s chunks, four Whisper threads | Each delivered 3 originals and 3 translations with zero audio drops. Median speech end → original was **7.69 s** and **11.72 s**. Original → translation was **0.20 s** and **0.33 s**. Single runs without reference text cannot establish a speed or accuracy change. |
 
-The median is the middle result. The p95 is the time within which 95% of results finish. Record the sample count alongside both values.
+## CPU and UI comparisons
 
-## Recorded baseline
+Each thread setting ran once on the same first 20 s of English audio, in order from one to four threads. Each produced six captions with zero dropped audio. CPU is the app’s share of total logical-CPU capacity, including startup and drain. The desktop app uses one Whisper worker with **four threads**.
 
-The 1 December 2026 computer-audio run used a 10-second chunk limit. It processed 115 seconds of audio.
-
-| Measurement | Recorded value |
-| --- | --- |
-| Whisper processing time | 113.182 s across 17 original captions, averaging **6.7 s** each |
-| Translation processing time | 3.893 s across 13 live translations, averaging **0.30 s** each |
-| Capture queue audio dropped | **0.000 s** |
-| Processed queue audio dropped | **0.000 s** |
-
-These historical timings measure model processing. The 20-second offscreen run below measured chat updates.
-
-The 30 October computer-audio run processed 67 chunks. It produced 65 English-to-French translations, one overload skip and one user skip, with zero translation failures or audio-queue drops. The speaker worker returned 63 labels and four Unknown results. Average process CPU was about 331%, final memory was 372 MiB and process peak was about 1.50 GiB. Speaker accuracy requires reference labels.
-
-## 10 December controlled measurements
-
-App version 0.1.0 replayed the first 20 seconds of `silero-en.wav` through the live pipeline at playback speed. It used Whisper small, English mode, a 5-second chunk limit and speaker detection off. The diagnostic windows were closed and chat updates were observed offscreen. With six samples, the reported p95 is the slowest observed result.
-
-| Measurement | Result |
-| --- | --- |
-| Chunk end to original in chat | **7.49 s median**, **9.46 s p95**, 6 captions |
-| Original in chat to its translation | **0.07 s median**, **2.80 s p95**, 6 translations |
-| Recognition backlog | Peak **2 waiting**, oldest waiting chunk age **6.09 s** |
-| Start to listening / Stop to ready | **4.05 s / 9.77 s**, one attempt |
-| Dropped audio | **0.000 s** at capture and **0.000 s** after audio processing |
-| Resource use | **27.86%** average app CPU across logical CPUs, **862.6 MiB** peak sampled RAM |
-
-| Separate check | Result |
-| --- | --- |
-| Saved translation after reopening SQLite | **3/3** completed across English ↔ French in **1.48 s**, 0 duplicate bubbles, 0 missing originals |
-| Stable microphone refresh | **46 ms** median, selection kept **3/3** times |
-| Stable computer-output refresh | **15 ms** median, selection kept **3/3** times |
-| Controlled timeline gap | Saved a 2.000-second gap and placed the next caption at its end, with **0 ms** error for both values in the injected test |
-
-## Filtered history search
-
-This local comparison used an in-memory SQLite database with 300 conversations and 10 captions each. The median of 31 repetitions covers the database calls and Python result objects. Qt rendering and disk access are outside the measurement.
-
-| Search | Load all summaries plus filtered results | Load filtered results and check availability when empty |
-| --- | ---: | ---: |
-| One matching conversation | 3.49 ms | 1.00 ms |
-| No matching conversation | 2.13 ms | 0.18 ms |
-
-## Diagnostic windows
-
-The same 20-second English test clip was fed into the live pipeline offscreen with 5-second chunks and speaker detection disabled. Each condition ran once, with the windows closed first. App CPU is normalized across logical CPUs. Delay measures the median from chunk end to caption in the chat.
-
-| Diagnostic windows | Average app CPU | Median caption delay | Captions | Audio dropped |
-| --- | ---: | ---: | ---: | ---: |
-| Closed | 27.11% | 5.75 s | 6 | 0.000 s |
-| Both open | 26.02% | 4.77 s | 6 | 0.000 s |
-
-## Whisper CPU settings
-
-The first 20 seconds of `silero-en.wav` were replayed once per setting, in order from 1 to 4 threads. Each run used one Whisper small worker, English mode, a 5-second chunk limit, speaker detection off, and diagnostic windows closed. App CPU is normalized across logical CPUs and includes startup and queue drain. Each run produced six captions with zero dropped audio.
-
-| Whisper CPU threads | Average app CPU | Caption delay median / p95 | Peak waiting chunks | Stop to ready |
+| Whisper threads | Average app CPU | Caption delay median / p95 | Peak waiting | Stop → ready |
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 8.89% | 27.75 s / 53.98 s | 4 | 54.27 s |
 | 2 | 17.07% | 19.70 s / 36.48 s | 3 | 36.78 s |
 | 4 | 31.17% | 13.82 s / 25.17 s | 3 | 25.42 s |
 
-The app currently uses four threads while the setting is paused. These short tests measure caption delay and CPU cost. FPS and frame-time effects still need a comparison in the same game scene.
+In a separate offscreen comparison, closed diagnostic windows gave **27.11% CPU / 5.75 s median caption delay**. With both windows open, the result was **26.02% / 4.77 s**. Each condition ran once, closed first, with six captions and zero drops. Game FPS was unmeasured.
 
-## Code review measurements, 10 December 2026
+## Storage, audio and diagnostic measurements
 
-These local measurements isolate individual operations. End-to-end caption delay and gaming FPS require separate runs.
+| Check | Result and conditions |
+| --- | --- |
+| Deferred translation | After reopening a temporary SQLite database, **3/3** saved translations finished across both directions in **1.48 s**, with zero duplicate bubbles or missing originals. |
+| Device refresh | Microphone median **46 ms**, computer output **15 ms**. Selection held on **3/3** attempts per source. A separate headphone disconnect stopped capture and allowed restart after reconnect. |
+| Timeline gap | An injected **2.000 s** gap had **0 ms** duration error and **0 ms** error at the next caption start. |
+| Filtered search | In-memory SQLite, 300 conversations × 10 captions, median of 31 repetitions. Fetching only filtered results reduced one-match time from **3.49 to 1.00 ms** and no-match time from **2.13 to 0.18 ms**. Excludes Qt rendering and disk access. |
+| SQLite synchronization | Five alternating trials per mode, 200 original/translation commit pairs each, temporary WAL databases while the offscreen suite ran. Windows 11 build 26300, Python 3.12.13, SQLite 3.51.2. NORMAL **0.193 ms median / 0.404 ms p95**. FULL **1.128 / 2.063 ms**. The app uses NORMAL. |
+| Metrics refresh | Median **132.68 → 11.12 µs** when timing samples were unchanged. Five batches of 1,000 updates with 512 observations in each of five categories. |
+| Transcript scoring | Median **97.67 → 26.90 ms** for identical seeded 300-word sequences, five batches of three calls. |
+| VAD allocation | Peak traced allocation **5.61 → 3.79 MiB** during a 30 s forced split. One synthetic run per version with prequeued input and stubbed model inference. |
 
-| Operation | Before | After | Measurement |
-| --- | ---: | ---: | --- |
-| Refresh metrics with no new timing samples | 132.68 µs | 11.12 µs | Median of five batches of 1,000 updates with 512 observations in each of five timing categories |
-| Compare a 300-word transcript with a 300-word reference | 97.67 ms | 26.90 ms | Median of five batches of three calls on identical seeded word sequences |
-| Split continuous speech at the 30-second cap | 5.61 MiB | 3.79 MiB | Peak traced allocation during one synthetic VAD run per version, with the input already queued and model inference stubbed |
+## Measurements still needed
 
-The 12-second English model replay after the cleanup delivered three originals and three translations, with zero dropped audio and zero failed jobs. Median delivery was 11.72 s for the original and another 0.33 s for the translation. The earlier smoke run was faster (7.69 s and 0.20 s). One run per version is insufficient to attribute that difference to the changes.
+- **Latency and accuracy.** On the same labelled French and English clips, record speech end → visible original, original → visible translation, word error rate, translation meaning errors, and speaker false accepts/rejects. Compare French and Automatic on identical French audio.
+- **Sustained capture.** Run each physical source for 30 minutes. Record oldest queued audio, backfill time, drops per 10 minutes, timeline gap error, RAM growth and Start/Resume/Stop times. Repeat disconnect/reconnect and output switching.
+- **Game impact.** Compare capture off and on in the same scene. Record frame times and 1% low FPS alongside caption delay and backlog.
+- **Recovery and scale.** Reopen a larger pending translation backlog, inject a retryable failure, and verify message IDs and order. Measure high-volume history browsing, backup and restore, including low disk space.

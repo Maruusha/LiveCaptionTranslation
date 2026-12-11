@@ -1,6 +1,5 @@
 """Startup tests for the first PySide6 application shell."""
 
-import os
 import sqlite3
 import subprocess
 import sys
@@ -16,9 +15,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
 
 from app import APP_NAME, APP_VERSION
@@ -693,7 +690,7 @@ def test_diagnostics_windows_follow_capture_and_saved_summary(tmp_path, monkeypa
     create_application(["diagnostics-test"])
     log_path = tmp_path / "application.log"
     log_path.write_text("First entry\n", encoding="utf-8")
-    monkeypatch.setattr("app.ui.main_window.LOG_FILE", log_path)
+    monkeypatch.setattr("app.ui.main_window.application_log_path", lambda: log_path)
     history_path = tmp_path / "history.sqlite3"
 
     with closing(HistoryDatabase(history_path)) as history:
@@ -2323,5 +2320,3 @@ def test_main_file_can_be_loaded_directly() -> None:
     )
 
     assert result.returncode == 0, result.stderr
-
-

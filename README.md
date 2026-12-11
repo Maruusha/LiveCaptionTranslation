@@ -1,80 +1,71 @@
 # Live Caption Translation
 
-A Windows desktop app for live French ↔ English captions. Choose a microphone or the sound playing through your speakers or headphones. Speech recognition and translation run locally after model installation.
+A Windows desktop app that captions French or English speech and translates it into the other language. Choose a microphone or the sound playing through a headset or speakers, including browsers, media players and games. Capture, models and conversation history run locally.
 
-## Features
+## Run on Windows
 
-- Read the original caption first. Its translation appears in the same bubble when ready. An optional overlay shows the latest caption.
-- Pause and resume the same recording while earlier captions finish. Reopen saved conversations, search all messages or search one chat, and finish pending translations later.
-- Turn on speaker labels or choose which voices to remember. Each chunk gets at most one label, including when people talk over each other.
-- Open **Graphs and detailed metrics** for CPU, memory, queue lengths and caption delays. Saved conversations retain a summary. **Open logs** shows recent diagnostic entries.
-
-## Packages
-
-| Package | Version | Purpose |
-| --- | --- | --- |
-| PySide6 | 6.12.0 | Desktop interface and overlay |
-| NumPy | 2.5.4 | Audio data processing |
-| sounddevice | 0.5.6 | Microphone capture |
-| SoundCard | 0.4.6 | Computer audio capture |
-| soxr | 1.1.0 | Audio sample-rate conversion |
-| PyTorch (`torch`) | 2.14.1 | Tensor support for speech detection |
-| ONNX Runtime | 1.31.0 | Runs the Silero speech detection model |
-| silero-vad | 6.2.3 | Detects speech and silence |
-| faster-whisper | 1.2.1 | Converts speech to captions |
-| CTranslate2 | 4.8.3 | Runs speech recognition and translation models |
-| PyAV (`av`) | 16.0.1 | Audio decoding for Whisper and local replay tools |
-| SentencePiece | 0.2.2 | Prepares text for translation |
-| sherpa-onnx | 1.12.33 | Speaker identification and offline diagnostics |
-
-The development dependency **pytest 9.1.1** runs the automated tests. Python's built-in `sqlite3` module stores conversation history. The complete pinned package lists are in [requirements.txt](requirements.txt) and [requirements-dev.txt](requirements-dev.txt).
-
-## Run the app
-
-Use Windows and Python 3.12. From the project folder in PowerShell:
+Use Python 3.12. From the project folder in PowerShell, create the local environment and install the dependencies once.
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m app.main
+.\.venv\Scripts\python.exe -m pip install --cache-dir .cache\pip -r requirements.txt
 ```
 
-If `.venv` is already set up, run only the last command.
+Install these model files locally. The app expects the following paths under `models/`.
 
-The app also needs local model files in `models/`. They are not included in Git and must be installed separately; there is no automatic model downloader yet. The expected locations are:
+| Path | Used for |
+| --- | --- |
+| `speech/faster-whisper-small/` | Multilingual Whisper small. Include the local tokenizer. |
+| `translation/opus-mt-en-fr-ct2-int8/` | English to French |
+| `translation/opus-mt-fr-en-ct2-int8/` | French to English |
+| `speakers/nemo_en_titanet_small.onnx` | Optional live speaker labels |
 
-```text
-models/speech/faster-whisper-small/
-models/translation/opus-mt-en-fr-ct2-int8/
-models/translation/opus-mt-fr-en-ct2-int8/
-models/speakers/nemo_en_titanet_small.onnx  # optional speaker detection
-```
-
-Check the installed files and recorded speaker-model checksums before starting the app:
+Silero VAD ships with its Python package. Check the files, then start the app. On later launches, run the last command.
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.diagnostics.preflight --verify-checksums
+.\.venv\Scripts\python.exe -m app.main
 ```
 
-The check reports missing or malformed model metadata, missing weights and optional speaker assets. It does not open audio devices or load the models for inference. A local Whisper tokenizer is required.
+Preflight checks required files, JSON metadata and the recorded speaker-model hashes. Model paths and optional speaker assets are documented in the [asset manifest](app/core/model_assets.py) and [speaker model guide](app/speakers/MODELS.md).
 
-See the [speaker model sources and checksums](app/speakers/MODELS.md) and the [project plan](PLAN.md).
+## Use the app
 
-## Data and tests
+- **Record.** Choose the audio source and spoken language, then click Start. Each original appears first. Its translation and optional speaker label update the same bubble. The timestamp shows when that speech began.
+- **Pause or Stop.** Both drain accepted audio. Resume continues the same conversation while older captions finish. At Stop, **Translate later** leaves eligible translations pending. Reopen the conversation and choose **Finish pending translate captions** to finish them.
+- **Browse.** Search across conversations in the sidebar or use **Search this chat**. **Refresh chat** keeps your place. The overlay displays live captions in a separate window.
+- **Remember a speaker.** Live detection assigns up to one label per chunk. Only voices you approve are matched across conversations. **Forget voice** removes reusable signatures and restores session labels. Conversation-specific signatures stay with their conversations, and earlier backups retain their copies.
+- **Inspect performance.** **Graphs and detailed metrics** shows CPU, RAM, queues and caption delays. Saved conversations retain a summary. **Open logs** opens the local log viewer.
 
-Conversation history and voice signatures are stored locally in `data/history.sqlite3`. Raw audio is processed in memory and is not saved as a recording. Logs are stored in `logs/`.
+## History and recovery
 
-History uses SQLite write-ahead logging with normal synchronization. Committed captions survive an application crash. An operating-system crash or power loss can lose recent commits. Keep complete SQLite backups when preserving history. A backup can contain both transcripts and voice signatures.
+History defaults to `data/history.sqlite3`. Raw audio stays in memory. SQLite uses write-ahead logging with NORMAL synchronization. An application crash preserves committed work. A power loss can lose recent commits.
 
-Use **Back up…** in Conversations to save a consistent snapshot. **Restore copy…** verifies a backup and writes it to a new file. To open that copy, close the app and start it with `LIVE_CAPTION_HISTORY_PATH` set to the restored file in the launch environment.
-
-Voice matching across conversations requires explicit approval. **Forget voice** removes reusable signatures and restores the original Person labels in linked conversations. Conversation-specific signatures stay with their saved conversations and are removed when those conversations are deleted. Existing backup files retain their copies.
-
-To install test tools and run the tests:
+Use **Back up…** in the sidebar to save a consistent snapshot. **Restore copy…** checks the schema, relationships and search index before publishing a new file. To use the restored copy, close the app and launch it from PowerShell with the desired path.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+$env:LIVE_CAPTION_HISTORY_PATH = 'E:\Backups\history-restored.sqlite3'
+.\.venv\Scripts\python.exe -m app.main
+```
+
+Use your actual restored file path. Remove the override with `Remove-Item Env:LIVE_CAPTION_HISTORY_PATH` to return to the default on your next launch.
+
+## Packages and tests
+
+| Component | Direct packages |
+| --- | --- |
+| Desktop UI, graphs and overlay | PySide6 |
+| Capture and resampling | sounddevice, SoundCard, NumPy, soxr |
+| Speech detection and captions | silero-vad, torch, onnxruntime, faster-whisper |
+| Model inference, translation and audio decoding | ctranslate2, sentencepiece, av |
+| Speaker identification and diagnostics | sherpa-onnx |
+| History and tests | Python’s built-in sqlite3, pytest |
+
+Exact versions are in [requirements.txt](requirements.txt) and [requirements-dev.txt](requirements-dev.txt).
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --cache-dir .cache\pip -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-GitHub Actions runs the Windows tests on pull requests. To start them manually, choose **Actions → Tests → Run workflow**. For repeatable local measurements, see the [metrics and replay guide](Improvement-metrics.md). Open engineering work is in the [improvement plan](plan-to-improve.md).
+GitHub Actions runs the Windows suite on pull requests. For a manual run, choose **Actions → Tests → Run workflow**. See the [product plan](PLAN.md), [engineering backlog](plan-to-improve.md) and [measurements](Improvement-metrics.md).

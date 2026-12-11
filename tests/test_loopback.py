@@ -285,4 +285,3 @@ def test_loopback_resume_uses_fresh_stop_signal(monkeypatch):
         assert monitor.is_running
     finally:
         monitor.stop()
-

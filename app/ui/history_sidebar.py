@@ -323,4 +323,3 @@ class ConversationSidebar(QWidget):
         if days_ago == 1:
             return "Yesterday"
         return "Older"
-

@@ -181,4 +181,3 @@ def refresh_input_devices() -> list[AudioDevice]:
         ) from error
 
     return list_input_devices()
-

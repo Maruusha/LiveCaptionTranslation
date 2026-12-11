@@ -21,5 +21,9 @@ logs/
 # Local conversation history
 data/
 
-# Documentation 
+# Local documentation artifacts
 docs/
+
+# Generated Windows distributions and bundler work files
+build/
+dist/

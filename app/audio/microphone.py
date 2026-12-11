@@ -227,5 +227,3 @@ class MicrophoneLevelMonitor:
                 )
             except Exception as error:
                 self.pipeline.report_worker_failure(WorkerFailure(WorkerStage.CAPTURE, str(error)))
-
-

@@ -168,4 +168,3 @@ class RuntimeStateMachine:
             )
         self._state = target
         return self._state
-

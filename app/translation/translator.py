@@ -474,4 +474,3 @@ class TranslationWorker:
             start_sample=result.recognition.start_sample,
             end_sample=result.recognition.end_sample,
         )
-

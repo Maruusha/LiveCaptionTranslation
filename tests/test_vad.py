@@ -214,7 +214,7 @@ def test_vad_worker_splits_a_long_speech_segment_at_the_memory_limit() -> None:
         segment_callback=segments.append,
         detector_factory=lambda: lambda _samples: next(results),
         max_segment_seconds=1_024 / 16_000,
-        min_segment_seconds=0.0,
+        min_segment_seconds=800 / 16_000,
     )
     worker.start()
     worker.stop()
@@ -256,7 +256,7 @@ def test_chunk_cap_applies_to_the_last_window_and_partial_tail(detected_end):
     worker = VoiceActivityWorker(
         source, lambda _event: None, lambda _warning: None, segments.append,
         detector_factory=lambda: lambda _window: next(events),
-        max_segment_seconds=700 / 16_000, min_segment_seconds=0,
+        max_segment_seconds=700 / 16_000, min_segment_seconds=600 / 16_000,
     )
     worker.start()
     worker.stop()
@@ -264,6 +264,7 @@ def test_chunk_cap_applies_to_the_last_window_and_partial_tail(detected_end):
         (0, 700, True), (700, 850, False),
     ]
     assert all(not s.samples.flags.writeable for s in segments)
+    assert worker.stats.filtered_short_segments == 0
     np.testing.assert_array_equal(np.concatenate([s.samples for s in segments]), audio[:850])
 
 
