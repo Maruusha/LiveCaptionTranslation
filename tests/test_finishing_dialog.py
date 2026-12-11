@@ -1,7 +1,3 @@
-import os
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 from app.main import create_application
 from app.ui.finishing_dialog import FinishingCaptionsDialog
 

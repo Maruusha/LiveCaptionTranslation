@@ -171,4 +171,3 @@ class FinishingCaptionsDialog(QDialog):
         """Closing the progress view never cancels queued captions."""
         self._hide_progress()
         event.ignore()
-

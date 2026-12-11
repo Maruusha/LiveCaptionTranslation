@@ -53,4 +53,3 @@ def isolated_test_window_lifetime(monkeypatch):
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     application.processEvents()
     gc.collect()
-

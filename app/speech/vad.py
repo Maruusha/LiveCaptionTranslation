@@ -218,7 +218,7 @@ class VoiceActivityWorker:
         thread = self._thread
         if thread is None:
             return
-        self._stop_event.set()
+        self.source_queue.stop_consumer(self._stop_event)
         thread.join(timeout=timeout)
         if thread.is_alive():
             raise VoiceActivityError("Voice activity detection did not stop.")
@@ -241,6 +241,7 @@ class VoiceActivityWorker:
             speech_active = False
             history: deque[tuple[int, np.ndarray]] = deque(maxlen=64)
             segment_parts: list[np.ndarray] = []
+            speech_start = 0
             segment_start = 0
             segment_sample_count = 0
             previous_sequence: int | None = None
@@ -263,11 +264,11 @@ class VoiceActivityWorker:
                     forced = not final or offset + limit < size
                     if self._segment_callback is None:
                         continue
-                    if not forced and chunk.size < self._min_segment_samples:
+                    start = segment_start + offset
+                    if start == speech_start and not forced and chunk.size < self._min_segment_samples:
                         with self._stats_lock:
                             self._filtered_short_segments += 1
                         continue
-                    start = segment_start + offset
                     with self._stats_lock:
                         self._completed_segments += 1
                     self._segment_callback(SpeechSegment(chunk, start, start + chunk.size, forced, capture_origin))
@@ -290,11 +291,9 @@ class VoiceActivityWorker:
                 return end_sample
 
             while True:
-                frame = self.source_queue.get(timeout=0.05)
+                frame = self.source_queue.get(stop_event=self._stop_event)
                 if frame is None:
-                    if self._stop_event.is_set() or self.source_queue.closed:
-                        break
-                    continue
+                    break
 
                 if frame.sample_rate != VAD_SAMPLE_RATE:
                     self._warning_callback(
@@ -355,7 +354,7 @@ class VoiceActivityWorker:
                     total_samples += VAD_WINDOW_SAMPLES
                     if result and "start" in result:
                         speech_active = True
-                        segment_start = run_start_sample + int(result["start"])
+                        speech_start = segment_start = run_start_sample + int(result["start"])
                         segment_parts = self._history_from(history, segment_start)
                         segment_sample_count = sum(
                             part.size for part in segment_parts
@@ -411,4 +410,3 @@ class VoiceActivityWorker:
             offset = max(0, start_sample - part_start)
             parts.append(samples[offset:])
         return parts
-

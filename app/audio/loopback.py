@@ -333,4 +333,3 @@ class LoopbackCaptureMonitor:
                 self.pipeline.report_worker_failure(WorkerFailure(WorkerStage.CAPTURE, str(error)))
         finally:
             run.capture_ready.set()
-

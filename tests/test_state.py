@@ -84,4 +84,3 @@ def test_capture_controls_use_device_ownership_and_pending_work_independently():
     assert paused.can_pause_or_resume
     assert paused.can_stop
     assert not paused.can_manage_people
-

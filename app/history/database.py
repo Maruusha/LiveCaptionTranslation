@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
@@ -1826,6 +1826,42 @@ class HistoryDatabase:
             source.close()
 
     @classmethod
+    def _verify_copy_schema(cls, connection: sqlite3.Connection) -> None:
+        def table_columns(db: sqlite3.Connection) -> dict[str, set[str]]:
+            tables: dict[str, set[str]] = {}
+            for table, column in db.execute(
+                """SELECT t.name, c.name FROM pragma_table_list AS t
+                   JOIN pragma_table_info(t.name, t.schema) AS c
+                   WHERE t.schema = 'main' AND t.type IN ('table', 'virtual')
+                     AND t.name NOT GLOB 'sqlite_*'"""
+            ):
+                tables.setdefault(table, set()).add(column)
+            return tables
+
+        # Use the app's own schema so future columns are checked automatically.
+        with closing(cls(":memory:")) as reference:
+            required = table_columns(reference._connection)
+            required_objects = reference._connection.execute(
+                """SELECT type, name FROM sqlite_schema
+                   WHERE type = 'trigger' OR sql LIKE 'CREATE UNIQUE INDEX %'"""
+            ).fetchall()
+        actual = table_columns(connection)
+        for table, columns in required.items():
+            if table not in actual:
+                # The normal opener creates these additions for older version-five histories.
+                if table in {"message_completion_times", "session_performance"}:
+                    continue
+                raise sqlite3.DatabaseError(f"History copy is missing table {table}.")
+            missing = columns - actual[table]
+            if missing:
+                raise sqlite3.DatabaseError(f"History copy is missing columns in {table}: {', '.join(sorted(missing))}.")
+        for kind, name in required_objects:
+            if connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?", (kind, name),
+            ).fetchone() is None:
+                raise sqlite3.DatabaseError(f"History copy is missing {kind} {name}.")
+
+    @classmethod
     def _copy_history(cls, source: sqlite3.Connection, destination: str | Path) -> Path:
         if str(destination) == ":memory:":
             raise ValueError("Backup destination must be a file.")
@@ -1849,6 +1885,7 @@ class HistoryDatabase:
                     raise sqlite3.DatabaseError(
                         f"The history copy must use schema version {SCHEMA_VERSION}."
                     )
+                cls._verify_copy_schema(backup_connection)
                 details = cls._check_integrity(backup_connection, check_search=True)
                 if details != ("ok",):
                     raise sqlite3.DatabaseError(" ".join(details))
@@ -1885,4 +1922,3 @@ class HistoryDatabase:
             preview=str(row["preview"]),
             message_count=int(row["message_count"]),
         )
-

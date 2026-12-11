@@ -1,5 +1,7 @@
 """Tests for background audio-rate conversion."""
 
+from threading import Event
+
 import numpy as np
 import pytest
 
@@ -55,6 +57,44 @@ def test_worker_passes_through_existing_16khz_audio() -> None:
     assert np.array_equal(frame.samples, samples)
 
 
+@pytest.mark.parametrize("stage", ["processing", "vad"])
+def test_last_frame_is_drained_when_an_idle_worker_and_queue_stop_together(stage, monkeypatch):
+    source = BoundedAudioFrameQueue()
+    waiting, published = Event(), Event()
+    read = source.get
+
+    def coordinated_read(timeout=None, **kwargs):
+        # With a timed read, let the producer run just after the timeout. A
+        # blocking reader must instead let the producer run while it waits.
+        if timeout is None:
+            waiting.set()
+        frame = read(timeout, **kwargs)
+        waiting.set()
+        assert published.wait(3)
+        return frame
+
+    monkeypatch.setattr(source, "get", coordinated_read)
+    if stage == "processing":
+        worker = AudioProcessingWorker(source, BoundedAudioFrameQueue(), pytest.fail)
+    else:
+        worker = VoiceActivityWorker(
+            source, lambda _: None, pytest.fail, detector_factory=lambda: lambda _: None,
+        )
+    worker.start()
+    try:
+        assert waiting.wait(3)
+        source.put(np.ones(1_024, dtype=np.float32), 16_000)
+    finally:
+        source.close()
+        published.set()
+        worker.stop()
+    assert source.stats.queued_frames == 0
+    if stage == "processing":
+        assert worker.stats.input_frames == 1
+    else:
+        assert worker.stats.processed_windows == 2
+
+
 def test_native_queue_drop_keeps_its_position_after_resampling() -> None:
     source = BoundedAudioFrameQueue(max_frames=1)
     output = BoundedAudioFrameQueue()
@@ -101,4 +141,3 @@ def test_capture_validates_samples_and_keeps_downmix_and_timeline(monkeypatch):
     assert frame.samples.tolist() == pytest.approx([0.0, 2 / 3])
     assert source[0, 0] == 2.0
     assert len(levels) == 1
-

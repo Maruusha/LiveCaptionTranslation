@@ -1,7 +1,3 @@
-import os
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 from app.history.database import HistorySession
 from app.main import create_application
 from app.ui.history_sidebar import ConversationSidebar, LIVE_ITEM_KEY
@@ -83,4 +79,3 @@ def test_sidebar_search_and_history_actions_emit_selected_session() -> None:
     assert deleted == [7]
     assert delete_all_requests == [True]
     assert maintenance_requests == [True]
-

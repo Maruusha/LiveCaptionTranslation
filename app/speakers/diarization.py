@@ -92,7 +92,7 @@ def person_index(label: str) -> int:
     prefix = "Person "
     if not label.startswith(prefix):
         raise ValueError(f"Invalid session speaker label: {label}")
-    letters = label[len(prefix) :].strip().upper()
+    letters = label[len(prefix):].strip().upper()
     if not letters or not letters.isalpha() or not letters.isascii():
         raise ValueError(f"Invalid session speaker label: {label}")
     value = 0

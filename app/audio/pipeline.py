@@ -201,7 +201,8 @@ class CaptionPipeline:
         self._pending_speaker_results: dict[
             tuple[int, int], SpeakerIdentification
         ] = {}
-        self._awaiting_speaker: dict[tuple[int, int], None] = {}
+        # A live speaker job is ready for a late update once its original has been saved.
+        self._awaiting_speaker: dict[tuple[int, int], bool] = {}
         self.voice_activity_worker = (
             VoiceActivityWorker(
                 source_queue=self.processed_audio_buffer,
@@ -516,15 +517,28 @@ class CaptionPipeline:
             None if self._capture_origin is None
             else self._capture_origin + segment.end_sample / VAD_SAMPLE_RATE
         )
-        if (
-            self.recognition_worker.submit(segment, audio_ended_at=audio_end)
-            and self.speaker_worker is not None
-        ):
-            if self._caption_priority_active():
-                with self._caption_count_lock:
-                    self._speaker_work_shed += 1
-            else:
-                self.speaker_worker.submit(segment)
+        key = (segment.start_sample, segment.end_sample)
+        track_speaker = self.speaker_worker is not None and self.original_caption_callback is not None
+        if track_speaker:
+            # Recognition can finish before submit returns and before the speaker job starts.
+            with self._speaker_join_lock:
+                self._awaiting_speaker[key] = False
+        admitted = self.recognition_worker.submit(segment, audio_ended_at=audio_end)
+        if self.speaker_worker is None:
+            return
+        if admitted and not self._caption_priority_active():
+            self.speaker_worker.submit(segment)
+            if track_speaker:
+                with self._speaker_join_lock:
+                    if len(self._awaiting_speaker) > MAX_SPEAKER_MATCHES_WAITING:
+                        self._awaiting_speaker.pop(next(iter(self._awaiting_speaker)))
+            return
+        if track_speaker:
+            with self._speaker_join_lock:
+                self._awaiting_speaker.pop(key, None)
+        if admitted:
+            with self._caption_count_lock:
+                self._speaker_work_shed += 1
 
     def _handle_caption_result(self, result: TranslationResult) -> None:
         try:
@@ -555,10 +569,8 @@ class CaptionPipeline:
                 # A speaker result can arrive during the original's database write.
                 with self._speaker_join_lock:
                     late_speaker = self._pending_speaker_results.pop(key, None)
-                    if late_speaker is None:
-                        self._awaiting_speaker[key] = None
-                        if len(self._awaiting_speaker) > MAX_SPEAKER_MATCHES_WAITING:
-                            self._awaiting_speaker.pop(next(iter(self._awaiting_speaker)))
+                    if key in self._awaiting_speaker:
+                        self._awaiting_speaker[key] = True
                 if late_speaker is not None:
                     self._deliver_speaker_update(key, late_speaker)
             if self._caption_priority_active():
@@ -580,10 +592,8 @@ class CaptionPipeline:
     def _handle_speaker_result(self, result: SpeakerIdentification) -> None:
         key = (result.start_sample, result.end_sample)
         with self._speaker_join_lock:
-            late = key in self._awaiting_speaker
-            if late:
-                self._awaiting_speaker.pop(key)
-            else:
+            late = self._awaiting_speaker.pop(key, False)
+            if not late:
                 self._pending_speaker_results[key] = result
                 if len(self._pending_speaker_results) > MAX_SPEAKER_MATCHES_WAITING:
                     self._pending_speaker_results.pop(next(iter(self._pending_speaker_results)))

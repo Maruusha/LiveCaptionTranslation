@@ -66,4 +66,3 @@ def configure_logging() -> Path:
 
     root_logger.addHandler(file_handler)
     return log_file
-

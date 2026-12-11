@@ -445,4 +445,3 @@ class CaptionChatView(QScrollArea):
             return
         scrollbar = self.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
-

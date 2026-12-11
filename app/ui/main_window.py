@@ -3263,5 +3263,3 @@ class MainWindow(QMainWindow):
         self.caption_overlay.hide()
         super().closeEvent(event)
         self.application_exit_requested.emit()
-
-

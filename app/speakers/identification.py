@@ -373,9 +373,9 @@ class SpeakerIdentificationWorker:
             )
             if not embeddings:
                 continue
-            self._session_signatures[profile.speaker_index] = list(embeddings[
-                -self._max_signatures :
-            ])
+            self._session_signatures[profile.speaker_index] = list(
+                embeddings[-self._max_signatures:]
+            )
             self._session_person_ids[profile.speaker_index] = (
                 profile.remembered_person_id
             )
