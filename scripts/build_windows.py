@@ -14,10 +14,6 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from app import APP_VERSION
-from app.diagnostics.package_check import model_manifest, write_report
 
 
 def copy_models(destination: Path, manifest: dict) -> None:
@@ -28,6 +24,10 @@ def copy_models(destination: Path, manifest: dict) -> None:
 
 
 def main() -> int:
+    sys.path.insert(0, str(ROOT))
+    from app import APP_VERSION
+    from app.diagnostics.package_check import model_manifest, write_report
+
     parser = argparse.ArgumentParser(description=__doc__)
     model_options = parser.add_mutually_exclusive_group()
     model_options.add_argument("--include-models", action="store_true",

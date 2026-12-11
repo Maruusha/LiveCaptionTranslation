@@ -690,7 +690,7 @@ def test_diagnostics_windows_follow_capture_and_saved_summary(tmp_path, monkeypa
     create_application(["diagnostics-test"])
     log_path = tmp_path / "application.log"
     log_path.write_text("First entry\n", encoding="utf-8")
-    monkeypatch.setattr("app.ui.main_window.LOG_FILE", log_path)
+    monkeypatch.setattr("app.ui.main_window.application_log_path", lambda: log_path)
     history_path = tmp_path / "history.sqlite3"
 
     with closing(HistoryDatabase(history_path)) as history:

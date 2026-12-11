@@ -1,3 +1,8 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+
 from app.core import paths
 from app.diagnostics.package_check import MODEL_FILES, check_models, model_manifest
 
@@ -20,6 +25,33 @@ def test_path_overrides_work_independently_of_current_directory(monkeypatch, tmp
     monkeypatch.chdir(tmp_path)
     assert paths.models_directory() == tmp_path / "models"
     assert paths.writable_directory() == tmp_path / "user-data"
+
+
+def test_loaders_and_stores_use_runtime_path_overrides(tmp_path) -> None:
+    environment = os.environ.copy()
+    environment["LIVE_CAPTION_MODELS_PATH"] = str(tmp_path / "external-models")
+    environment["LIVE_CAPTION_DATA_DIR"] = str(tmp_path / "user-data")
+    environment.pop("LIVE_CAPTION_HISTORY_PATH", None)
+    script = """
+from pathlib import Path
+from app.core.log_setup import application_log_path
+from app.core.model_assets import WHISPER, TRANSLATION_MODELS
+from app.core.paths import models_directory, writable_directory
+from app.history.database import configured_history_path
+from app.speakers.diarization import DEFAULT_EMBEDDING_MODEL
+
+assert WHISPER.directory == models_directory() / 'speech' / 'faster-whisper-small'
+assert all(models_directory() in assets.directory.parents for assets in TRANSLATION_MODELS.values())
+assert DEFAULT_EMBEDDING_MODEL == models_directory() / 'speakers' / 'nemo_en_titanet_small.onnx'
+assert application_log_path() == writable_directory() / 'logs' / 'application.log'
+assert Path(configured_history_path()) == writable_directory() / 'data' / 'history.sqlite3'
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env=environment, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_model_fingerprint_detects_changed_files_with_the_same_size(tmp_path) -> None:

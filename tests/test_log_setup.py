@@ -69,20 +69,20 @@ assert not faulthandler.is_enabled()
 
 
 def test_logging_falls_back_to_one_console_handler_when_file_is_unavailable(tmp_path) -> None:
-    blocker = tmp_path / "not_a_directory"
+    blocker = tmp_path / "logs"
     blocker.write_text("block", encoding="utf-8")
     script = """
 import logging
-from pathlib import Path
+import os
 import sys
 from app.core import log_setup
-log_setup.LOG_FILE = Path(sys.argv[1]) / 'application.log'
+os.environ['LIVE_CAPTION_DATA_DIR'] = sys.argv[1]
 log_setup.configure_logging()
 log_setup.configure_logging()
 logging.getLogger('fallback-test').info('console still works')
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, str(blocker)],
+        [sys.executable, "-c", script, str(tmp_path)],
         cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == 0, result.stderr

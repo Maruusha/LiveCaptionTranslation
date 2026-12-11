@@ -55,7 +55,7 @@ from app.audio.loopback import (
     list_output_devices,
     refresh_output_devices,
 )
-from app.core.log_setup import LOG_FILE
+from app.core.log_setup import application_log_path
 from app.core.performance import CaptureMetrics, PerformanceReport, format_mebibytes
 from app.core.session import (
     CAPTION_VIEW_BATCH,
@@ -2969,7 +2969,7 @@ class MainWindow(QMainWindow):
 
     def _open_log_window(self) -> None:
         if self._log_window is None:
-            self._log_window = LogWindow(LOG_FILE, self)
+            self._log_window = LogWindow(application_log_path(), self)
         self._log_window.show()
         self._log_window.raise_()
         self._log_window.activateWindow()
