@@ -1,8 +1,81 @@
+from threading import Event
+
 import numpy as np
 import pytest
 
-from app.core.queues import BoundedAudioFrameQueue
+from app.core.queues import AudioPosition, BoundedAudioFrameQueue
 from app.speech.vad import SpeechEvent, SpeechSegment, VoiceActivityError, VoiceActivityWorker
+
+
+def test_processed_queue_drop_separates_speech_and_resets_detector() -> None:
+    source = BoundedAudioFrameQueue(max_frames=1)
+    entered_detector = Event()
+    release_detector = Event()
+    gaps = []
+    segments = []
+
+    class Detector:
+        resets = 0
+
+        def __call__(self, _samples):
+            entered_detector.set()
+            assert release_detector.wait(timeout=3)
+            return {"start": 0}
+
+        def reset_states(self):
+            self.resets += 1
+
+    detector = Detector()
+    worker = VoiceActivityWorker(
+        source, lambda _event: None, lambda _warning: None,
+        segment_callback=segments.append, detector_factory=lambda: detector,
+        min_segment_seconds=0.0, gap_callback=gaps.append,
+    )
+    samples = np.ones(512, dtype=np.float32)
+    source.put(samples, sample_rate=16_000)
+    worker.start()
+    try:
+        assert entered_detector.wait(timeout=3)
+        source.put(samples * 2, sample_rate=16_000)
+        assert source.put(samples * 3, sample_rate=16_000) == 1
+    finally:
+        release_detector.set()
+        worker.stop()
+
+    assert detector.resets == 1
+    assert [(gap.start_sample, gap.end_sample) for gap in gaps] == [(512, 1_024)]
+    assert [(segment.start_sample, segment.end_sample) for segment in segments] == [
+        (0, 512), (1_024, 1_536)
+    ]
+    assert np.all(segments[0].samples == 1)
+    assert np.all(segments[1].samples == 3)
+
+
+def test_vad_counts_a_dropped_tail_after_resume_without_counting_the_pause() -> None:
+    source = BoundedAudioFrameQueue(max_seconds=0.1)
+    segments = []
+    gaps = []
+    worker = VoiceActivityWorker(
+        source, lambda _event: None, lambda _warning: None,
+        segment_callback=segments.append,
+        detector_factory=lambda: lambda _samples: {"start": 0},
+        min_segment_seconds=0.0, gap_callback=gaps.append,
+    )
+    source.put(np.ones(512, dtype=np.float32), sample_rate=16_000)
+    worker.start()
+    worker.stop()
+
+    # Resume at 5 seconds and lose the only block of the new capture run.
+    assert source.put(
+        np.ones(3_200, dtype=np.float32),
+        sample_rate=16_000,
+        position=AudioPosition(5.0, run_start_seconds=5.0),
+    ) == 1
+    worker.start()
+    worker.stop()
+
+    assert len(segments) == 1
+    assert [(gap.start_sample, gap.end_sample) for gap in gaps] == [(80_000, 83_200)]
 
 
 def test_vad_worker_emits_speech_boundaries() -> None:
@@ -141,7 +214,7 @@ def test_vad_worker_splits_a_long_speech_segment_at_the_memory_limit() -> None:
         segment_callback=segments.append,
         detector_factory=lambda: lambda _samples: next(results),
         max_segment_seconds=1_024 / 16_000,
-        min_segment_seconds=0.0,
+        min_segment_seconds=800 / 16_000,
     )
     worker.start()
     worker.stop()
@@ -171,6 +244,28 @@ def test_vad_worker_filters_a_very_short_non_speech_segment() -> None:
     assert segments == []
     assert worker.stats.completed_segments == 0
     assert worker.stats.filtered_short_segments == 1
+
+
+@pytest.mark.parametrize("detected_end", [True, False])
+def test_chunk_cap_applies_to_the_last_window_and_partial_tail(detected_end):
+    source = BoundedAudioFrameQueue()
+    audio = np.arange(1024 if detected_end else 850, dtype=np.float32)
+    source.put(audio, sample_rate=16_000)
+    segments = []
+    events = iter(({"start": 0}, {"end": 850}))
+    worker = VoiceActivityWorker(
+        source, lambda _event: None, lambda _warning: None, segments.append,
+        detector_factory=lambda: lambda _window: next(events),
+        max_segment_seconds=700 / 16_000, min_segment_seconds=600 / 16_000,
+    )
+    worker.start()
+    worker.stop()
+    assert [(s.start_sample, s.end_sample, s.forced_split) for s in segments] == [
+        (0, 700, True), (700, 850, False),
+    ]
+    assert all(not s.samples.flags.writeable for s in segments)
+    assert worker.stats.filtered_short_segments == 0
+    np.testing.assert_array_equal(np.concatenate([s.samples for s in segments]), audio[:850])
 
 
 def test_vad_failure_is_reported_to_the_session_stopper() -> None:

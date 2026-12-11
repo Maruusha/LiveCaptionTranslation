@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -68,6 +68,7 @@ class CaptionOverlay(QWidget):
 
         self._display_mode = "both"
         self._message: dict[str, str | bool | None] | None = None
+        self._message_id: int | None = None
         self._paused = False
         self._drag_offset: QPoint | None = None
         self._appearance = OverlayAppearance()
@@ -152,20 +153,39 @@ class CaptionOverlay(QWidget):
         self._render_colours()
 
     def ensure_visible_on_screen(self) -> None:
-        """Move a restored overlay back if its old monitor is unavailable."""
+        """Fit a restored overlay to the screen that contains most of it."""
 
         frame = self.frameGeometry()
-        screens = QGuiApplication.screens()
-        if any(frame.intersects(screen.availableGeometry()) for screen in screens):
+        intersecting = []
+        for screen in QGuiApplication.screens():
+            available = screen.availableGeometry()
+            overlap = frame.intersected(available)
+            if not overlap.isEmpty():
+                intersecting.append((overlap.width() * overlap.height(), available))
+        if intersecting:
+            _, available = max(intersecting, key=lambda match: match[0])
+            self._fit_to_screen(available)
+        else:
+            self.reset_position()
+
+    def reset_position(self) -> None:
+        parent = self.parentWidget()
+        screen = parent.screen() if parent is not None else QGuiApplication.primaryScreen()
+        if screen is None:
             return
-        primary = QGuiApplication.primaryScreen()
-        if primary is None:
-            return
-        available = primary.availableGeometry()
+        available = screen.availableGeometry()
         self.move(
             available.center().x() - self.width() // 2,
             available.bottom() - self.height() - 40,
         )
+        self._fit_to_screen(available)
+
+    def _fit_to_screen(self, available: QRect) -> None:
+        self.resize(min(self.width(), available.width()), min(self.height(), available.height()))
+        frame = self.frameGeometry()
+        x = max(available.left(), min(frame.left(), available.right() + 1 - frame.width()))
+        y = max(available.top(), min(frame.top(), available.bottom() + 1 - frame.height()))
+        self.move(x, y)
 
     def _render_colours(self) -> None:
         warning = bool(self._message and self._message["warning"])
@@ -177,6 +197,10 @@ class CaptionOverlay(QWidget):
             f"color: {header_colour.name(QColor.NameFormat.HexArgb)};"
         )
 
+    @property
+    def message_id(self) -> int | None:
+        return self._message_id
+
     def set_message(
         self,
         *,
@@ -187,7 +211,10 @@ class CaptionOverlay(QWidget):
         target_language: str | None = None,
         timestamp: str = "",
         warning: bool = False,
+        message_id: int | None = None,
+        translation_state: str = "none",
     ) -> None:
+        self._message_id = message_id
         self._message = {
             "speaker": speaker,
             "original_text": original_text,
@@ -196,8 +223,23 @@ class CaptionOverlay(QWidget):
             "target_language": target_language,
             "timestamp": timestamp,
             "warning": warning,
+            "translation_state": translation_state,
         }
         self._render_message()
+
+    def update_translation(
+        self, message_id: int, text: str | None, state: str, warning: bool
+    ) -> None:
+        if self._message is not None and message_id == self._message_id:
+            self._message.update(
+                translated_text=text, translation_state=state, warning=warning
+            )
+            self._render_message()
+
+    def update_speaker(self, message_id: int, speaker: str) -> None:
+        if self._message is not None and message_id == self._message_id:
+            self._message["speaker"] = speaker
+            self._render_message()
 
     def set_display_mode(self, mode: str) -> None:
         if mode not in {"both", "original", "translation"}:
@@ -207,6 +249,7 @@ class CaptionOverlay(QWidget):
 
     def clear_message(self) -> None:
         self._message = None
+        self._message_id = None
         self._paused = False
         self.header_label.setText("Live captions · drag to move")
         self.caption_label.setText("Waiting for a live caption…")
@@ -244,6 +287,7 @@ class CaptionOverlay(QWidget):
                 translated_text=message["translated_text"],
                 target_language=message["target_language"],
                 mode=self._display_mode,
+                translation_state=str(message["translation_state"]),
             )
         )
         self._render_colours()

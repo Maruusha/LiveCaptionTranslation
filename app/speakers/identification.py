@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import logging
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import perf_counter
@@ -11,6 +12,7 @@ from typing import Protocol
 
 import numpy as np
 
+from app.core.state import WorkerFailure, WorkerStage, deliver_worker_result, notify_worker
 from app.speakers.diarization import (
     DEFAULT_EMBEDDING_MODEL,
     SPEAKER_SAMPLE_RATE,
@@ -21,6 +23,7 @@ from app.speech.vad import SpeechSegment
 
 SPEAKER_MODEL_NAME = "nemo_en_titanet_small"
 SPEAKER_MODEL_VERSION = "sherpa-onnx-1.12.33"
+logger = logging.getLogger(__name__)
 
 
 class SpeakerIdentificationError(RuntimeError):
@@ -132,6 +135,8 @@ class SpeakerIdentificationWorker:
         minimum_match_margin: float = 0.05,
         minimum_speech_seconds: float = 0.8,
         max_signatures_per_speaker: int = 5,
+        *,
+        failure_callback: Callable[[WorkerFailure], None] | None = None,
     ) -> None:
         if max_queued_segments <= 0:
             raise ValueError("max_queued_segments must be greater than zero.")
@@ -145,6 +150,9 @@ class SpeakerIdentificationWorker:
             raise ValueError("max_signatures_per_speaker must be greater than zero.")
         self._result_callback = result_callback
         self._warning_callback = warning_callback
+        self._failure_callback = failure_callback or (
+            lambda failure: warning_callback(failure.description)
+        )
         self._profiles = remembered_profiles
         self._initial_session_profiles = session_profiles
         self._model_factory = model_factory
@@ -157,9 +165,11 @@ class SpeakerIdentificationWorker:
         self._thread: Thread | None = None
         self._state_lock = Lock()
         self._model_error: str | None = None
+        self._cancelled = False
         self._session_signatures: dict[int, list[np.ndarray]] = {}
         self._session_person_ids: dict[int, int | None] = {}
         self._session_names: dict[int, str | None] = {}
+        self._next_session_index = 0
         self._completed_segments = 0
         self._unknown_segments = 0
         self._failed_segments = 0
@@ -209,36 +219,44 @@ class SpeakerIdentificationWorker:
         self._stop_event.clear()
         with self._state_lock:
             self._model_error = None
+            self._cancelled = False
             self._session_signatures.clear()
             self._session_person_ids.clear()
             self._session_names.clear()
+            self._next_session_index = 0
             self._completed_segments = 0
             self._unknown_segments = 0
             self._failed_segments = 0
             self._model_load_seconds = 0.0
             self._processing_seconds = 0.0
             self._active_started_at = None
-        self._thread = Thread(
+        thread = Thread(
             target=self._run,
             name="speaker-identification-worker",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
 
     def submit(self, segment: SpeechSegment) -> bool:
         with self._state_lock:
             model_error = self._model_error
-        if model_error is not None:
+            cancelled = self._cancelled
+            if model_error is None and not cancelled:
+                try:
+                    self._queue.put_nowait(segment)
+                    return True
+                except Full:
+                    pass
+        if cancelled:
+            self._emit_unknown(segment)
+        elif model_error is not None:
             self._emit_unknown(segment, model_error)
-            return False
-        try:
-            self._queue.put_nowait(segment)
-            return True
-        except Full:
+        else:
             message = "Speaker detection is behind; one speaker label was skipped."
-            self._warning_callback(message)
+            notify_worker(self._warning_callback, message)
             self._emit_unknown(segment, message)
-            return False
+        return False
 
     def stop(self, timeout: float | None = 30.0) -> None:
         thread = self._thread
@@ -253,6 +271,14 @@ class SpeakerIdentificationWorker:
         self._thread = None
 
     def cancel_pending(self) -> int:
+        """Skip queued and later segments while allowing the active one to finish."""
+        with self._state_lock:
+            if self._cancelled:
+                return 0
+            self._cancelled = True
+        return self._finish_queued_segments()
+
+    def _finish_queued_segments(self, error: str | None = None) -> int:
         cancelled = 0
         while True:
             try:
@@ -260,10 +286,7 @@ class SpeakerIdentificationWorker:
             except Empty:
                 return cancelled
             cancelled += 1
-            self._emit_unknown(
-                segment,
-                "Speaker detection was cancelled while the application was closing.",
-            )
+            self._emit_unknown(segment, error)
 
     def _run(self) -> None:
         try:
@@ -277,8 +300,8 @@ class SpeakerIdentificationWorker:
             message = f"Speaker-identification model could not load: {error}"
             with self._state_lock:
                 self._model_error = message
-            self._warning_callback(message)
-            self.cancel_pending()
+            notify_worker(self._failure_callback, WorkerFailure(WorkerStage.SPEAKER, message))
+            self._finish_queued_segments(message)
             return
 
         while True:
@@ -290,9 +313,14 @@ class SpeakerIdentificationWorker:
                 continue
             started = perf_counter()
             with self._state_lock:
-                self._active_started_at = started
-                profile_update = self._profile_update
-                self._profile_update = None
+                cancelled = self._cancelled
+                if not cancelled:
+                    self._active_started_at = started
+                    profile_update = self._profile_update
+                    self._profile_update = None
+            if cancelled:
+                self._emit_unknown(segment)
+                continue
             try:
                 if profile_update is not None:
                     self._profiles, self._initial_session_profiles = profile_update
@@ -305,14 +333,13 @@ class SpeakerIdentificationWorker:
                     self._emit_unknown(segment)
                     continue
                 embedding = _normalized_embedding(model.compute(segment.samples))
-                self._result_callback(
+                self._deliver_result(
                     self._classify(segment, embedding, profiles)
                 )
                 with self._state_lock:
                     self._completed_segments += 1
             except Exception as error:
-                message = f"Speaker identification failed: {error}"
-                self._warning_callback(message)
+                notify_worker(self._failure_callback, WorkerFailure(WorkerStage.SPEAKER, str(error)))
                 self._emit_unknown(segment, str(error))
             finally:
                 with self._state_lock:
@@ -325,10 +352,8 @@ class SpeakerIdentificationWorker:
     ) -> tuple[RememberedSpeakerProfile, ...]:
         prepared = []
         for profile in self._profiles:
-            embeddings = tuple(
-                _normalized_embedding(embedding)
-                for embedding in profile.embeddings
-                if np.asarray(embedding).size == dimension
+            embeddings = self._prepare_embeddings(
+                profile.embeddings, dimension, f"remembered person {profile.person_id}"
             )
             if embeddings:
                 prepared.append(
@@ -342,20 +367,33 @@ class SpeakerIdentificationWorker:
 
     def _prepare_session_profiles(self, dimension: int) -> None:
         for profile in self._initial_session_profiles:
-            embeddings = [
-                _normalized_embedding(embedding)
-                for embedding in profile.embeddings
-                if np.asarray(embedding).size == dimension
-            ]
+            self._next_session_index = max(self._next_session_index, profile.speaker_index + 1)
+            embeddings = self._prepare_embeddings(
+                profile.embeddings, dimension, f"session speaker {profile.speaker_index}"
+            )
             if not embeddings:
                 continue
-            self._session_signatures[profile.speaker_index] = embeddings[
-                -self._max_signatures :
-            ]
+            self._session_signatures[profile.speaker_index] = list(
+                embeddings[-self._max_signatures:]
+            )
             self._session_person_ids[profile.speaker_index] = (
                 profile.remembered_person_id
             )
             self._session_names[profile.speaker_index] = profile.display_name
+
+    @staticmethod
+    def _prepare_embeddings(
+        embeddings: tuple[np.ndarray, ...], dimension: int, owner: str,
+    ) -> tuple[np.ndarray, ...]:
+        valid = []
+        for embedding in embeddings:
+            try:
+                if np.shape(embedding) != (dimension,):
+                    raise ValueError("Invalid embedding dimensions.")
+                valid.append(_normalized_embedding(embedding))
+            except (SpeakerIdentificationError, TypeError, ValueError):
+                logger.warning("Ignoring invalid voice embedding for %s", owner)
+        return tuple(valid)
 
     def _classify(
         self,
@@ -471,7 +509,8 @@ class SpeakerIdentificationWorker:
         person_id: int | None,
         display_name: str | None,
     ) -> int:
-        speaker_index = max(self._session_signatures, default=-1) + 1
+        speaker_index = self._next_session_index
+        self._next_session_index += 1
         self._session_signatures[speaker_index] = [embedding]
         self._session_person_ids[speaker_index] = person_id
         self._session_names[speaker_index] = display_name
@@ -494,7 +533,7 @@ class SpeakerIdentificationWorker:
             self._unknown_segments += 1
             if error is not None:
                 self._failed_segments += 1
-        self._result_callback(
+        self._deliver_result(
             SpeakerIdentification(
                 segment.start_sample,
                 segment.end_sample,
@@ -505,4 +544,11 @@ class SpeakerIdentificationWorker:
                 None,
                 error,
             )
+        )
+
+    def _deliver_result(self, result: SpeakerIdentification) -> None:
+        deliver_worker_result(
+            self._result_callback, result, self._failure_callback,
+            stage=WorkerStage.SPEAKER,
+            start_sample=result.start_sample, end_sample=result.end_sample,
         )

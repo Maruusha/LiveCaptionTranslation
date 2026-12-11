@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Literal, Protocol
@@ -12,6 +13,7 @@ from typing import Literal, Protocol
 import numpy as np
 
 from app.core.queues import BoundedAudioFrameQueue
+from app.core.state import WorkerFailure, WorkerStage
 
 
 VAD_SAMPLE_RATE = 16_000
@@ -44,10 +46,20 @@ class SpeechSegment:
     start_sample: int
     end_sample: int
     forced_split: bool = False
+    capture_origin: datetime | None = None
 
     @property
     def duration_seconds(self) -> float:
         return self.samples.size / VAD_SAMPLE_RATE
+
+
+@dataclass(frozen=True, slots=True)
+class AudioGap:
+    """Missing audio on the same timeline as caption offsets."""
+
+    start_sample: int
+    end_sample: int
+    capture_origin: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,10 +107,14 @@ def create_silero_detector(threshold: float = 0.5) -> StreamingDetector:
         speech_pad_ms=100,
     )
 
-    def detect(samples: np.ndarray) -> dict[str, int] | None:
-        return iterator(torch.from_numpy(samples))
+    class Detector:
+        def __call__(self, samples: np.ndarray) -> dict[str, int] | None:
+            return iterator(torch.from_numpy(samples))
 
-    return detect
+        def reset_states(self) -> None:
+            iterator.reset_states()
+
+    return Detector()
 
 
 class VoiceActivityWorker:
@@ -114,6 +130,9 @@ class VoiceActivityWorker:
         max_segment_seconds: float = DEFAULT_MAX_SEGMENT_SECONDS,
         min_segment_seconds: float = DEFAULT_MIN_SEGMENT_SECONDS,
         speech_threshold: float = 0.5,
+        *,
+        failure_callback: Callable[[WorkerFailure], None] | None = None,
+        gap_callback: Callable[[AudioGap], None] | None = None,
     ) -> None:
         if max_segment_seconds <= 0.0:
             raise ValueError("max_segment_seconds must be greater than zero.")
@@ -124,7 +143,11 @@ class VoiceActivityWorker:
         self.source_queue = source_queue
         self._event_callback = event_callback
         self._warning_callback = warning_callback
+        self._failure_callback = failure_callback or (
+            lambda failure: warning_callback(failure.description)
+        )
         self._segment_callback = segment_callback
+        self._gap_callback = gap_callback
         self.speech_threshold = float(speech_threshold)
         self._detector_factory = detector_factory or (
             lambda: create_silero_detector(self.speech_threshold)
@@ -135,6 +158,7 @@ class VoiceActivityWorker:
         )
         self._min_segment_samples = int(round(min_segment_seconds * VAD_SAMPLE_RATE))
         self._stop_event = Event()
+        self._model_ready = Event()
         self._thread: Thread | None = None
         self._stats_lock = Lock()
         self._model_load_seconds = 0.0
@@ -150,6 +174,10 @@ class VoiceActivityWorker:
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_ready(self) -> bool:
+        return self._model_ready.is_set()
 
     @property
     def max_segment_seconds(self) -> float:
@@ -176,23 +204,26 @@ class VoiceActivityWorker:
         if self.is_running:
             return
         self._stop_event.clear()
+        self._model_ready.clear()
         self._error = None
-        self._thread = Thread(
+        thread = Thread(
             target=self._run,
             name="voice-activity-worker",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
 
     def stop(self, timeout: float | None = 3.0) -> None:
         thread = self._thread
         if thread is None:
             return
-        self._stop_event.set()
+        self.source_queue.stop_consumer(self._stop_event)
         thread.join(timeout=timeout)
         if thread.is_alive():
             raise VoiceActivityError("Voice activity detection did not stop.")
         self._thread = None
+        self._model_ready.clear()
         if self._error is not None:
             raise VoiceActivityError("Voice activity detection failed.") from self._error
 
@@ -204,20 +235,65 @@ class VoiceActivityWorker:
             detector = self._detector_factory()
             with self._stats_lock:
                 self._model_load_seconds += perf_counter() - model_load_started
+            self._model_ready.set()
             pending = np.empty(0, dtype=np.float32)
             total_samples = run_start_sample
             speech_active = False
             history: deque[tuple[int, np.ndarray]] = deque(maxlen=64)
             segment_parts: list[np.ndarray] = []
+            speech_start = 0
             segment_start = 0
             segment_sample_count = 0
+            previous_sequence: int | None = None
+            previous_continuity: int | None = None
+            capture_origin: datetime | None = None
+
+            def emit_chunks(end_sample: int, *, final: bool) -> None:
+                nonlocal segment_start, segment_sample_count, segment_parts
+                size = max(0, min(segment_sample_count, end_sample - segment_start))
+                if size == 0:
+                    segment_parts = []
+                    segment_sample_count = 0
+                    return
+                limit = self._max_segment_samples
+                emit_size = size if final else size - size % limit
+                audio = np.concatenate(segment_parts)
+                audio.setflags(write=False)
+                for offset in range(0, emit_size, limit):
+                    chunk = audio[offset:min(offset + limit, emit_size)]
+                    forced = not final or offset + limit < size
+                    if self._segment_callback is None:
+                        continue
+                    start = segment_start + offset
+                    if start == speech_start and not forced and chunk.size < self._min_segment_samples:
+                        with self._stats_lock:
+                            self._filtered_short_segments += 1
+                        continue
+                    with self._stats_lock:
+                        self._completed_segments += 1
+                    self._segment_callback(SpeechSegment(chunk, start, start + chunk.size, forced, capture_origin))
+                segment_start += emit_size
+                segment_sample_count = size - emit_size
+                # Retain only the leftover samples while the next chunk fills.
+                segment_parts = [audio[emit_size:size].copy()] if segment_sample_count else []
+
+            def finish_span() -> int:
+                nonlocal segment_sample_count
+                end_sample = total_samples + pending.size
+                if speech_active:
+                    if pending.size:
+                        segment_parts.append(pending)
+                        segment_sample_count += pending.size
+                    with self._stats_lock:
+                        self._speech_ends += 1
+                    self._event_callback(SpeechEvent("speech_end", end_sample))
+                    emit_chunks(end_sample, final=True)
+                return end_sample
 
             while True:
-                frame = self.source_queue.get(timeout=0.05)
+                frame = self.source_queue.get(stop_event=self._stop_event)
                 if frame is None:
-                    if self._stop_event.is_set():
-                        break
-                    continue
+                    break
 
                 if frame.sample_rate != VAD_SAMPLE_RATE:
                     self._warning_callback(
@@ -226,6 +302,37 @@ class VoiceActivityWorker:
                     )
                     continue
 
+                position = frame.position
+                frame_start = round(position.offset_seconds * VAD_SAMPLE_RATE)
+                expected_start = total_samples + pending.size
+                if previous_sequence is None:
+                    # The time spent paused belongs to the timeline, with its own events.
+                    expected_start = max(
+                        expected_start, round(position.run_start_seconds * VAD_SAMPLE_RATE)
+                    )
+                    self._report_gap(expected_start, frame_start, position.wall_origin)
+                    run_start_sample = total_samples = max(expected_start, frame_start)
+                elif (
+                    frame.sequence != previous_sequence + 1
+                    or position.continuity != previous_continuity
+                    or frame_start > expected_start + 1
+                ):
+                    end_sample = finish_span()
+                    self._report_gap(end_sample, frame_start, position.wall_origin)
+                    run_start_sample = total_samples = max(end_sample, frame_start)
+                    pending = np.empty(0, dtype=np.float32)
+                    history.clear()
+                    segment_parts = []
+                    segment_sample_count = 0
+                    speech_active = False
+                    reset = getattr(detector, "reset_states", None)
+                    if reset is not None:
+                        reset()
+                    else:
+                        detector = self._detector_factory()
+                previous_sequence = frame.sequence
+                previous_continuity = position.continuity
+                capture_origin = position.wall_origin
                 pending = np.concatenate((pending, frame.samples))
                 while pending.size >= VAD_WINDOW_SAMPLES:
                     window = np.ascontiguousarray(
@@ -247,7 +354,7 @@ class VoiceActivityWorker:
                     total_samples += VAD_WINDOW_SAMPLES
                     if result and "start" in result:
                         speech_active = True
-                        segment_start = run_start_sample + int(result["start"])
+                        speech_start = segment_start = run_start_sample + int(result["start"])
                         segment_parts = self._history_from(history, segment_start)
                         segment_sample_count = sum(
                             part.size for part in segment_parts
@@ -265,51 +372,30 @@ class VoiceActivityWorker:
                         self._event_callback(
                             SpeechEvent("speech_end", segment_end)
                         )
-                        self._emit_segment(
-                            segment_parts,
-                            segment_start,
-                            segment_end,
-                            forced_split=False,
-                        )
-                        segment_parts = []
-                        segment_sample_count = 0
+                        emit_chunks(segment_end, final=True)
 
-                    while (
-                        speech_active
-                        and segment_sample_count >= self._max_segment_samples
-                    ):
-                        combined = np.concatenate(segment_parts)
-                        split_end = segment_start + self._max_segment_samples
-                        self._emit_segment(
-                            [combined[: self._max_segment_samples]],
-                            segment_start,
-                            split_end,
-                            forced_split=True,
-                        )
-                        remainder = combined[self._max_segment_samples :].copy()
-                        segment_parts = [remainder] if remainder.size else []
-                        segment_sample_count = remainder.size
-                        segment_start = split_end
+                    if speech_active and segment_sample_count >= self._max_segment_samples:
+                        emit_chunks(segment_start + segment_sample_count, final=False)
 
-            if pending.size:
-                if speech_active:
-                    segment_parts.append(pending.copy())
-                total_samples += pending.size
+            total_samples = finish_span()
+            end = self.source_queue.timeline_end
+            if end is not None:
+                gap_start = max(total_samples, round(end.run_start_seconds * VAD_SAMPLE_RATE))
+                gap_end = round(end.offset_seconds * VAD_SAMPLE_RATE)
+                self._report_gap(gap_start, gap_end, end.wall_origin)
+                total_samples = max(total_samples, gap_end)
             with self._stats_lock:
                 self._next_sample = total_samples
-            if speech_active:
-                with self._stats_lock:
-                    self._speech_ends += 1
-                self._event_callback(SpeechEvent("speech_end", total_samples))
-                self._emit_segment(
-                    segment_parts,
-                    segment_start,
-                    total_samples,
-                    forced_split=False,
-                )
         except Exception as error:
             self._error = error
-            self._warning_callback(f"Voice activity detection stopped: {error}")
+            self._failure_callback(WorkerFailure(WorkerStage.VAD, str(error)))
+
+    def _report_gap(
+        self, start_sample: int, end_sample: int, capture_origin: datetime | None
+    ) -> None:
+        # Rounding independent resampling spans may differ by one output sample.
+        if self._gap_callback is not None and end_sample > start_sample + 1:
+            self._gap_callback(AudioGap(start_sample, end_sample, capture_origin))
 
     @staticmethod
     def _history_from(
@@ -324,32 +410,3 @@ class VoiceActivityWorker:
             offset = max(0, start_sample - part_start)
             parts.append(samples[offset:])
         return parts
-
-    def _emit_segment(
-        self,
-        parts: list[np.ndarray],
-        start_sample: int,
-        end_sample: int,
-        forced_split: bool,
-    ) -> None:
-        if self._segment_callback is None or not parts or end_sample <= start_sample:
-            return
-        samples = np.concatenate(parts)
-        wanted_samples = min(samples.size, end_sample - start_sample)
-        if wanted_samples <= 0:
-            return
-        if not forced_split and wanted_samples < self._min_segment_samples:
-            with self._stats_lock:
-                self._filtered_short_segments += 1
-            return
-        owned_samples = np.ascontiguousarray(samples[:wanted_samples], dtype=np.float32)
-        owned_samples.setflags(write=False)
-        segment = SpeechSegment(
-            samples=owned_samples,
-            start_sample=start_sample,
-            end_sample=start_sample + owned_samples.size,
-            forced_split=forced_split,
-        )
-        with self._stats_lock:
-            self._completed_segments += 1
-        self._segment_callback(segment)

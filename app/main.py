@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
-import logging
 import argparse
+import logging
 import os
 import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-# Editors often run this file directly instead of using ``python -m app.main``.
-# In that mode, Python only adds app/ to the import path, so add the project
-# root before importing the app package.
+# Direct execution puts app/ on the import path. Package imports need its parent.
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app import APP_NAME, APP_VERSION
 from app.core.log_setup import configure_logging
 from app.core.paths import prepare_runtime_environment, writable_directory
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QApplication
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,7 @@ _application_instance: QApplication | None = None
 
 def create_application(arguments: Sequence[str] | None = None) -> QApplication:
     """Create the Qt application, or return the existing test instance."""
+    from PySide6.QtWidgets import QApplication
 
     global _application_instance
     existing_application = QApplication.instance()
@@ -51,7 +52,7 @@ def create_application(arguments: Sequence[str] | None = None) -> QApplication:
 def main(arguments: Sequence[str] | None = None) -> int:
     """Open the main window and run the desktop application."""
     argv = list(sys.argv if arguments is None else arguments)
-    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser = argparse.ArgumentParser(description=APP_NAME, allow_abbrev=False)
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument("--self-check", action="store_true")
     diagnostics.add_argument("--smoke-test", action="store_true")
@@ -67,7 +68,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         os.environ["LIVE_CAPTION_DATA_DIR"] = str(options.data_dir.resolve())
     prepare_runtime_environment()
     log_file = configure_logging()
-    logger.info("Application starting; log file: %s", log_file)
+    logger.info("Application starting; log file: %s", log_file.name)
+
     if options.self_check:
         from app.diagnostics.package_check import run_package_check, write_report
 
@@ -77,17 +79,22 @@ def main(arguments: Sequence[str] | None = None) -> int:
         logger.info("Package self-check: passed=%s; report=%s", report["ok"], destination)
         return 0 if report["ok"] else 1
 
-    application = create_application([argv[0] if argv else APP_NAME, *qt_arguments])
-    from app.ui.main_window import MainWindow
+    try:
+        from PySide6.QtWidgets import QMessageBox
+        from app.ui.main_window import HistoryInUseError, MainWindow
 
+        application = create_application([argv[0] if argv else APP_NAME, *qt_arguments])
+    except Exception:
+        logger.exception("Application components could not be initialized")
+        return 1
     try:
         if options.smoke_test:
-            from app.history.database import HistoryDatabase
-            from app.ui.overlay_settings import MemorySettings
-            window = MainWindow(history_database=HistoryDatabase(":memory:"),
-                                interface_settings=MemorySettings())
-        else:
-            window = MainWindow()
+            os.environ["LIVE_CAPTION_HISTORY_PATH"] = ":memory:"
+            os.environ["LIVE_CAPTION_SETTINGS_PATH"] = ":memory:"
+        window = MainWindow()
+    except HistoryInUseError as error:
+        QMessageBox.information(None, "History already open", str(error))
+        return 1
     except sqlite3.DatabaseError as error:
         logger.exception("History database could not be opened")
         QMessageBox.critical(
@@ -102,16 +109,19 @@ def main(arguments: Sequence[str] | None = None) -> int:
     window.application_exit_requested.connect(application.quit)
     if options.smoke_test:
         from PySide6.QtCore import QTimer
+
         QTimer.singleShot(1500, window.close)
     exit_code = application.exec()
     if options.smoke_test and options.report:
         from app.diagnostics.package_check import write_report
-        write_report({"ok": exit_code == 0, "gui": "opened and closed", "exit_code": exit_code},
-                     options.report)
+
+        write_report(
+            {"ok": exit_code == 0, "gui": "opened and closed", "exit_code": exit_code},
+            options.report,
+        )
     logger.info("Application stopped with exit code %s", exit_code)
     return exit_code
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

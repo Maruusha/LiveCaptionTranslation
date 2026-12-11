@@ -21,12 +21,14 @@ class FinishingCaptionsDialog(QDialog):
     """Explain shutdown progress without blocking the Qt event loop."""
 
     finish_now_requested = Signal()
+    defer_translation_requested = Signal()
 
     def __init__(
         self,
         parent: QWidget | None = None,
         *,
         closing_application: bool = False,
+        can_defer_translation: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("finishingCaptionsDialog")
@@ -53,6 +55,8 @@ class FinishingCaptionsDialog(QDialog):
         self.hide_progress_button.setDefault(True)
         self.finish_now_button = QPushButton()
         self.finish_now_button.setObjectName("finishNowButton")
+        self.translate_later_button = QPushButton("Translate later")
+        self.translate_later_button.setObjectName("translateLaterButton")
         buttons.addButton(
             self.hide_progress_button,
             QDialogButtonBox.ButtonRole.AcceptRole,
@@ -61,9 +65,18 @@ class FinishingCaptionsDialog(QDialog):
             self.finish_now_button,
             QDialogButtonBox.ButtonRole.DestructiveRole,
         )
+        buttons.addButton(
+            self.translate_later_button, QDialogButtonBox.ButtonRole.ActionRole
+        )
+        self.translate_later_button.setVisible(can_defer_translation)
 
         self.hide_progress_button.clicked.connect(self._hide_progress)
         self.finish_now_button.clicked.connect(self.finish_now_requested.emit)
+        self.translate_later_button.clicked.connect(
+            self.defer_translation_requested.emit
+        )
+        self.translations_deferred = False
+        self.captions_skipped = False
 
         layout = QVBoxLayout()
         layout.setContentsMargins(20, 18, 20, 18)
@@ -100,12 +113,19 @@ class FinishingCaptionsDialog(QDialog):
         *,
         remaining_captions: int,
         estimated_seconds: float | None,
+        remaining_speaker_checks: int = 0,
     ) -> None:
-        if remaining_captions <= 0:
+        if remaining_captions <= 0 and remaining_speaker_checks <= 0:
             self.detail.setText("Releasing the audio device and finishing cleanup…")
             return
 
-        noun = "caption" if remaining_captions == 1 else "captions"
+        counts = []
+        if remaining_captions:
+            noun = "caption" if remaining_captions == 1 else "captions"
+            counts.append(f"{remaining_captions} {noun}")
+        if remaining_speaker_checks:
+            noun = "speaker check" if remaining_speaker_checks == 1 else "speaker checks"
+            counts.append(f"{remaining_speaker_checks} {noun}")
         if estimated_seconds is None:
             estimate = "Estimating the remaining time…"
         else:
@@ -117,15 +137,31 @@ class FinishingCaptionsDialog(QDialog):
                 minute_noun = "minute" if rounded_minutes == 1 else "minutes"
                 estimate = f"Estimated time: about {rounded_minutes} {minute_noun}."
         self.detail.setText(
-            f"{remaining_captions} {noun} remaining. {estimate}"
+            f"{' and '.join(counts)} remaining. {estimate}"
         )
 
     def show_finishing_current_caption(self) -> None:
-        self.detail.setText(
-            "Queued captions were skipped. Finishing the caption already in "
-            "progress…"
+        self.captions_skipped = True
+        self.message.setText(
+            "Queued captions were skipped. Work already in progress is finishing."
         )
         self.finish_now_button.setEnabled(False)
+        self.translate_later_button.setEnabled(False)
+
+    def show_cleanup_wait(self, *, releasing_device: bool) -> None:
+        self.detail.setText(
+            "Still waiting for Windows to release the audio device."
+            if releasing_device else "Still waiting for caption workers to finish."
+        )
+
+    def show_translations_deferred(self) -> None:
+        self.translations_deferred = True
+        self.message.setText(
+            "Finishing accepted speech. Pending translations will be saved "
+            "with this conversation so you can finish them later."
+        )
+        self.finish_now_button.setEnabled(False)
+        self.translate_later_button.setEnabled(False)
 
     def _hide_progress(self) -> None:
         """Hide this modal view while the owning window keeps processing."""
@@ -135,4 +171,3 @@ class FinishingCaptionsDialog(QDialog):
         """Closing the progress view never cancels queued captions."""
         self._hide_progress()
         event.ignore()
-

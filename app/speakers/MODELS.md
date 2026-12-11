@@ -1,22 +1,19 @@
 # Local speaker models
 
-Live speaker labels use CPU-only `sherpa-onnx 1.12.33` with TitaNet
-embeddings (one CPU thread). Each completed VAD chunk receives one label;
-this live path does not yet split speaker changes inside a chunk or detect
-overlap. The segmentation model below is used by the separate offline
-diarization diagnostic (two CPU threads).
+Live speaker labels are optional. The app runs **TitaNet small** through sherpa-onnx on one CPU thread and compares one voice embedding per speech chunk. Short or unclear speech can remain Unknown. When Whisper has four live chunks waiting, the app can skip new speaker checks. A previously submitted check can still update its original caption.
 
-Ignored files under `models/speakers/`:
+The separate offline diagnostic uses **pyannote segmentation and TitaNet** to estimate who spoke when. It defaults to two CPU threads and accepts local clips up to 30 minutes. Use the evaluation sample below or pass an audio path.
 
-- `sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx`
-  - Source: `https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2`
-  - SHA-256: `D582F4B4C6B48205DE7E0643C57DF0DF5615A3C176189BE3FC461E9D18827B5D`
-- `nemo_en_titanet_small.onnx`
-  - Source: `https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx`
-  - SHA-256: `AD4A1802485D8B34C722D2A9D04249662F2ECE5D28A7A039063CA22F515A789E`
-- `evaluation/1-two-speakers-en.wav`
-  - Public sherpa-onnx evaluation sample
-  - SHA-256: `F1C877DC01595E28BE7147BF2FE38E5268147A868BF3FDB5C37B97F5940E21F3`
+```powershell
+.\.venv\Scripts\python.exe -m app.diagnostics.speaker_evaluation
+```
 
-Raw user audio is never written here. Repeat the offline sample check with
-`.venv\Scripts\python.exe -m app.diagnostics.speaker_evaluation`.
+## Files under `models/speakers/`
+
+| File | Used for | SHA-256 |
+| --- | --- | --- |
+| [nemo_en_titanet_small.onnx](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx) | Live and offline embeddings | `ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e` |
+| [sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2) | Offline segmentation, extracted from the linked archive | `d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d` |
+| `evaluation/1-two-speakers-en.wav` | Default sherpa-onnx diagnostic sample | `f1c877dc01595e28be7147bf2fe38e5268147a868bf3fdb5c37b97f5940e21f3` |
+
+From the project root, run `.\.venv\Scripts\python.exe -m app.diagnostics.preflight --verify-checksums` to check the two model files. The sample hash applies to the WAV itself. [Model manifest](../core/model_assets.py)
